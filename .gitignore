@@ -13,6 +13,7 @@ build/
 .ruff_cache/
 
 # Data, checkpoints, logs
+.run/
 outputs/
 checkpoints/
 datasets/

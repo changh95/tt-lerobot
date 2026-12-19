@@ -1,17 +1,24 @@
 # tt-lerobot
 
-Bringing **Hugging Face [LeRobot](https://github.com/huggingface/lerobot) (v0.7+)** to **Tenstorrent Blackhole** hardware using the active native Tenstorrent stack (`tt-metal` / `ttnn`, `tt-train` / `ttml`, and `vLLM TT Plugin` / `tt-inference-server` — **no** `tt-xla` or `tt-blacksmith`).
+Bringing **Hugging Face [LeRobot](https://github.com/huggingface/lerobot) (v0.7+)** to **Tenstorrent Blackhole** using Tenstorrent's active native stack (**`tt-metal` / `ttnn`**, **`tt-train` / `ttml`**, and **`vLLM TT Plugin` / `tt-inference-server`** — no `tt-xla` or `tt-blacksmith`).
+
+> Complements [`changh95/tt_rsl_rl`](https://github.com/changh95/tt_rsl_rl) (which covers parallel-sim PPO/SAC/Distillation RL on Blackhole) by targeting **dataset-driven VLA & Transformer/DiT policy training (`lerobot-train`), Zenoh remote serving (`lerobot-policy-server` + `RTC`), VLM planning/annotation, and reward models (`Robometer-4B`)**.
 
 ## Target Hardware
-- **Primary Development Host**: Tenstorrent QuietBox 2 (`2× p300c` dual-ASIC boards = 4 Blackhole chips, 2×2 ring mesh `P300_X2`), AMD Ryzen 7 9700X, 249 GiB RAM, Ubuntu 24.04.4 LTS (Python 3.12).
-- **Single-Chip Compatibility**: All single-chip paths also target Blackhole P150 / single P300 ASIC.
+- **Primary Host**: Tenstorrent QuietBox 2 (`2× p300c` = 4 Blackhole chips, `P300_X2` 2×2 ring mesh), AMD Ryzen 7 9700X, 249 GiB RAM, Ubuntu 24.04.4 LTS (Python 3.12).
+- **Single-Chip Compatibility**: Single-chip paths target Blackhole P150 / isolated P300c ASIC.
 
-## Active Roadmap
-See [`PLAN.md`](PLAN.md) for the detailed engineering plan and [`PROGRESS.md`](PROGRESS.md) for the live execution log.
+## Documentation & Tracking
+- Master plan: [`PLAN.md`](PLAN.md)
+- Live progress log: [`PROGRESS.md`](PROGRESS.md)
+- Architectural decisions (ADRs): [`docs/porting/DECISIONS.md`](docs/porting/DECISIONS.md)
+- Host environment & guardrails: [`docs/porting/ENV.md`](docs/porting/ENV.md)
+
+## Roadmap
 
 | Priority | Track | Stack | Status |
 | :--- | :--- | :--- | :--- |
-| **1 (Active)** | **`lerobot-train` on Blackhole** (`ACT` / DiT / VLA Action Expert & LoRA fine-tuning, 1-chip & 4-chip DDP/FSDP) | `tt-train` (`ttml`) + `LeRobotDataset` v3 | Phase 0 (Environment & Build) |
-| **2** | **`lerobot-policy-server` (Zenoh) + `RTC (trained)`** | `ttnn` + Zenoh + `lerobot_policy_*` plugin | Planned |
+| **1 (Active)** | **`lerobot-train` on Blackhole** — VLA LoRA & Action Expert fine-tuning (**`SmolVLA` → `π0.5`**, 1-chip & 4-chip DDP/FSDP) | `tt-train` (`ttml`) + unmodified `lerobot` | Phase 0 Ready |
+| **2** | **`lerobot-policy-server` (Zenoh) + `RTC (trained)`** | `ttnn` + Zenoh + `lerobot_policy_tt_*` plugin | Planned |
 | **3** | **4-Chip System 2 (VLM Planner) + System 1 (VLA) & `lerobot-annotate`** | `vLLM TT Plugin` (`Qwen3.6-27B` / `Qwen3-VL`) + `ttnn` | Planned |
 | **4** | **`Robometer-4B` (`lerobot-score`) Reward Model** | `ttnn` (`Qwen3-VL-4B` prefill) | Planned |
