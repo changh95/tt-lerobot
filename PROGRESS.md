@@ -25,7 +25,28 @@
 - **Venv Conflict Prevention**: Audited `tt-metal/tt_metal/python_env/requirements-dev.txt` (`numpy<2`, `datasets<3`, `transformers==5.12.1`) vs LeRobot v0.7 (`numpy>=2`, `datasets>=4.8`, `transformers>=5.22`) and confirmed `_ttml` uses `nanobind STABLE_ABI`. Updated `scripts/phase0_setup.sh` to create a clean dedicated Python 3.12.3 `.venv` with `torch==2.11.0+cpu`, `lerobot[dataset,training,smolvla,pi]`, and `--no-deps` editable `ttnn` + `ttml.pth`/`_ttml.pth`.
 
 ### In Progress
-- Moving to **Phase 2** (`SmolVLA` full 16-layer `SmolVLMWithExpertTTML` + `LeRobotDataset` trainer + 1-chip/4-chip DDP fine-tuning & `lerobot-eval`).
+- Ready for **Phase 3** (`π0.5` ~3.3B Action Expert + PaliGemma LoRA on 4-chip QuietBox 2 with `AdaRMS` + `knowledge_insulation` + direct export to `changh95/tt-pi-0.5`).
+
+## 2026-12-19 — Phase 2 Complete (`phase-2-done`: SmolVLA Full 16-Layer 1-Chip & 4-Chip DDP)
+
+### Completed
+- **Full 16-Layer SmolVLA TTML Implementation (`tt_lerobot/models/smolvla_ttml.py`)**:
+  - Exact layer-for-layer mirror of upstream `SmolVLMWithExpertModel` + `VLAFlowMatching` (16 VLM Llama layers `960/2560`, 16 Action Expert layers `720/2048` with alternating joint self-attn & cross-attn, `GQA 15/5`, `head_dim=64`, native HF half-split RoPE, `state_proj`, `action_in_proj`, `action_out_proj`, `action_time_mlp`).
+  - Supports both `train_expert_only` (upstream default) and VLM LoRA (`inject_vlm_lora` via `ttml.modules.LoraModel`), plus bidirectional 1:1 weight load/export (`load_from_smolvla_policy` / `export_to_smolvla_policy` with LoRA weight merging and multi-chip replicated tensor gather).
+- **End-to-End `LeRobotDataset` Trainer & CLI (`tt-lerobot-train`, `tt_lerobot/train/smolvla_trainer.py`)**:
+  - Integrates unmodified `LeRobotDataset` v3, `make_policy`, `make_pre_post_processors` (including upstream `rename_stats` + `normalizer_processor` overrides for `--rename_map` & `--empty_cameras`), cosine LR with warmup, `clip_grad_norm`, `AdamW(stochastic_rounding=True)`, optional `--cache_vision` frozen SigLIP prefix caching, 1-chip & 4-chip `1×4` ring DDP (`ttml.sync_gradients`), and native LeRobot checkpoint saving + `SmolVLAPolicy.from_pretrained` reload verification.
+- **Gate 2a — Full 16-Layer Parity Suite (`tests/test_smolvla_parity.py`) — 2/2 PASS**:
+  - `test_smolvla_16layer_full_forward_backward_parity` vs unmodified PyTorch FP32 `SmolVLAPolicy`:
+    - Forward loss: `pt=1.877699`, `tt=1.882812` (`rel=0.27%`)
+    - Backward gradient PCC across full 16-layer depth: `action_out_proj=0.999943`, `expert.15.mlp.down_proj=0.999919`, `expert.15.cross_attn.q_proj=0.999840`, `expert.8.self_attn.q_proj=0.999877`, `expert.0.self_attn.q_proj=0.999878`, `action_time_mlp_in=0.999878`, `action_in_proj=0.999812`, `state_proj=0.999824` (gradients flowing through all 16 frozen VLM layers!).
+  - `test_smolvla_vlm_lora_train_and_export_roundtrip`: 25 steps VLM LoRA (`r=8`, 64 adapters) + Expert (`steady_step=60.2 ms`, `loss: 1.4297 -> 0.5938`, merged export to unmodified `SmolVLAPolicy`: `exported_pt=0.589553`, `rel=0.71%`).
+- **Gate 2b — Real Pretrained `lerobot/smolvla_base` Fine-Tuning on `lerobot/svla_so101_pickplace` (200 steps, 2 cameras + 1 empty camera)**:
+
+| Mode | Chips | Global BS | Trainable / Total Params | Loss (init → final, step 200) | Device Step | Device Throughput | Wall Throughput | DDP Scaling | 4-Chip `max_diff` | Native Export & `from_pretrained` |
+| :--- | :---: | :---: | ---: | :--- | ---: | ---: | ---: | :---: | :---: | :---: |
+| Action Expert | 1 | 4 | 99.88M / 257.20M | `0.750 → 0.208` (`0.160`) | 81.1 ms | **49.3 samples/s** | 46.4 samples/s | 1.00× | — | **PASS** |
+| Action Expert (`1×4` DDP) | 4 | 16 | 99.88M / 257.20M | `0.722 → 0.163` (`0.158`) | 95.6 ms | **167.4 samples/s** | 140.5 samples/s | **3.39× (84.8%)** | **0.000000** | **PASS** |
+| VLM LoRA (`r=8`) + Expert (`1×4` DDP) | 4 | 16 | 100.29M / 257.61M | `0.722 → 0.163` (`0.158`) | 107.4 ms | **148.9 samples/s** | 127.3 samples/s | — | **0.000000** | **PASS** (LoRA merged) |
 
 ## 2026-12-19 — Phase 1 Complete (`phase-1-done`)
 
