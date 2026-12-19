@@ -31,7 +31,9 @@ from torch.utils.data import DataLoader
 import ttml
 import ttnn
 
+from lerobot.configs.types import FeatureType
 from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
+from lerobot.datasets.utils import dataset_to_policy_features
 from lerobot.policies.factory import make_policy, make_pre_post_processors
 from lerobot.policies.pi05.configuration_pi05 import PI05Config
 from lerobot.policies.pi05.modeling_pi05 import PI05Policy, _sample_training_rtc_prefix_mask
@@ -126,10 +128,16 @@ def _load_upstream_pi05(
     policy_cfg.freeze_vision_encoder = True
     policy_cfg.train_expert_only = train_cfg.lora_rank == 0
     policy_cfg.rtc_training_max_delay = train_cfg.rtc_training_max_delay
-    if train_cfg.empty_cameras > 0:
-        policy_cfg.empty_cameras = train_cfg.empty_cameras
-
     rename_map = train_cfg.rename_map or {}
+    # Sync input/output features to the target dataset (after rename_map) so exported
+    # config.json matches the target robot's exact state/action dims and camera keys
+    # for unmodified lerobot-policy-server admission.
+    ds_policy_feats = dataset_to_policy_features(ds_meta.features)
+    renamed_ds_feats = {rename_map.get(k, k): v for k, v in ds_policy_feats.items()}
+    policy_cfg.output_features = {k: v for k, v in renamed_ds_feats.items() if v.type is FeatureType.ACTION}
+    policy_cfg.input_features = {k: v for k, v in renamed_ds_feats.items() if k not in policy_cfg.output_features}
+    policy_cfg.empty_cameras = train_cfg.empty_cameras
+
     policy = make_policy(cfg=policy_cfg, ds_meta=ds_meta, rename_map=rename_map)
     policy.float()
     policy.eval()

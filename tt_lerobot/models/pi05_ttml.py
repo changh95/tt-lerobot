@@ -550,6 +550,26 @@ class PI05FlowMatchingTTML(AbstractModuleBase):
         suffix_out, _ = self.expert_norm(exp_h, adarms_cond)
         return self.action_out_proj(suffix_out)
 
+    def denoise_step(
+        self,
+        noisy_actions: ttml.autograd.Tensor,
+        time_emb_sin: ttml.autograd.Tensor,
+        vlm_kv_cache: List[Tuple[ttml.autograd.Tensor, ttml.autograd.Tensor]],
+        mask_action: ttml.autograd.Tensor,
+        cos_exp: ttml.autograd.Tensor,
+        sin_exp: ttml.autograd.Tensor,
+    ) -> ttml.autograd.Tensor:
+        """Run one Euler denoising step through the 18-layer Gemma-300M AdaRMS Expert under ``no_grad()``."""
+        with ttml_no_grad():
+            return self.forward(
+                noisy_actions=noisy_actions,
+                time_emb_sin=time_emb_sin,
+                mask_action=mask_action,
+                cos_exp=cos_exp,
+                sin_exp=sin_exp,
+                precomputed_vlm_kv=vlm_kv_cache,
+            )
+
 
 # ---------------------------------------------------------------------------
 # Host-Side Prefix / Flow-Matching Batch Preparation (matches PI05Policy 1:1)

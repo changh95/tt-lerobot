@@ -25,7 +25,28 @@
 - **Venv Conflict Prevention**: Audited `tt-metal/tt_metal/python_env/requirements-dev.txt` (`numpy<2`, `datasets<3`, `transformers==5.12.1`) vs LeRobot v0.7 (`numpy>=2`, `datasets>=4.8`, `transformers>=5.22`) and confirmed `_ttml` uses `nanobind STABLE_ABI`. Updated `scripts/phase0_setup.sh` to create a clean dedicated Python 3.12.3 `.venv` with `torch==2.11.0+cpu`, `lerobot[dataset,training,smolvla,pi]`, and `--no-deps` editable `ttnn` + `ttml.pth`/`_ttml.pth`.
 
 ### In Progress
-- Moving to **Phase 4 & Priority 2**: Unified `tt-lerobot-train` dispatcher + `Trackio` logging + **Priority 2 (`ttnn` / `ttml` `lerobot-policy-server` Zenoh remote inference + `RTC trained` serving)** so checkpoints trained on Blackhole serve directly into unmodified `lerobot-rollout --inference.type=remote`.
+- Priority 1 (`lerobot-train`: SmolVLA + 3.3B `π0.5`, 1-chip & 4-chip DDP + VLM LoRA + Training-Time `RTC`) and Priority 2 (Zenoh `tt-lerobot-policy-server` + `RTC trained` serving) are both verified end-to-end on QuietBox 2.
+- Ready for **Priority 3** (4-chip System 2 VLM Planner + System 1 VLA interactive rollout & `lerobot-annotate` via `vLLM TT Plugin`) and **Priority 4** (`Robometer-4B` `lerobot-score` in `ttnn`).
+
+## 2026-12-19 — Priority 2 Complete (`priority-2-done`: Blackhole Zenoh `tt-lerobot-policy-server` + `RTC trained`)
+
+### Completed
+- **KV-Cached Blackhole Inference Engines (`tt_lerobot/serve/engines.py`)**:
+  - Added `compute_vlm_kv_cache` + `denoise_step` (under `ttml.common.utils.no_grad()`) to both `SmolVLAFlowMatchingTTML` and `PI05FlowMatchingTTML`.
+  - Implemented `TTSmolVLAInferenceEngine`, `TTPI05InferenceEngine`, and `attach_tt_inference(policy)` — replaces `policy.model.sample_actions` on unmodified upstream `SmolVLAPolicy` / `PI05Policy` with Blackhole KV-cached Euler denoising (including forward-only `RTC mode="trained"` hard-prefix conditioning for `π0.5`).
+- **Zenoh Remote Policy Server (`tt-lerobot-policy-server`, `tt_lerobot/serve/policy_server.py`)**:
+  - Drop-in Blackhole-accelerated `lerobot-policy-server` wiring `attach_tt_inference` directly into unmodified `lerobot.inference.PolicyRunner`, `SessionWorker`, `PolicyServer`, and `ZenohTransport` (`eclipse-zenoh 1.10.2`, `msgpack 1.2.4`).
+  - Added ready-to-run configs `examples/remote_inference/smolvla_so101_server.yaml` and `examples/remote_inference/pi05_so101_rtc_server.yaml`.
+  - Fixed `pi05_trainer.py` to sync `policy_cfg.input_features` / `output_features` to the fine-tuned dataset schema (`dataset_to_policy_features` + `rename_map`) so exported checkpoints pass unmodified `PolicyRunner` admission out of the box.
+- **End-to-End Verification (`tests/test_remote_policy_server.py`) — 2/2 PASS on Blackhole Chip 0**:
+  - **SmolVLA** (Phase 2 4-chip Blackhole-trained checkpoint `outputs/smolvla_so101_4chip_lora/pretrained_model`):
+    - 10-step KV-cached Blackhole inference parity vs PyTorch: **`PCC = 0.999918`** (`446.9 ms` e2e incl. CPU SigLIP).
+    - Live Zenoh `PolicyServer` ↔ unmodified `RemoteClient` + `RemoteInferenceEngine` (`ExecutionMode.CHUNK`): **10/10 finite SO-101 actions dispatched**.
+  - **3.3B `π0.5`** (Phase 3 4-chip Blackhole-trained LoRA + `RTC` checkpoint `outputs/pi05_so101_4chip_lora_rtc/pretrained_model`):
+    - 10-step KV-cached Blackhole inference parity vs PyTorch:
+      - `mode=chunk`: **`PCC = 0.999922`** (`760.0 ms` e2e incl. CPU SigLIP on 2 cameras).
+      - `mode=rtc_trained (delay=4)`: **`PCC = 0.999189`** (`763.3 ms` e2e).
+    - Live Zenoh `PolicyServer` (`supported_modes=[chunk, rtc_trained]`, `training_max_delay=8`) ↔ unmodified `RemoteClient` + `RemoteInferenceEngine` (`ExecutionMode.RTC_TRAINED`): **20/20 finite SO-101 actions dispatched continuously over Zenoh**.
 
 ## 2026-12-19 — Phase 3 Complete (`phase-3-done`: Full 3.3B `π0.5` 1-Chip & 4-Chip DDP + VLM LoRA + Training-Time `RTC`)
 

@@ -18,7 +18,7 @@ Bringing **Hugging Face [LeRobot](https://github.com/huggingface/lerobot) (v0.7+
 
 | Priority | Track | Stack | Status |
 | :--- | :--- | :--- | :--- |
-| **1 (Active)** | **`lerobot-train` on Blackhole** — VLA LoRA & Action Expert fine-tuning (**`SmolVLA` & `π0.5`**, 1-chip & 4-chip DDP + Training-Time `RTC`) | `tt-train` (`ttml`) + unmodified `lerobot` | **Phase 3 Done** (`phase-3-done`: `SmolVLA` + `π0.5` 3.3B 4-chip DDP) → Phase 4 & Priority 2 |
-| **2** | **`lerobot-policy-server` (Zenoh) + `RTC (trained)`** | `ttnn` + Zenoh + `lerobot_policy_tt_*` plugin | Planned |
-| **3** | **4-Chip System 2 (VLM Planner) + System 1 (VLA) & `lerobot-annotate`** | `vLLM TT Plugin` (`Qwen3.6-27B` / `Qwen3-VL`) + `ttnn` | Planned |
+| **1** | **`lerobot-train` on Blackhole** — VLA LoRA & Action Expert fine-tuning (**`SmolVLA` & `π0.5`**, 1-chip & 4-chip DDP + Training-Time `RTC`) | `tt-train` (`ttml`) + unmodified `lerobot` | **Done** (`phase-3-done`: `SmolVLA` + `π0.5` 3.3B 4-chip DDP) |
+| **2** | **`lerobot-policy-server` (Zenoh) + `RTC (trained)`** | `ttml` KV-cached Euler + Zenoh (`PolicyServer`) | **Done** (`priority-2-done`: live Zenoh `chunk` & `rtc_trained` PASS) |
+| **3 (Next)** | **4-Chip System 2 (VLM Planner) + System 1 (VLA) & `lerobot-annotate`** | `vLLM TT Plugin` (`Qwen3.6-27B` / `Qwen3-VL`) + `ttml`/`ttnn` | Ready to start |
 | **4** | **`Robometer-4B` (`lerobot-score`) Reward Model** | `ttnn` (`Qwen3-VL-4B` prefill) | Planned |

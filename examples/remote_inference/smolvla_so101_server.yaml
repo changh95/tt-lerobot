@@ -1,0 +1,64 @@
+# Example Zenoh PolicyServer config for Blackhole-trained SmolVLA on SO-101
+# Run:
+#   source scripts/tt_env.sh 1chip 0
+#   tt-lerobot-policy-server --config_path=examples/remote_inference/smolvla_so101_server.yaml
+
+deployment: smolvla-so101-bh
+robot_type: so101_follower
+semantics: so101-degrees-v1
+
+model:
+  repo_or_path: outputs/smolvla_so101_4chip_lora/pretrained_model
+  device: cpu
+
+execution:
+  supported_modes: [chunk]
+  action_fps: 30.0
+  action_deadline_s: 10.0
+  idle_timeout_s: 10.0
+  warmup_calls: 1
+
+zenoh:
+  mode: peer
+  listen_endpoints: [tcp/0.0.0.0:7447]
+  connect_endpoints: []
+
+features:
+  - name: observation.state
+    shape: [6]
+    dtype: float32
+    names:
+      [
+        shoulder_pan.pos,
+        shoulder_lift.pos,
+        elbow_flex.pos,
+        wrist_flex.pos,
+        wrist_roll.pos,
+        gripper.pos,
+      ]
+    semantics: so101-degrees-v1
+  - name: observation.images.camera1
+    shape: [480, 640, 3]
+    dtype: uint8
+    kind: rgb
+    semantics: rgb-up-v1
+  - name: observation.images.camera2
+    shape: [480, 640, 3]
+    dtype: uint8
+    kind: rgb
+    semantics: rgb-side-v1
+
+action_feature:
+  name: action
+  shape: [6]
+  dtype: float32
+  names:
+    [
+      shoulder_pan.pos,
+      shoulder_lift.pos,
+      elbow_flex.pos,
+      wrist_flex.pos,
+      wrist_roll.pos,
+      gripper.pos,
+    ]
+  semantics: so101-degrees-v1

@@ -1,0 +1,195 @@
+"""Blackhole-accelerated Zenoh ``lerobot-policy-server`` (Priority 2).
+
+Drop-in replacement for upstream ``lerobot-policy-server`` that loads any SmolVLA or π0.5
+checkpoint, attaches ``tt_lerobot.serve.attach_tt_inference(policy)`` on Tenstorrent Blackhole,
+warms up all supported modes (including ``chunk`` and ``rtc_trained``), and serves over
+unmodified LeRobot ``PolicyRunner`` + ``SessionWorker`` + ``PolicyServer`` (Zenoh).
+
+Usage:
+  source scripts/tt_env.sh 1chip 0
+  tt-lerobot-policy-server --config_path=server.yaml
+"""
+
+from __future__ import annotations
+
+import logging
+import signal
+from collections.abc import Callable
+from copy import deepcopy
+from dataclasses import fields, replace
+from typing import Any, cast
+
+import numpy as np
+import torch
+import ttml
+
+from lerobot import __version__
+from lerobot.configs import PreTrainedConfig, parser
+from lerobot.inference import ExecutionMode, ObservationSnapshot, PolicyRunner
+from lerobot.policies import (
+    PreTrainedPolicy,
+    get_policy_class,
+    has_peft_adapter_config,
+    make_pre_post_processors,
+)
+from lerobot.remote_inference import (
+    PROTOCOL_VERSION,
+    PolicyServer,
+    ServerConfig,
+    SessionWorker,
+)
+from lerobot.remote_inference.deployment import (
+    _inference_identity,
+    artifact_identity,
+    resolve_artifact,
+)
+from lerobot.transport import ZenohTransport
+from lerobot.utils.import_utils import register_third_party_plugins
+from lerobot.utils.utils import init_logging
+
+from .engines import attach_tt_inference
+
+logger = logging.getLogger(__name__)
+
+
+def load_tt_deployment(cfg: ServerConfig) -> tuple[PolicyRunner, str]:
+    """Load, attach Blackhole TT inference engine, pin artifact identity, and warm up."""
+    action_feature = cfg.action_feature
+    if action_feature is None:
+        raise ValueError("Explicit canonical features and action_feature are required")
+    path = resolve_artifact(cfg.model.repo_or_path, cfg.model.revision)
+    artifacts = {"checkpoint": path}
+    policy_cfg = PreTrainedConfig.from_pretrained(path, trust_remote_code=cfg.model.trust_remote_code)
+
+    execution_steps = cfg.execution.n_action_steps
+    if execution_steps is not None:
+        if "n_action_steps" not in {f.name for f in fields(policy_cfg)}:
+            raise ValueError("Checkpoint config has no configurable n_action_steps execution slice")
+        prediction_steps = getattr(policy_cfg, "chunk_size", None)
+        if isinstance(prediction_steps, int) and execution_steps > prediction_steps:
+            raise ValueError("execution.n_action_steps exceeds the checkpoint prediction horizon")
+        policy_cfg = replace(policy_cfg, n_action_steps=execution_steps)
+
+    policy_cfg.pretrained_path = path
+    # Keep host preprocessing on CPU; attach_tt_inference executes the VLM+Expert on Blackhole.
+    policy_cfg.device = "cpu"
+
+    modes = tuple(ExecutionMode(mode) for mode in cfg.execution.supported_modes)
+    if any(mode != ExecutionMode.CHUNK for mode in modes):
+        policy_cfg.rtc_config = deepcopy(cfg.execution.rtc)
+
+    policy_class = get_policy_class(policy_cfg.type)
+    if policy_cfg.use_peft and has_peft_adapter_config(path):
+        from peft import PeftConfig, PeftModel
+
+        adapter = PeftConfig.from_pretrained(str(path))
+        base = resolve_artifact(adapter.base_model_name_or_path, adapter.revision)
+        artifacts["base"] = base
+        policy = policy_class.from_pretrained(base, config=policy_cfg)
+        policy = cast(PreTrainedPolicy, PeftModel.from_pretrained(policy, path, config=adapter))
+    else:
+        policy = policy_class.from_pretrained(path, config=policy_cfg)
+
+    policy.to("cpu").eval()
+    attach_tt_inference(policy)
+
+    preprocessor, postprocessor = make_pre_post_processors(
+        policy_cfg=policy_cfg,
+        pretrained_path=path,
+        preprocessor_overrides={
+            "device_processor": {"device": "cpu"},
+            "rename_observations_processor": {"rename_map": {}},
+        },
+    )
+    runner = PolicyRunner(
+        policy,
+        preprocessor,
+        postprocessor,
+        action_interval=1 / cfg.execution.action_fps,
+        features=tuple(cfg.features),
+        action_feature=action_feature,
+        modes=modes,
+        robot_type=cfg.robot_type,
+        language_enabled=cfg.language.enabled,
+        max_text_input=cfg.language.max_input_chars,
+        max_text_output=cfg.language.max_output_chars,
+    )
+    if execution_steps is not None and runner.capabilities.execution_steps != execution_steps:
+        raise ValueError("Loaded policy does not honor the requested execution.n_action_steps slice")
+
+    identity = artifact_identity(artifacts, _inference_identity(cfg, policy_cfg))
+
+    warmup = ObservationSnapshot(
+        {feature.name: np.zeros(feature.shape, dtype=feature.dtype) for feature in cfg.features},
+        0.0,
+        "warmup",
+        observation_id="warmup",
+    )
+    try:
+        for mode in runner.capabilities.modes:
+            previous = None
+            for _ in range(cfg.execution.warmup_calls):
+                previous = runner.predict(
+                    warmup,
+                    mode=mode,
+                    inference_delay=(
+                        min(1, runner.capabilities.training_max_delay)
+                        if previous is not None and mode is ExecutionMode.RTC_TRAINED
+                        else 0
+                    ),
+                    model_continuation=None if previous is None else previous.model_actions,
+                    canonical_continuation=None if previous is None else previous.canonical_actions,
+                )
+    finally:
+        runner.reset(full=True)
+    return runner, identity
+
+
+@parser.wrap()
+def serve(cfg: ServerConfig) -> None:
+    """Serve a Blackhole-accelerated LeRobot deployment over Zenoh."""
+    init_logging(console_level=cfg.log_level)
+    logger.info("TT Blackhole Policy Server lerobot_version=%s protocol=%s", __version__, PROTOCOL_VERSION)
+    ttml.open_device_mesh(ttml.Mesh((1, 1), ("tp", "dp")))
+    try:
+        runner, identity = load_tt_deployment(cfg)
+        worker = SessionWorker(
+            runner,
+            deployment=cfg.deployment,
+            artifact_identity=identity,
+            semantics=cfg.semantics,
+            action_deadline_s=cfg.execution.action_deadline_s,
+            language_deadline_s=cfg.language.deadline_s,
+            idle_timeout_s=cfg.execution.idle_timeout_s,
+            max_input_chars=cfg.language.max_input_chars,
+            max_output_chars=cfg.language.max_output_chars,
+        )
+        server = PolicyServer(worker, ZenohTransport(cfg.zenoh))
+        logger.info(
+            "Blackhole deployment ready: name=%s instance=%s modes=%s action_rate=%.1f Hz horizon=%.3fs",
+            cfg.deployment,
+            worker.instance_id,
+            ",".join(mode.value for mode in runner.capabilities.modes),
+            1 / runner.capabilities.action_interval,
+            runner.capabilities.execution_steps * runner.capabilities.action_interval,
+        )
+        previous_handlers = {
+            sig: signal.signal(sig, lambda signum, _: server.stop(reason=signal.Signals(signum).name))
+            for sig in (signal.SIGTERM, signal.SIGINT)
+        }
+        try:
+            server.serve()
+        finally:
+            for sig, handler in previous_handlers.items():
+                signal.signal(sig, handler)
+    finally:
+        ttml.close_device_mesh()
+
+
+def main() -> None:
+    register_third_party_plugins()
+    cast(Callable[[], None], serve)()
+
+
+if __name__ == "__main__":
+    main()

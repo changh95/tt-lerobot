@@ -1,0 +1,68 @@
+# Example Zenoh PolicyServer config for Blackhole-trained 3.3B π0.5 with RTC (trained) on SO-101
+# Run:
+#   source scripts/tt_env.sh 1chip 0
+#   tt-lerobot-policy-server --config_path=examples/remote_inference/pi05_so101_rtc_server.yaml
+
+deployment: pi05-so101-bh-rtc
+robot_type: so101_follower
+semantics: so101-degrees-v1
+
+model:
+  repo_or_path: outputs/pi05_so101_4chip_lora_rtc/pretrained_model
+  device: cpu
+
+execution:
+  supported_modes: [chunk, rtc_trained]
+  action_fps: 30.0
+  action_deadline_s: 15.0
+  idle_timeout_s: 10.0
+  warmup_calls: 2
+  rtc:
+    enabled: true
+    mode: trained
+    execution_horizon: 12
+
+zenoh:
+  mode: peer
+  listen_endpoints: [tcp/0.0.0.0:7447]
+  connect_endpoints: []
+
+features:
+  - name: observation.state
+    shape: [6]
+    dtype: float32
+    names:
+      [
+        shoulder_pan.pos,
+        shoulder_lift.pos,
+        elbow_flex.pos,
+        wrist_flex.pos,
+        wrist_roll.pos,
+        gripper.pos,
+      ]
+    semantics: so101-degrees-v1
+  - name: observation.images.base_0_rgb
+    shape: [480, 640, 3]
+    dtype: uint8
+    kind: rgb
+    semantics: rgb-base-v1
+  - name: observation.images.left_wrist_0_rgb
+    shape: [480, 640, 3]
+    dtype: uint8
+    kind: rgb
+    semantics: rgb-wrist-v1
+
+action_feature:
+  name: action
+  shape: [6]
+  dtype: float32
+  names:
+    [
+      shoulder_pan.pos,
+      shoulder_lift.pos,
+      elbow_flex.pos,
+      wrist_flex.pos,
+      wrist_roll.pos,
+      gripper.pos,
+    ]
+  semantics: so101-degrees-v1

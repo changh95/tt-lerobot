@@ -581,6 +581,118 @@ class SmolVLAFlowMatchingTTML(AbstractModuleBase):
         suffix_out = self.expert_norm(exp_h)
         return self.action_out_proj(suffix_out)
 
+    # ------------------------------------------------------------------
+    # Inference: KV-Cached VLM Prefill + Fast Expert Denoise Step
+    # ------------------------------------------------------------------
+
+    def compute_vlm_kv_cache(
+        self,
+        frozen_prefix_embs: ttml.autograd.Tensor,
+        state: ttml.autograd.Tensor,
+        mask_prefix: ttml.autograd.Tensor,
+        cos_prefix: ttml.autograd.Tensor,
+        sin_prefix: ttml.autograd.Tensor,
+        prefix_pad_tail: Optional[ttml.autograd.Tensor] = None,
+    ) -> List[Tuple[ttml.autograd.Tensor, ttml.autograd.Tensor]]:
+        """Run all 16 SmolVLM text layers once under ``no_grad()`` and return per-layer ``(K_roped, V)``."""
+        from ttml.common.utils import no_grad as ttml_no_grad
+
+        cfg = self.config
+        H_q = cfg.num_attention_heads
+        H_kv = cfg.num_key_value_heads
+        kv_list: List[Tuple[ttml.autograd.Tensor, ttml.autograd.Tensor]] = []
+        with ttml_no_grad():
+            state_emb = self.state_proj(state)
+            parts = [frozen_prefix_embs, state_emb]
+            if prefix_pad_tail is not None:
+                parts.append(prefix_pad_tail)
+            vlm_h = ttml.ops.reshape.concat(parts, dim=2)
+            for layer_idx in range(cfg.num_vlm_layers):
+                vlm_layer = self.vlm_layers[layer_idx]
+                normed = vlm_layer.input_layernorm(vlm_h)
+                q = apply_hf_rope(
+                    ttml.ops.multi_head_utils.split_heads(vlm_layer.self_attn.q_proj(normed), H_q),
+                    cos_prefix,
+                    sin_prefix,
+                )
+                k = apply_hf_rope(
+                    ttml.ops.multi_head_utils.split_heads(vlm_layer.self_attn.k_proj(normed), H_kv),
+                    cos_prefix,
+                    sin_prefix,
+                )
+                v = ttml.ops.multi_head_utils.split_heads(vlm_layer.self_attn.v_proj(normed), H_kv)
+                kv_list.append((k, v))
+                if layer_idx < cfg.num_vlm_layers - 1:
+                    attn = ttml.ops.multi_head_utils.heads_fusion(vla_sdpa(q, k, v, mask_prefix))
+                    res = ttml.ops.binary.add(vlm_h, vlm_layer.self_attn.o_proj(attn))
+                    vlm_h = ttml.ops.binary.add(res, vlm_layer.mlp(vlm_layer.post_attention_layernorm(res)))
+        return kv_list
+
+    def denoise_step(
+        self,
+        noisy_actions: ttml.autograd.Tensor,
+        time_emb: ttml.autograd.Tensor,
+        vlm_kv_cache: List[Tuple[ttml.autograd.Tensor, ttml.autograd.Tensor]],
+        mask_full: ttml.autograd.Tensor,
+        mask_cross: ttml.autograd.Tensor,
+        cos_exp: ttml.autograd.Tensor,
+        sin_exp: ttml.autograd.Tensor,
+        cos_exp_local: ttml.autograd.Tensor,
+        sin_exp_local: ttml.autograd.Tensor,
+    ) -> ttml.autograd.Tensor:
+        """Run one Euler denoising step through the 16-layer Action Expert using cached VLM K/V."""
+        from ttml.common.utils import no_grad as ttml_no_grad
+
+        cfg = self.config
+        H_q = cfg.num_attention_heads
+        H_kv = cfg.num_key_value_heads
+        multiple_of = cfg.num_vlm_layers // cfg.num_expert_layers
+        with ttml_no_grad():
+            action_emb = self.action_in_proj(noisy_actions)
+            action_time = ttml.ops.reshape.concat([action_emb, time_emb], dim=-1)
+            exp_h = self.action_time_mlp_out(ttml.ops.unary.silu(self.action_time_mlp_in(action_time)))
+
+            for layer_idx in range(cfg.num_vlm_layers):
+                has_expert = not (multiple_of > 0 and layer_idx > 0 and layer_idx % multiple_of != 0)
+                if not has_expert:
+                    continue
+                exp_layer = self.expert_layers[layer_idx // multiple_of if multiple_of > 0 else layer_idx]
+                k_vlm, v_vlm = vlm_kv_cache[layer_idx]
+                exp_normed = exp_layer.input_layernorm(exp_h)
+
+                if not self._is_cross_attn_layer(layer_idx):
+                    q_exp = apply_hf_rope(
+                        ttml.ops.multi_head_utils.split_heads(exp_layer.self_attn.q_proj(exp_normed), H_q),
+                        cos_exp,
+                        sin_exp,
+                    )
+                    k_exp = apply_hf_rope(
+                        ttml.ops.multi_head_utils.split_heads(exp_layer.self_attn.k_proj(exp_normed), H_kv),
+                        cos_exp,
+                        sin_exp,
+                    )
+                    v_exp = ttml.ops.multi_head_utils.split_heads(exp_layer.self_attn.v_proj(exp_normed), H_kv)
+                    k_all = ttml.ops.reshape.concat([k_vlm, k_exp], dim=2)
+                    v_all = ttml.ops.reshape.concat([v_vlm, v_exp], dim=2)
+                    attn_exp = ttml.ops.multi_head_utils.heads_fusion(vla_sdpa(q_exp, k_all, v_all, mask_full))
+                else:
+                    q_exp = apply_hf_rope(
+                        ttml.ops.multi_head_utils.split_heads(exp_layer.self_attn.q_proj(exp_normed), H_q),
+                        cos_exp_local,
+                        sin_exp_local,
+                    )
+                    k_vlm_flat = ttml.ops.multi_head_utils.heads_fusion(k_vlm)
+                    v_vlm_flat = ttml.ops.multi_head_utils.heads_fusion(v_vlm)
+                    k_exp = ttml.ops.multi_head_utils.split_heads(exp_layer.self_attn.k_proj(k_vlm_flat), H_kv)
+                    v_exp = ttml.ops.multi_head_utils.split_heads(exp_layer.self_attn.v_proj(v_vlm_flat), H_kv)
+                    attn_exp = ttml.ops.multi_head_utils.heads_fusion(vla_sdpa(q_exp, k_exp, v_exp, mask_cross))
+
+                exp_res = ttml.ops.binary.add(exp_h, exp_layer.self_attn.o_proj(attn_exp))
+                exp_h = ttml.ops.binary.add(exp_res, exp_layer.mlp(exp_layer.post_attention_layernorm(exp_res)))
+
+            suffix_out = self.expert_norm(exp_h)
+            return self.action_out_proj(suffix_out)
+
 
 # ---------------------------------------------------------------------------
 # Host-Side Prefix / Flow-Matching Batch Preparation (matches SmolVLAPolicy 1:1)

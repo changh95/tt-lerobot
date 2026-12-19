@@ -1,0 +1,360 @@
+"""Blackhole TTML/TTNN inference engines attaching cleanly to unmodified LeRobot policies.
+
+Calling ``attach_tt_inference(policy)`` replaces ``policy.model.sample_actions`` on an
+unmodified ``SmolVLAPolicy`` or ``PI05Policy`` with KV-cached Euler denoising executed on
+Tenstorrent Blackhole (including ``RTC mode='trained'`` hard-prefix conditioning for π0.5).
+
+Because the policy instance remains a genuine ``PreTrainedPolicy`` with its unmodified
+``config``, processors, and RTC contract, it plugs directly into unmodified LeRobot
+``PolicyRunner``, ``SessionWorker``, ``PolicyServer`` (Zenoh), and ``lerobot-eval``.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, List, Optional
+
+import numpy as np
+import torch
+import ttml
+import ttnn
+
+from tt_lerobot.models.pi05_ttml import PI05FlowMatchingTTML, PI05TTMLConfig
+from tt_lerobot.models.smolvla_ttml import SmolVLAFlowMatchingTTML, SmolVLATTMLConfig
+from tt_lerobot.ops.attention import make_attention_mask_tensor
+from tt_lerobot.ops.rope import build_hf_rope_cos_sin
+
+
+def _upload_bf16(arr: np.ndarray) -> ttml.autograd.Tensor:
+    t = ttml.autograd.Tensor.from_numpy(
+        np.array(arr, dtype=np.float32, copy=True, order="C"),
+        ttnn.Layout.TILE,
+        ttnn.DataType.BFLOAT16,
+    )
+    t.set_requires_grad(False)
+    return t
+
+
+class TTSmolVLAInferenceEngine:
+    """KV-cached Blackhole Euler denoiser for unmodified ``SmolVLAPolicy``."""
+
+    def __init__(self, pt_policy) -> None:
+        self.pt_policy = pt_policy
+        self.tt_cfg = SmolVLATTMLConfig.from_smolvla_policy(pt_policy)
+        self.tt_model = SmolVLAFlowMatchingTTML(self.tt_cfg)
+        self.tt_model.load_from_smolvla_policy(pt_policy)
+        self.tt_model.eval()
+
+    @torch.no_grad()
+    def sample_actions(
+        self,
+        images,
+        img_masks,
+        lang_tokens,
+        lang_masks,
+        state,
+        noise=None,
+        **kwargs,
+    ) -> torch.Tensor:
+        from lerobot.policies.common.flow_matching import euler_integrate
+        from lerobot.policies.common.vla_utils import create_sinusoidal_pos_embedding, make_att_2d_masks
+
+        m = self.pt_policy.model
+        vwe = m.vlm_with_expert
+        cfg = self.pt_policy.config
+        bsize = state.shape[0]
+        device = state.device
+        seq_s = cfg.chunk_size
+
+        if noise is None:
+            noise = m.sample_noise((bsize, seq_s, cfg.max_action_dim), device)
+        else:
+            noise = noise.to(device=device, dtype=torch.float32)
+
+        # 1. Frozen image + language prefix embeddings on host CPU
+        embs = []
+        pad_masks = []
+        att_masks: List[int] = []
+        for img, img_mask in zip(images, img_masks, strict=False):
+            if m.add_image_special_tokens:
+                start_tok = (
+                    vwe.embed_language_tokens(m.global_image_start_token.to(img.device))
+                    .unsqueeze(0)
+                    .expand(bsize, -1, -1)
+                )
+                embs.append(start_tok.float())
+                pad_masks.append(torch.ones((bsize, start_tok.shape[1]), dtype=torch.bool))
+                att_masks += [0] * start_tok.shape[1]
+
+            img_emb = vwe.embed_image(img).float()
+            img_emb = img_emb * math.sqrt(img_emb.shape[-1])
+            embs.append(img_emb)
+            pad_masks.append(img_mask[:, None].expand(bsize, img_emb.shape[1]))
+            att_masks += [0] * img_emb.shape[1]
+
+            if m.add_image_special_tokens:
+                end_tok = (
+                    vwe.embed_language_tokens(m.image_end_token.to(img.device))
+                    .unsqueeze(0)
+                    .expand(bsize, -1, -1)
+                )
+                embs.append(end_tok.float())
+                pad_masks.append(torch.ones((bsize, end_tok.shape[1]), dtype=torch.bool))
+                att_masks += [0] * end_tok.shape[1]
+
+        lang_emb = vwe.embed_language_tokens(lang_tokens).float()
+        lang_emb = lang_emb * math.sqrt(lang_emb.shape[-1])
+        embs.append(lang_emb)
+        pad_masks.append(lang_masks.bool())
+        att_masks += [0] * lang_emb.shape[1]
+
+        frozen_prefix_np = torch.cat(embs, dim=1).cpu().numpy().astype(np.float32)
+
+        pad_masks.append(torch.ones((bsize, 1), dtype=torch.bool))
+        att_masks += [1]
+        prefix_pad_masks = torch.cat(pad_masks, dim=1)
+        prefix_att_masks = torch.tensor(att_masks, dtype=torch.bool)[None, :].expand(bsize, -1)
+
+        pad_tail_len = 0
+        if cfg.prefix_length > 0 and prefix_pad_masks.shape[1] < cfg.prefix_length:
+            pad_tail_len = cfg.prefix_length - prefix_pad_masks.shape[1]
+            prefix_pad_masks = torch.cat(
+                [prefix_pad_masks, torch.zeros((bsize, pad_tail_len), dtype=torch.bool)], dim=1
+            )
+            prefix_att_masks = torch.cat(
+                [prefix_att_masks, torch.zeros((bsize, pad_tail_len), dtype=torch.bool)], dim=1
+            )
+
+        seq_p = prefix_pad_masks.shape[1]
+        prefix_att_2d = make_att_2d_masks(prefix_pad_masks, prefix_att_masks).cpu().numpy()
+        prefix_pos = (torch.cumsum(prefix_pad_masks, dim=1) - 1).clamp_min(0).cpu().numpy()
+
+        suffix_pad_masks = torch.ones((bsize, seq_s), dtype=torch.bool)
+        suffix_att_masks = torch.ones((bsize, seq_s), dtype=torch.bool)
+        prefix_pad_2d = prefix_pad_masks[:, None, :].expand(bsize, seq_s, seq_p)
+        suffix_att_2d = make_att_2d_masks(suffix_pad_masks, suffix_att_masks)
+        full_att_2d = torch.cat([prefix_pad_2d, suffix_att_2d], dim=2).cpu().numpy()
+        cross_att_2d = prefix_pad_2d.cpu().numpy()
+
+        prefix_offsets = torch.sum(prefix_pad_masks, dim=-1)[:, None]
+        exp_pos = (prefix_offsets + torch.cumsum(suffix_pad_masks, dim=1) - 1).cpu().numpy()
+        exp_pos_local = exp_pos - exp_pos.min(axis=1, keepdims=True)
+
+        head_dim = self.tt_cfg.head_dim
+        cos_prefix, sin_prefix = build_hf_rope_cos_sin(prefix_pos, head_dim, 10_000.0)
+        cos_exp, sin_exp = build_hf_rope_cos_sin(exp_pos, head_dim, 10_000.0)
+        cos_exp_local, sin_exp_local = build_hf_rope_cos_sin(exp_pos_local, head_dim, 10_000.0)
+        mask_prefix = make_attention_mask_tensor(prefix_att_2d)
+        mask_full = make_attention_mask_tensor(full_att_2d)
+        mask_cross = make_attention_mask_tensor(cross_att_2d)
+
+        prefix_pad_tail = (
+            _upload_bf16(np.zeros((bsize, 1, pad_tail_len, self.tt_cfg.vlm_hidden_size), dtype=np.float32))
+            if pad_tail_len > 0
+            else None
+        )
+
+        # 2. Run 16-layer VLM prefix ONCE on Blackhole and cache K/V
+        vlm_kv_cache = self.tt_model.compute_vlm_kv_cache(
+            frozen_prefix_embs=_upload_bf16(frozen_prefix_np[:, None, :, :]),
+            state=_upload_bf16(state.float().cpu().numpy()[:, None, None, :]),
+            mask_prefix=mask_prefix,
+            cos_prefix=cos_prefix,
+            sin_prefix=sin_prefix,
+            prefix_pad_tail=prefix_pad_tail,
+        )
+
+        # 3. Euler integration (each denoise_step runs only the 16-layer Action Expert on Blackhole)
+        def _denoise_step(input_x_t: torch.Tensor, current_timestep: torch.Tensor) -> torch.Tensor:
+            time_emb = create_sinusoidal_pos_embedding(
+                current_timestep,
+                self.tt_cfg.expert_hidden_size,
+                cfg.min_period,
+                cfg.max_period,
+                device=torch.device("cpu"),
+            ).float()
+            time_emb_np = (
+                time_emb[:, None, :].expand(bsize, seq_s, self.tt_cfg.expert_hidden_size).numpy().astype(np.float32)
+            )
+            tt_v = self.tt_model.denoise_step(
+                noisy_actions=_upload_bf16(input_x_t.float().cpu().numpy()[:, None, :, :]),
+                time_emb=_upload_bf16(time_emb_np[:, None, :, :]),
+                vlm_kv_cache=vlm_kv_cache,
+                mask_full=mask_full,
+                mask_cross=mask_cross,
+                cos_exp=cos_exp,
+                sin_exp=sin_exp,
+                cos_exp_local=cos_exp_local,
+                sin_exp_local=sin_exp_local,
+            )
+            v_np = tt_v.to_numpy(ttnn.DataType.FLOAT32)[:, 0, :, :]
+            return torch.from_numpy(v_np).to(device=device, dtype=torch.float32)
+
+        return euler_integrate(
+            _denoise_step,
+            noise,
+            cfg.num_steps,
+            rtc_processor=m.rtc_processor,
+            rtc_enabled=False,
+            inference_delay=kwargs.get("inference_delay"),
+            prev_chunk_left_over=kwargs.get("prev_chunk_left_over"),
+            execution_horizon=kwargs.get("execution_horizon"),
+        )
+
+
+class TTPI05InferenceEngine:
+    """KV-cached Blackhole Euler denoiser for unmodified ``PI05Policy`` (supports ``chunk`` & ``rtc_trained``)."""
+
+    def __init__(self, pt_policy) -> None:
+        self.pt_policy = pt_policy
+        self.tt_cfg = PI05TTMLConfig.from_pi05_policy(pt_policy, train_expert_only=True, include_vlm_layers=True)
+        self.tt_model = PI05FlowMatchingTTML(self.tt_cfg)
+        self.tt_model.load_from_pi05_policy(pt_policy)
+        self.tt_model.eval()
+
+    @torch.no_grad()
+    def sample_actions(
+        self,
+        images,
+        img_masks,
+        tokens,
+        masks,
+        states=None,
+        state_masks=None,
+        noise=None,
+        num_steps=None,
+        **kwargs,
+    ) -> torch.Tensor:
+        from lerobot.policies.common.flow_matching import euler_integrate
+        from lerobot.policies.common.vla_utils import create_sinusoidal_pos_embedding, make_att_2d_masks
+        from lerobot.policies.pi05.modeling_pi05 import _prepare_trained_rtc_prefix
+
+        m = self.pt_policy.model
+        cfg = self.pt_policy.config
+        if num_steps is None:
+            num_steps = cfg.num_inference_steps
+
+        bsize = tokens.shape[0]
+        device = tokens.device
+        seq_s = cfg.chunk_size
+
+        if noise is None:
+            noise = m.sample_noise((bsize, seq_s, cfg.max_action_dim), device)
+        else:
+            noise = noise.to(device=device, dtype=torch.float32)
+
+        # 1. Frozen SigLIP + PaliGemma token embeddings on host CPU
+        prefix_embs, prefix_pad_masks, prefix_att_masks = m.embed_prefix(
+            images, img_masks, tokens, masks, states, state_masks
+        )
+        prefix_embs_np = prefix_embs.float().cpu().numpy().astype(np.float32)
+        seq_p = prefix_pad_masks.shape[1]
+
+        prefix_att_2d = make_att_2d_masks(prefix_pad_masks, prefix_att_masks).cpu().numpy()
+        prefix_pos = (torch.cumsum(prefix_pad_masks, dim=1) - 1).clamp_min(0).cpu().numpy()
+
+        suffix_pad_masks = torch.ones((bsize, seq_s), dtype=torch.bool)
+        suffix_att_masks = torch.tensor([1] + [0] * (seq_s - 1), dtype=torch.bool)[None, :].expand(bsize, -1)
+        prefix_pad_2d = prefix_pad_masks[:, None, :].expand(bsize, seq_s, seq_p)
+        suffix_att_2d = make_att_2d_masks(suffix_pad_masks, suffix_att_masks)
+        action_att_2d = torch.cat([prefix_pad_2d, suffix_att_2d], dim=2).cpu().numpy()
+
+        prefix_offsets = torch.sum(prefix_pad_masks, dim=-1)[:, None]
+        exp_pos = (prefix_offsets + torch.cumsum(suffix_pad_masks, dim=1) - 1).cpu().numpy()
+
+        head_dim = self.tt_cfg.head_dim
+        cos_prefix, sin_prefix = build_hf_rope_cos_sin(prefix_pos, head_dim, 10_000.0)
+        cos_exp, sin_exp = build_hf_rope_cos_sin(exp_pos, head_dim, 10_000.0)
+        mask_prefix = make_attention_mask_tensor(prefix_att_2d)
+        mask_action = make_attention_mask_tensor(action_att_2d)
+
+        # 2. Run 18-layer PaliGemma-2B prefix ONCE on Blackhole and cache K/V
+        vlm_kv_cache = self.tt_model.compute_vlm_kv_cache(
+            prefix_embs=_upload_bf16(prefix_embs_np[:, None, :, :]),
+            mask_prefix=mask_prefix,
+            cos_prefix=cos_prefix,
+            sin_prefix=sin_prefix,
+        )
+
+        # 3. Handle training-time RTC hard-prefix conditioning (forward-only, zero backward!)
+        rtc_mode = "guided"
+        trained_prefix = trained_prefix_mask = None
+        if m._rtc_enabled():
+            if m.rtc_processor is None:
+                raise ValueError("RTC is enabled in config but PI05Pytorch has no RTCProcessor")
+            rtc_mode = m.rtc_processor.rtc_config.mode
+            if rtc_mode == "trained":
+                training_max_delay = int(getattr(cfg, "rtc_training_max_delay", 0))
+                if training_max_delay <= 0:
+                    raise ValueError(
+                        "RTC mode='trained' requires a checkpoint trained with policy.rtc_training_max_delay > 0."
+                    )
+                trained_prefix, trained_prefix_mask = _prepare_trained_rtc_prefix(
+                    noise,
+                    kwargs.get("prev_chunk_left_over"),
+                    int(kwargs.get("inference_delay") or 0),
+                    training_max_delay,
+                )
+            else:
+                raise NotImplementedError(
+                    "Blackhole TTPI05InferenceEngine supports mode='chunk' and mode='rtc_trained' "
+                    "(forward-only hard-prefix conditioning). Use rtc_trained checkpoints trained via "
+                    "tt-lerobot-train-pi05 --rtc_training_max_delay > 0."
+                )
+
+        # 4. Euler integration (each denoise_step runs only the 18-layer Gemma-300M AdaRMS Expert on Blackhole)
+        expert_width = self.tt_cfg.expert_width
+
+        def _denoise_step(input_x_t: torch.Tensor, current_timestep: torch.Tensor) -> torch.Tensor:
+            time_emb_sin = create_sinusoidal_pos_embedding(
+                current_timestep,
+                expert_width,
+                min_period=cfg.min_period,
+                max_period=cfg.max_period,
+                device=torch.device("cpu"),
+            ).float()
+            if time_emb_sin.ndim == 2:
+                time_np = time_emb_sin.numpy()[:, None, None, :]  # [B, 1, 1, 1024]
+            else:
+                time_np = time_emb_sin.numpy()[:, None, :, :]  # [B, 1, 50, 1024] (RTC per-token!)
+
+            tt_v = self.tt_model.denoise_step(
+                noisy_actions=_upload_bf16(input_x_t.float().cpu().numpy()[:, None, :, :]),
+                time_emb_sin=_upload_bf16(time_np),
+                vlm_kv_cache=vlm_kv_cache,
+                mask_action=mask_action,
+                cos_exp=cos_exp,
+                sin_exp=sin_exp,
+            )
+            v_np = tt_v.to_numpy(ttnn.DataType.FLOAT32)[:, 0, :, :]
+            return torch.from_numpy(v_np).to(device=device, dtype=torch.float32)
+
+        return euler_integrate(
+            _denoise_step,
+            noise,
+            num_steps,
+            rtc_processor=m.rtc_processor,
+            rtc_enabled=False,
+            inference_delay=kwargs.get("inference_delay"),
+            prev_chunk_left_over=kwargs.get("prev_chunk_left_over"),
+            execution_horizon=kwargs.get("execution_horizon"),
+            hard_prefix=trained_prefix,
+            hard_prefix_mask=trained_prefix_mask,
+            precompute_times=m.precompute_denoise_times,
+        )
+
+
+def attach_tt_inference(policy) -> Any:
+    """Attach the appropriate Blackhole TTML/TTNN inference engine onto a loaded LeRobot policy."""
+    policy_type = getattr(policy.config, "type", None)
+    if policy_type == "smolvla":
+        engine = TTSmolVLAInferenceEngine(policy)
+        policy.model.sample_actions = engine.sample_actions
+        policy._tt_inference_engine = engine
+        return engine
+    if policy_type == "pi05":
+        engine = TTPI05InferenceEngine(policy)
+        policy.model.sample_actions = engine.sample_actions
+        policy._tt_inference_engine = engine
+        return engine
+    raise ValueError(f"Unsupported policy type for Blackhole inference engine: {policy_type!r}")
