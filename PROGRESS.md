@@ -25,9 +25,23 @@
 - **Venv Conflict Prevention**: Audited `tt-metal/tt_metal/python_env/requirements-dev.txt` (`numpy<2`, `datasets<3`, `transformers==5.12.1`) vs LeRobot v0.7 (`numpy>=2`, `datasets>=4.8`, `transformers>=5.22`) and confirmed `_ttml` uses `nanobind STABLE_ABI`. Updated `scripts/phase0_setup.sh` to create a clean dedicated Python 3.12.3 `.venv` with `torch==2.11.0+cpu`, `lerobot[dataset,training,smolvla,pi]`, and `--no-deps` editable `ttnn` + `ttml.pth`/`_ttml.pth`.
 
 ### In Progress
-- **Phase 0 Build**: Launching `scripts/phase0_setup.sh` (`tt-metal` submodules, Ubuntu 24.04 build deps, `./build_metal.sh --build-tt-train --enable-ccache --release`, Python 3.12.3 `.venv`, Gate 0a import verification).
+- Moving to **Phase 1** (`tests/test_ops_parity.py` + `tt_lerobot/ops/`).
 
-### Next Steps
-1. Verify Phase 0 build completion & Gate 0a (`import ttnn, ttml, lerobot` + numpy 2.x round-trip).
-2. Run 1-chip (`p150_mesh_graph_descriptor.textproto`) and 4-chip (`bh_qb_1_4_ring_ring.textproto`) `ttml` smoke tests to clear Gate 0.
-3. Start Phase 1 (`tests/test_ops_parity.py` for SmolVLA & `π0.5` attention/expert ops).
+## 2026-12-19 — Phase 0 Complete (`phase-0-done`)
+
+### Completed
+- **Build (`scripts/phase0_setup.sh`)**: Built `/home/ttuser/experiments/tt-metal` (`fc953f683af`) with `--build-tt-train --enable-ccache --release` against Ubuntu 24.04 system Python `3.12.3` in **16.3 min** (exit code `0`).
+- **Unified Python 3.12.3 Environment (`.venv`)**:
+  - Verified `numpy 2.5.5`, `torch 2.11.0+cpu`, `lerobot 0.7.1`, `ttnn` (editable `--no-deps`), and `ttml` (`_ttml.abi3.so` via `.pth`) coexist cleanly in one process with zero dependency conflicts.
+- **Gate 0b Hardware Smoke Tests (`tests/test_phase0_smoke.py`)**:
+  - **1-chip (`p150_mesh_graph_descriptor.textproto`, chip 0)**:
+    - NumPy 2.5.5 ↔ `ttml` BF16 round-trip verified (`max_abs_err=0.01411`).
+    - 30-step `TinyMLP` (`RMSNorm` + `SiLU` + `mse_loss` + `AdamW`) converged cleanly (`loss: 1.703125 -> 0.197266`, 9.34 s incl. cold JIT).
+  - **4-chip DDP (`bh_1_4_line_ring.textproto`, `FABRIC_2D_TORUS_X`, all 4 `p300c` chips)**:
+    - Discovered `bh_qb_1_4_ring_ring.textproto` expects 4 Ethernet links (for 4× p150) and fails on 2× p300c (`Expected 4 eth links`); switched `scripts/tt_env.sh 4chip` to `bh_1_4_line_ring.textproto` (`channels { count: 2 }`).
+    - 20-step `1×4` DDP training (`ttml.sync_gradients` + `AdamW`) converged cleanly (`mean_loss: 1.738281 -> 0.282227`, 9.84 s incl. cold CCL JIT) with **bit-identical parameters across all 4 chips** (`max_diff=0.0`).
+
+### Next Steps (Phase 1)
+1. Scaffold `tt_lerobot` package (`pyproject.toml`, `tt_lerobot/ops/`, `docs/porting/TOLERANCES.md`).
+2. Implement missing robotics ops via `ttml` / `ttml.autograd.Function`: masked Flow-Matching MSE, sinusoidal timestep embedding + `action_time_mlp`, `GeGLU`, and `π0.5` `adaRMS` + gated residual.
+3. Build and run `tests/test_ops_parity.py` verifying forward PCC & backward gradient L2 parity vs PyTorch for SmolVLA (`GQA 15/5, head_dim=64`, unequal `S_q != S_k` cross-attn) and `π0.5` (`GQA 8/1, head_dim=256`, joint block-causal mask, `knowledge_insulation` detached K/V) + single Expert Transformer layer.

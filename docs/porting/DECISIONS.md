@@ -44,5 +44,5 @@ Modeled on the porting discipline of [`changh95/tt_rsl_rl`](https://github.com/c
   - Known host pitfalls:
     1. Linux 7.0 `FileHugePages` + KMD 2.9.0 `MAP_PRIVATE` RO-pin livelock (> 2 MiB) & 64-bit AMD IOMMU IOVA range hitting Blackhole PCIe NoC window → always set `TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0` and copy `safetensors` > 32 MiB out of file-backed mmaps into anonymous RAM.
     2. Single-chip `p300c` isolation triggers UMD `CUSTOM` cluster fatal error unless `TT_MESH_GRAPH_DESC_PATH` points to `p150_mesh_graph_descriptor.textproto` (never set this when opening all 4 chips).
-    3. Multi-chip `ttml` on `P300_X2` requires an explicit 4-chip MGD (`tt-train/configs/mgd/bh_qb_1_4_ring_ring.textproto` or `p300_x2_mesh_graph_descriptor.textproto`) to prevent `Fabric Router Sync: Timeout`.
+    3. Multi-chip `ttml` on `P300_X2` (2-channel inter-chip Ethernet) requires **`tt-train/configs/mgd/bh_1_4_line_ring.textproto`** (`channels { count: 2 }`, `FABRIC_2D_TORUS_X`) rather than `bh_qb_1_4_ring_ring.textproto` (`channels { count: 4 }`, for 4× p150) to avoid channel-count fatal errors and `Fabric Router Sync: Timeout`.
 - **Decision**: Build `tt-metal --build-tt-train` natively on the Ubuntu 24.04 host against Python 3.12 (`./create_venv.sh --python-version 3.12`) and centralize all device/MGD/cache env vars in `scripts/tt_env.sh`.

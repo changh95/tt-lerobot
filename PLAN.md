@@ -28,7 +28,7 @@ See [`docs/porting/DECISIONS.md`](docs/porting/DECISIONS.md) for full ADRs and [
 | **Action Expert** | 16-layer Llama Expert (`train_expert_only=True` default), `action_time_mlp` (SiLU) | 18-layer Gemma-300M Expert with **`adaRMS`** + `knowledge_insulation` (detach VLM K/V) | `adaRMS` modulation + gated residual to be added via `ttml` ops / `ttml.autograd.Function` |
 | **Attention Pattern** | Alternating **cross-attn** (`S_q=50, S_k=prefix`) & joint self-attn | Joint block-causal self-attn (`concat([prefix, suffix])`, 4D mask) | `scaled_dot_product_attention_composite` **already supports arbitrary 4D masks, GQA, unequal `S_q != S_k`, and selective frozen-K/V grad skip**; fused `sdpa_fw`/`sdpa_bw` supports `Arbitrary` mask for `(1,1,S,S)` |
 | **Flow Matching Loss** | Masked per-step `F.mse_loss(u_t, v_t)` (Beta-sampled time `t`, Gaussian noise) | Masked per-step `F.mse_loss(u_t, v_t)` + optional `RTC` `prefix_mask` | `ttml.ops.loss.mse_loss` present; masked reduction + `action_is_pad` mask via `ttml.autograd.Function` / binary ops |
-| **Multi-Chip Parallelism** | 1-chip (`1×1`) & 4-chip DDP (`1×4` ring) | 4-chip `P300_X2` DDP / FSDP + `RunnerType.MemoryEfficient` | `ttml.fsdp`, `ttml.parallel`, `SFTTrainer` DDP, `bh_qb_1_4_ring_ring.textproto` **all present** |
+| **Multi-Chip Parallelism** | 1-chip (`1×1`) & 4-chip DDP (`1×4` ring) | 4-chip `P300_X2` DDP / FSDP + `RunnerType.MemoryEfficient` | `ttml.fsdp`, `ttml.parallel`, `SFTTrainer` DDP, `bh_1_4_line_ring.textproto` **all verified on hardware** |
 
 ---
 

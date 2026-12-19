@@ -17,16 +17,16 @@ Recorded: 2026-12-19 (Phase 0 preflight).
 ## Source Trees & Venv Plan
 | Component | Path / Version | Status |
 | :--- | :--- | :--- |
-| `tt-metal` + `tt-train` | `/home/ttuser/experiments/tt-metal` @ `fc953f683af` (2026-12-16) | Cloned; submodules & `--build-tt-train` build pending Phase 0 execution |
-| Python 3.12 Venv | `/home/ttuser/experiments/tt-lerobot/.venv` (system `/usr/bin/python3` 3.12.3, editable `ttnn --no-deps` + `ttml.pth`/`_ttml.pth` to avoid `tt-metal/requirements-dev.txt` `numpy<2` & `datasets<3` conflicts with LeRobot v0.7) | Pending Phase 0 (`scripts/phase0_setup.sh`) |
-| `lerobot` | `>= 0.7.1` (`lerobot[dataset,training,smolvla,pi]` — unmodified upstream) | Pending Phase 0 |
-| `tt-lerobot` | `/home/ttuser/experiments/tt-lerobot` (editable install `pip install -e .`) | Initialized locally |
+| `tt-metal` + `tt-train` | `/home/ttuser/experiments/tt-metal` @ `fc953f683af` (2026-12-16) | **Built** (`Release`, `--build-tt-train`, `--enable-ccache`, Python 3.12.3, 16.3 min) |
+| Python 3.12 Venv | `/home/ttuser/experiments/tt-lerobot/.venv` (Python 3.12.3, `numpy 2.5.5`, `torch 2.11.0+cpu`, `lerobot 0.7.1`, editable `ttnn --no-deps` + `ttml.pth`/`_ttml.pth`) | **Verified** (Gate 0a & 0b PASS) |
+| `lerobot` | `0.7.1` (`lerobot[dataset,training,smolvla,pi]` — unmodified upstream) | **Installed & verified** |
+| `tt-lerobot` | `/home/ttuser/experiments/tt-lerobot` | Active (`phase-0-done`) |
 
 ## Verified Mesh Graph Descriptors (in `/home/ttuser/experiments/tt-metal`)
 - **1-chip isolated (half-P300c)**: `tt_metal/fabric/mesh_graph_descriptors/p150_mesh_graph_descriptor.textproto`
 - **2-chip single-board P300c**: `tt_metal/fabric/mesh_graph_descriptors/p300_mesh_graph_descriptor.textproto` (or `tt-train/configs/mgd/bh_1_2_line_line.textproto`)
-- **4-chip QuietBox 2 (`P300_X2`, `1×4` ring for `ttml`)**: `tt-train/configs/mgd/bh_qb_1_4_ring_ring.textproto`
-- **4-chip QuietBox 2 (`P300_X2` default)**: `tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_graph_descriptor.textproto`
+- **4-chip QuietBox 2 (`P300_X2`, `1×4` ring for `ttml` — VERIFIED)**: `tt-train/configs/mgd/bh_1_4_line_ring.textproto` (`channels { count: 2 }`, `FABRIC_2D_TORUS_X`). Note: `bh_qb_1_4_ring_ring.textproto` assumes 4× p150 (`channels { count: 4 }`) and fails on 2× p300c (`Expected 4 eth links`).
+- **4-chip QuietBox 2 (`P300_X2` `2×2` default)**: `tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_graph_descriptor.textproto`
 
 ## Mandatory Runtime Guardrails (`scripts/tt_env.sh`)
 ```bash

@@ -37,7 +37,7 @@ case "$MODE" in
     ;;
   4chip)
     unset TT_VISIBLE_DEVICES
-    export TT_MESH_GRAPH_DESC_PATH="$TT_METAL_HOME/tt-train/configs/mgd/bh_qb_1_4_ring_ring.textproto"
+    export TT_MESH_GRAPH_DESC_PATH="$TT_METAL_HOME/tt-train/configs/mgd/bh_1_4_line_ring.textproto"
     ;;
   4chip-default)
     unset TT_VISIBLE_DEVICES
