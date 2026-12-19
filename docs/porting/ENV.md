@@ -18,7 +18,7 @@ Recorded: 2026-12-19 (Phase 0 preflight).
 | Component | Path / Version | Status |
 | :--- | :--- | :--- |
 | `tt-metal` + `tt-train` | `/home/ttuser/experiments/tt-metal` @ `fc953f683af` (2026-12-16) | Cloned; submodules & `--build-tt-train` build pending Phase 0 execution |
-| Python 3.12 Venv | `/home/ttuser/experiments/tt-metal/python_env` (`--python-version 3.12`) | Pending Phase 0 (`scripts/phase0_setup.sh`) |
+| Python 3.12 Venv | `/home/ttuser/experiments/tt-lerobot/.venv` (system `/usr/bin/python3` 3.12.3, editable `ttnn --no-deps` + `ttml.pth`/`_ttml.pth` to avoid `tt-metal/requirements-dev.txt` `numpy<2` & `datasets<3` conflicts with LeRobot v0.7) | Pending Phase 0 (`scripts/phase0_setup.sh`) |
 | `lerobot` | `>= 0.7.1` (`lerobot[dataset,training,smolvla,pi]` — unmodified upstream) | Pending Phase 0 |
 | `tt-lerobot` | `/home/ttuser/experiments/tt-lerobot` (editable install `pip install -e .`) | Initialized locally |
 

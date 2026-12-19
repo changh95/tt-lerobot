@@ -49,9 +49,12 @@ case "$MODE" in
     ;;
 esac
 
-if [ -d "$TT_METAL_HOME/python_env/bin" ]; then
+if [ -d "$REPO_ROOT/.venv/bin" ]; then
+  # shellcheck disable=SC1091
+  source "$REPO_ROOT/.venv/bin/activate"
+elif [ -d "$TT_METAL_HOME/python_env/bin" ]; then
   # shellcheck disable=SC1091
   source "$TT_METAL_HOME/python_env/bin/activate"
 fi
 
-echo "[tt_env] MODE=$MODE TT_VISIBLE_DEVICES=${TT_VISIBLE_DEVICES:-all} MGD=${TT_MESH_GRAPH_DESC_PATH:-default}"
+echo "[tt_env] MODE=$MODE TT_VISIBLE_DEVICES=${TT_VISIBLE_DEVICES:-all} MGD=${TT_MESH_GRAPH_DESC_PATH:-default} PY=$(command -v python)"

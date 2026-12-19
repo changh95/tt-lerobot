@@ -21,10 +21,13 @@
 - **Phase 0 Scripts Prepared**:
   - Added `scripts/tt_env.sh` (QuietBox 2 KMD 2.9.0 / Linux 7.0 / MGD topology selector) and `scripts/phase0_setup.sh` (submodules, Ubuntu 24.04 deps, `--build-tt-train`, Python 3.12 venv, LeRobot install).
 
-### Waiting / Blockers
-- **GitHub Push Auth**: Local repo committed and wired to `origin = https://github.com/changh95/tt-lerobot.git`; waiting for owner to configure GitHub credentials (PAT / SSH / `gh auth login`) before pushing `main`.
+- **GitHub Push**: Configured `gh auth setup-git` and pushed initial `PLAN.md`, `PROGRESS.md`, `docs/porting/{DECISIONS,ENV}.md`, and Phase 0 scripts to [`https://github.com/changh95/tt-lerobot`](https://github.com/changh95/tt-lerobot).
+- **Venv Conflict Prevention**: Audited `tt-metal/tt_metal/python_env/requirements-dev.txt` (`numpy<2`, `datasets<3`, `transformers==5.12.1`) vs LeRobot v0.7 (`numpy>=2`, `datasets>=4.8`, `transformers>=5.22`) and confirmed `_ttml` uses `nanobind STABLE_ABI`. Updated `scripts/phase0_setup.sh` to create a clean dedicated Python 3.12.3 `.venv` with `torch==2.11.0+cpu`, `lerobot[dataset,training,smolvla,pi]`, and `--no-deps` editable `ttnn` + `ttml.pth`/`_ttml.pth`.
+
+### In Progress
+- **Phase 0 Build**: Launching `scripts/phase0_setup.sh` (`tt-metal` submodules, Ubuntu 24.04 build deps, `./build_metal.sh --build-tt-train --enable-ccache --release`, Python 3.12.3 `.venv`, Gate 0a import verification).
 
 ### Next Steps
-1. Push initial plan, ADRs, ENV spec, and Phase 0 scripts to `https://github.com/changh95/tt-lerobot.git` once auth is configured.
-2. Execute `scripts/phase0_setup.sh` and clear Gate 0 (1-chip & 4-chip `ttml` smoke tests + `import ttnn, ttml, lerobot`).
+1. Verify Phase 0 build completion & Gate 0a (`import ttnn, ttml, lerobot` + numpy 2.x round-trip).
+2. Run 1-chip (`p150_mesh_graph_descriptor.textproto`) and 4-chip (`bh_qb_1_4_ring_ring.textproto`) `ttml` smoke tests to clear Gate 0.
 3. Start Phase 1 (`tests/test_ops_parity.py` for SmolVLA & `π0.5` attention/expert ops).
