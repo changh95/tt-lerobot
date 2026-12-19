@@ -12,6 +12,8 @@ dependencies = []
 
 [project.scripts]
 tt-lerobot-train = "tt_lerobot.train.smolvla_trainer:main"
+tt-lerobot-train-smolvla = "tt_lerobot.train.smolvla_trainer:main"
+tt-lerobot-train-pi05 = "tt_lerobot.train.pi05_trainer:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

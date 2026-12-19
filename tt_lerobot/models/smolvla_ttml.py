@@ -175,7 +175,7 @@ def _set_linear_weights(
     """Upload PyTorch [out, in] weight and optional [out] bias into a LinearLayer or LoraLinear."""
     dev = ttml.autograd.AutoContext.get_instance().get_device()
     out_f, in_f = weight_np.shape
-    w_4d = np.ascontiguousarray(weight_np, dtype=np.float32).reshape(1, 1, out_f, in_f)
+    w_4d = np.array(weight_np, dtype=np.float32, copy=True, order="C").reshape(1, 1, out_f, in_f)
     layer.weight.tensor.set_value(
         ttnn.from_torch(
             torch.from_numpy(w_4d),
@@ -185,7 +185,7 @@ def _set_linear_weights(
         )
     )
     if bias_np is not None and layer.bias is not None:
-        b_4d = np.ascontiguousarray(bias_np, dtype=np.float32).reshape(1, 1, 1, out_f)
+        b_4d = np.array(bias_np, dtype=np.float32, copy=True, order="C").reshape(1, 1, 1, out_f)
         layer.bias.tensor.set_value(
             ttnn.from_torch(
                 torch.from_numpy(b_4d),

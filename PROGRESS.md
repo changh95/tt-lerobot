@@ -25,7 +25,29 @@
 - **Venv Conflict Prevention**: Audited `tt-metal/tt_metal/python_env/requirements-dev.txt` (`numpy<2`, `datasets<3`, `transformers==5.12.1`) vs LeRobot v0.7 (`numpy>=2`, `datasets>=4.8`, `transformers>=5.22`) and confirmed `_ttml` uses `nanobind STABLE_ABI`. Updated `scripts/phase0_setup.sh` to create a clean dedicated Python 3.12.3 `.venv` with `torch==2.11.0+cpu`, `lerobot[dataset,training,smolvla,pi]`, and `--no-deps` editable `ttnn` + `ttml.pth`/`_ttml.pth`.
 
 ### In Progress
-- Ready for **Phase 3** (`π0.5` ~3.3B Action Expert + PaliGemma LoRA on 4-chip QuietBox 2 with `AdaRMS` + `knowledge_insulation` + direct export to `changh95/tt-pi-0.5`).
+- Moving to **Phase 4 & Priority 2**: Unified `tt-lerobot-train` dispatcher + `Trackio` logging + **Priority 2 (`ttnn` / `ttml` `lerobot-policy-server` Zenoh remote inference + `RTC trained` serving)** so checkpoints trained on Blackhole serve directly into unmodified `lerobot-rollout --inference.type=remote`.
+
+## 2026-12-19 — Phase 3 Complete (`phase-3-done`: Full 3.3B `π0.5` 1-Chip & 4-Chip DDP + VLM LoRA + Training-Time `RTC`)
+
+### Completed
+- **Full 18-Layer `π0.5` TTML Implementation (`tt_lerobot/models/pi05_ttml.py`)**:
+  - Exact layer-for-layer mirror of upstream `PI05Pytorch` + `PaliGemmaWithExpertModel` (18 PaliGemma-2B layers `width=2048, mlp=16384` + 18 Gemma-300M `AdaRMS` Action Expert layers `width=1024, mlp=4096`, `GQA 8/1`, `head_dim=256`, `GeGLU`, final `AdaRMSNorm`, native HF half-split RoPE via `apply_hf_rope`).
+  - Supports frozen PaliGemma-2B (`ttml.common.utils.no_grad()` zero-VLM-activation path), `precomputed_vlm_kv` fast path, PaliGemma-2B LoRA (`inject_vlm_lora`, 72 adapters), `knowledge_insulation` K/V detach, and training-time Real-Time Chunking (`rtc_training_max_delay > 0`, per-token `adarms_cond [B, 1, 50, 1024]`).
+  - Explicit `np.array(..., copy=True)` anonymous-RAM upload prevents Linux 7.0 / KMD 2.9.0 `MAP_PRIVATE` livelock even on 14.47 GB `lerobot/pi05_base` safetensors checkpoints.
+- **End-to-End `π0.5` Trainer & CLI (`tt-lerobot-train-pi05`, `tt_lerobot/train/pi05_trainer.py`)**:
+  - Auto-computes missing `q01`/`q99` quantile stats for datasets lacking them so `π0.5`'s `QUANTILES` normalizer works out of the box on any `LeRobotDataset` v3.
+  - Full 1-chip & 4-chip `1×4` ring DDP (`ttml.sync_gradients`) + native LeRobot checkpoint export & unmodified `PI05Policy.from_pretrained` verification.
+- **Gate 3a — Full 18-Layer `π0.5` Parity Suite (`tests/test_pi05_parity.py`) — 3/3 PASS**:
+  - Standard `π0.5` (`rtc_delay=0`): `pt_loss=1.609464`, `tt_loss=1.625000` (`rel=0.96%`); all 8 depth-sampled layers (`action_out_proj`, `expert_norm.dense`, `expert.17` MLP & AdaRMS, `expert.8`, `expert.0`, `time_mlp_in`, `action_in_proj`) gradient PCC **`0.999875 – 1.000000`**.
+  - Training-Time `RTC` `π0.5` (`rtc_delay=8`, per-token `AdaRMS`): `pt_loss=1.658930`, `tt_loss=1.671875` (`rel=0.78%`); all 8 gradient PCCs **`0.999882 – 1.000000`**.
+  - PaliGemma-2B LoRA (`r=8`, 72 adapters) + 18L `AdaRMS` Expert 10-step train + merged export to unmodified `PI05Policy`: `steady_step=176.2 ms`, `loss: 1.6406 → 0.6680`, merged export `exported_pt=0.662229` (`rel=0.87%`).
+- **Gate 3b — Real Pretrained 3.3B `lerobot/pi05_base` Fine-Tuning on `lerobot/svla_so101_pickplace` (100 steps, 3 cameras / 1,018 tokens/sample)**:
+
+| Mode | Chips | Global BS | Trainable / Device Params | Loss (`init → final`) | Device Step | Device Throughput | Wall Throughput | DDP Scaling | 4-Chip `max_diff` | Native Export & `from_pretrained` |
+| :--- | :---: | :---: | ---: | :---: | ---: | ---: | ---: | :---: | :---: | :---: |
+| Gemma-300M `AdaRMS` Expert (`1×1`) | 1 | 2 | 430.1M / 2.41B | `0.334 → 0.124` | 249.9 ms | **8.00 samples/s** | 7.29 samples/s | 1.00× | — | **PASS** |
+| Gemma-300M `AdaRMS` Expert (`1×4` DDP) | 4 | 8 | 430.1M / 2.41B | `0.312 → 0.087` | 280.8 ms | **28.49 samples/s** | 20.93 samples/s | **3.56× (89.0%)** | **`0.000000`** | **PASS** |
+| PaliGemma-2B LoRA (`r=8`) + `AdaRMS` Expert + `RTC(delay=8)` (`1×4` DDP) | 4 | 4 | 431.1M / 2.41B | `0.356 → 0.115` | 332.2 ms | **12.04 samples/s** | 10.52 samples/s | — | **`0.000000`** | **PASS** (LoRA merged + `RTC`) |
 
 ## 2026-12-19 — Phase 2 Complete (`phase-2-done`: SmolVLA Full 16-Layer 1-Chip & 4-Chip DDP)
 

@@ -18,7 +18,7 @@ Bringing **Hugging Face [LeRobot](https://github.com/huggingface/lerobot) (v0.7+
 
 | Priority | Track | Stack | Status |
 | :--- | :--- | :--- | :--- |
-| **1 (Active)** | **`lerobot-train` on Blackhole** — VLA LoRA & Action Expert fine-tuning (**`SmolVLA` → `π0.5`**, 1-chip & 4-chip DDP/FSDP) | `tt-train` (`ttml`) + unmodified `lerobot` | **Phase 2 Done** (`phase-2-done`: SmolVLA 1-chip & 4-chip DDP) → Phase 3 (`π0.5`) |
+| **1 (Active)** | **`lerobot-train` on Blackhole** — VLA LoRA & Action Expert fine-tuning (**`SmolVLA` & `π0.5`**, 1-chip & 4-chip DDP + Training-Time `RTC`) | `tt-train` (`ttml`) + unmodified `lerobot` | **Phase 3 Done** (`phase-3-done`: `SmolVLA` + `π0.5` 3.3B 4-chip DDP) → Phase 4 & Priority 2 |
 | **2** | **`lerobot-policy-server` (Zenoh) + `RTC (trained)`** | `ttnn` + Zenoh + `lerobot_policy_tt_*` plugin | Planned |
 | **3** | **4-Chip System 2 (VLM Planner) + System 1 (VLA) & `lerobot-annotate`** | `vLLM TT Plugin` (`Qwen3.6-27B` / `Qwen3-VL`) + `ttnn` | Planned |
 | **4** | **`Robometer-4B` (`lerobot-score`) Reward Model** | `ttnn` (`Qwen3-VL-4B` prefill) | Planned |
