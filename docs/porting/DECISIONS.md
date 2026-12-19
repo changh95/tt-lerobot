@@ -46,3 +46,16 @@ Modeled on the porting discipline of [`changh95/tt_rsl_rl`](https://github.com/c
     2. Single-chip `p300c` isolation triggers UMD `CUSTOM` cluster fatal error unless `TT_MESH_GRAPH_DESC_PATH` points to `p150_mesh_graph_descriptor.textproto` (never set this when opening all 4 chips).
     3. Multi-chip `ttml` on `P300_X2` (2-channel inter-chip Ethernet) requires **`tt-train/configs/mgd/bh_1_4_line_ring.textproto`** (`channels { count: 2 }`, `FABRIC_2D_TORUS_X`) rather than `bh_qb_1_4_ring_ring.textproto` (`channels { count: 4 }`, for 4× p150) to avoid channel-count fatal errors and `Fabric Router Sync: Timeout`.
 - **Decision**: Build `tt-metal --build-tt-train` natively on the Ubuntu 24.04 host against Python 3.12 (`./create_venv.sh --python-version 3.12`) and centralize all device/MGD/cache env vars in `scripts/tt_env.sh`.
+
+---
+
+## ADR-0005 — Native HF Half-Split RoPE (`apply_hf_rope`) for `head_dim > 128` (`π0.5`)
+- **Status**: Accepted (Measured on Blackhole chip 0, 2026-12-19)
+- **Context**:
+  - `ttml.ops.rope.rope` wraps `ttnn::experimental::rotary_embedding_llama` with `ComputeKernelConfig::precise()` (`fp32_dest_acc_en=True`), which triggers `TT_FATAL: If head_dim is > 128, fp32_dest_acc_en must be False` on `π0.5` (`head_dim=256`).
+  - Additionally, `ttml.ops.rope.rope` uses interleaved channel pairs `(2i, 2i+1)`, requiring Q/K weight row/column permutation for HuggingFace checkpoints.
+- **Decision**: Implement `apply_hf_rope` + `build_hf_rope_cos_sin` directly in `tt_lerobot/ops/rope.py` using tile-aligned `ttml.ops` (`slice`, `mul`, `sub`, `add`, `concat`) in HuggingFace half-split layout.
+- **Consequences**:
+  - Works natively for any even tile-aligned `head_dim` (including `π0.5` `head_dim=256` with full layer forward PCC `0.999938` and backward grad PCC `0.999849` vs PyTorch FP32).
+  - Eliminates Q/K weight permutation at load/export time, simplifying 1:1 HuggingFace safetensors interoperability and LoRA merging.
+  - Keep `unpermute_hf_qk_rows` / `ttml.ops.rope` available as an optional fast path for `head_dim <= 128` models if profiling warrants it.

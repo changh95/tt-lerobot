@@ -25,7 +25,27 @@
 - **Venv Conflict Prevention**: Audited `tt-metal/tt_metal/python_env/requirements-dev.txt` (`numpy<2`, `datasets<3`, `transformers==5.12.1`) vs LeRobot v0.7 (`numpy>=2`, `datasets>=4.8`, `transformers>=5.22`) and confirmed `_ttml` uses `nanobind STABLE_ABI`. Updated `scripts/phase0_setup.sh` to create a clean dedicated Python 3.12.3 `.venv` with `torch==2.11.0+cpu`, `lerobot[dataset,training,smolvla,pi]`, and `--no-deps` editable `ttnn` + `ttml.pth`/`_ttml.pth`.
 
 ### In Progress
-- Moving to **Phase 1** (`tests/test_ops_parity.py` + `tt_lerobot/ops/`).
+- Moving to **Phase 2** (`SmolVLA` full 16-layer `SmolVLMWithExpertTTML` + `LeRobotDataset` trainer + 1-chip/4-chip DDP fine-tuning & `lerobot-eval`).
+
+## 2026-12-19 — Phase 1 Complete (`phase-1-done`)
+
+### Completed
+- **Package Scaffold & Robotics Ops (`tt_lerobot/ops/`)**:
+  - Created editable package `tt-lerobot` (`pyproject.toml`) and `docs/porting/TOLERANCES.md`.
+  - Implemented `masked_mse_loss` (Flow-Matching + `action_is_pad` / RTC prefix mask), `masked_l1_loss` (custom `ttml.autograd.Function`), `GemmaRMSNorm` (`1 + w`), `AdaRMSNorm` + `gated_residual` (`PiGemmaRMSNorm` shared & per-token cond), `SwiGLUMLP`, `GeGLUMLP` (`GeluVariant.Tanh`), `vla_sdpa`, `apply_hf_rope` / `build_hf_rope_cos_sin`, `pad_dim_to_multiple` / `unpad_dim`, and `load_safetensors_anon_ram` (Linux 7.0 / KMD 2.9.0 safe loader).
+- **Hardware Findings (Blackhole Chip 0)**:
+  - Verified SmolVLA's non-32-multiple `expert_hidden_size=720` works natively in `ttml` `LinearLayer` / `SwiGLUMLP` / `RMSNorm` with zero manual padding.
+  - Discovered `ttml.ops.rope` (`rotary_embedding_llama` with `fp32_dest_acc_en=True`) rejects `head_dim > 128` (`π0.5` `head_dim=256`); resolved via native HF half-split `apply_hf_rope` (`ADR-0005`), eliminating Q/K checkpoint permutation too.
+- **Gate 1 Parity Suite (`tests/test_ops_parity.py`) — 10/10 PASS in 13.02 s**:
+  - `masked_mse_loss` (`chunk=50, A=32`): `loss_rel=0.00193`, `grad_pcc=0.999996`, `grad_rel_l2=0.00765`
+  - `masked_l1_loss`: `loss_rel=0.00103`, `grad_pcc=1.000000`, `grad_rel_l2=0.00574`
+  - `GemmaRMSNorm` (`D=1024`): `out=0.999996`, `dx=0.999993`, `dw=0.999991`
+  - `AdaRMSNorm` + `gated_residual` (`per_token=False/True`, `D=1024, S=50`): `out=0.999990`, `dx=0.999984`, `dcond=0.999989`, `dW=0.999989`, `db=0.999990`
+  - `SwiGLUMLP` (`H=720, I=2048`): `out=0.999984`, `dx=0.999980`, `dWg=0.999982`, `dWd=0.999981`
+  - `GeGLUMLP` (`H=1024, I=4096`): `out=0.999983`, `dx=0.999977`, `dWg=0.999977`, `dWd=0.999980`
+  - `SmolVLA` Cross-Attn + RoPE (`S_q=50, S_k=96, GQA=15/5, D=64`): `out=0.999989`, `dx=0.999972`, `dWq=0.999972`, `dWk=0.999971`, `dWv=0.999986`, `dWo=0.999987`
+  - **`π0.5` Full Joint Expert Layer** (`D=256, GQA=8/1, AdaRMS, GeGLU, knowledge_insulation`): `out=0.999938`, `dx=0.999849`, `dcond=0.999887`, `dWq=0.999794`, `dWd=0.999915`
+  - 10-step `AdamW` trajectory vs PyTorch BF16: `0.5273 -> 0.0179` (`0.68%` rel diff vs PyTorch `0.0178`)
 
 ## 2026-12-19 — Phase 0 Complete (`phase-0-done`)
 
