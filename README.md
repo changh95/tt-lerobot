@@ -19,7 +19,7 @@ Bringing **Hugging Face [LeRobot](https://github.com/huggingface/lerobot) (v0.7+
 | Priority | Track | Stack | Status |
 | :--- | :--- | :--- | :--- |
 | **1** | **`lerobot-train` on Blackhole** — VLA LoRA & Action Expert fine-tuning (**`SmolVLA` & `π0.5`**, 1-chip & 4-chip DDP + Training-Time `RTC`) | `tt-train` (`ttml`) + unmodified `lerobot` | **Done** (`phase-3-done`: `SmolVLA` + `π0.5` 3.3B 4-chip DDP) |
-| **2** | **`lerobot-policy-server` (Zenoh) + `RTC (trained)`** | `ttml` KV-cached Euler + Zenoh (`PolicyServer`) | **Done** (`priority-2-done`: live Zenoh `chunk` & `rtc_trained` PASS) |
+| **2** | **`lerobot-policy-server` (Zenoh) + `RTC (trained)`** | `ttnn` SigLIP + `ttml` KV-cached Euler + Zenoh (`PolicyServer`) | **Done** (`priority-2-done` + `track-3-done`: `134.9 ms` SmolVLA, `255.6 ms` 3.3B `π0.5`, live Zenoh `chunk` & `rtc_trained` PASS) |
 | **3** | **Dual-Chip System 2 (VLM Planner) + System 1 (VLA) & `lerobot-annotate`** | Native Blackhole `ttnn` (`Qwen3-VL-4B`, `46.9 tok/s`) + `ttml` Zenoh | **Done** (`priority-3-done`: `VlmPlanner`, `lerobot-annotate`, & simultaneous Chip 2 + Chip 0 PASS) |
 | **4** | **`Robometer-4B` (`lerobot-score`) + `TOPReward` Reward Models** | Native Blackhole `ttnn` (`Qwen3-VL-4B` prefill, 1-chip & 4-chip) | **Done** (`priority-4-done`: `Robometer-4B` `0.99986` PCC / `14.9×`, `TOPReward` `0.089` nats / `10.0×`, 4-chip `47.8 fps` PASS) |
-| **5 (Next)** | **Inference & Eval Deepening** — On-device Blackhole `SigLIP`, `tt-pi-0.5` adapter, sim eval | `ttnn` + `lerobot-eval` | In Progress |
+| **5** | **Inference & Eval Deepening** — On-device Blackhole `SigLIP`, `tt-pi-0.5` adapter, sim eval | `ttnn` (`SigLIP` `25.8×`) + `tt-lerobot-eval` (`lerobot-eval`) | **Done** (`track-3-done`: `SigLIP` `0.99993` PCC / `3×` e2e speedup, `tt-pi-0.5` adapter, & `PushT-v0` closed-loop eval PASS) |

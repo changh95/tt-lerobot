@@ -20,6 +20,7 @@ import ttml
 import ttnn
 
 from tt_lerobot.models.pi05_ttml import PI05FlowMatchingTTML, PI05TTMLConfig
+from tt_lerobot.models.siglip_ttnn import SigLIPVisionTTNN
 from tt_lerobot.models.smolvla_ttml import SmolVLAFlowMatchingTTML, SmolVLATTMLConfig
 from tt_lerobot.ops.attention import make_attention_mask_tensor
 from tt_lerobot.ops.rope import build_hf_rope_cos_sin
@@ -36,14 +37,18 @@ def _upload_bf16(arr: np.ndarray) -> ttml.autograd.Tensor:
 
 
 class TTSmolVLAInferenceEngine:
-    """KV-cached Blackhole Euler denoiser for unmodified ``SmolVLAPolicy``."""
+    """KV-cached Blackhole Euler denoiser (+ on-device ``ttnn`` SigLIP) for unmodified ``SmolVLAPolicy``."""
 
-    def __init__(self, pt_policy) -> None:
+    def __init__(self, pt_policy, *, use_tt_vision: bool = True) -> None:
         self.pt_policy = pt_policy
+        self.use_tt_vision = use_tt_vision
         self.tt_cfg = SmolVLATTMLConfig.from_smolvla_policy(pt_policy)
         self.tt_model = SmolVLAFlowMatchingTTML(self.tt_cfg)
         self.tt_model.load_from_smolvla_policy(pt_policy)
         self.tt_model.eval()
+        self.tt_vision: Optional[SigLIPVisionTTNN] = (
+            SigLIPVisionTTNN.from_smolvla_policy(pt_policy) if use_tt_vision else None
+        )
 
     @torch.no_grad()
     def sample_actions(
@@ -71,11 +76,19 @@ class TTSmolVLAInferenceEngine:
         else:
             noise = noise.to(device=device, dtype=torch.float32)
 
-        # 1. Frozen image + language prefix embeddings on host CPU
+        # 1. Image embeddings (batched on Blackhole ttnn SigLIP when enabled) + language token embeddings
+        img_embs_list: List[torch.Tensor]
+        if self.tt_vision is not None and len(images) > 0:
+            stacked = torch.cat(list(images), dim=0)
+            all_img_embs = self.tt_vision(stacked)
+            img_embs_list = list(all_img_embs.split([int(im.shape[0]) for im in images], dim=0))
+        else:
+            img_embs_list = [vwe.embed_image(img).float() for img in images]
+
         embs = []
         pad_masks = []
         att_masks: List[int] = []
-        for img, img_mask in zip(images, img_masks, strict=False):
+        for img, img_emb, img_mask in zip(images, img_embs_list, img_masks, strict=False):
             if m.add_image_special_tokens:
                 start_tok = (
                     vwe.embed_language_tokens(m.global_image_start_token.to(img.device))
@@ -86,7 +99,6 @@ class TTSmolVLAInferenceEngine:
                 pad_masks.append(torch.ones((bsize, start_tok.shape[1]), dtype=torch.bool))
                 att_masks += [0] * start_tok.shape[1]
 
-            img_emb = vwe.embed_image(img).float()
             img_emb = img_emb * math.sqrt(img_emb.shape[-1])
             embs.append(img_emb)
             pad_masks.append(img_mask[:, None].expand(bsize, img_emb.shape[1]))
@@ -203,14 +215,18 @@ class TTSmolVLAInferenceEngine:
 
 
 class TTPI05InferenceEngine:
-    """KV-cached Blackhole Euler denoiser for unmodified ``PI05Policy`` (supports ``chunk`` & ``rtc_trained``)."""
+    """KV-cached Blackhole Euler denoiser (+ on-device ``ttnn`` SigLIP-SO400M) for unmodified ``PI05Policy``."""
 
-    def __init__(self, pt_policy) -> None:
+    def __init__(self, pt_policy, *, use_tt_vision: bool = True) -> None:
         self.pt_policy = pt_policy
+        self.use_tt_vision = use_tt_vision
         self.tt_cfg = PI05TTMLConfig.from_pi05_policy(pt_policy, train_expert_only=True, include_vlm_layers=True)
         self.tt_model = PI05FlowMatchingTTML(self.tt_cfg)
         self.tt_model.load_from_pi05_policy(pt_policy)
         self.tt_model.eval()
+        self.tt_vision: Optional[SigLIPVisionTTNN] = (
+            SigLIPVisionTTNN.from_pi05_policy(pt_policy) if use_tt_vision else None
+        )
 
     @torch.no_grad()
     def sample_actions(
@@ -243,10 +259,20 @@ class TTPI05InferenceEngine:
         else:
             noise = noise.to(device=device, dtype=torch.float32)
 
-        # 1. Frozen SigLIP + PaliGemma token embeddings on host CPU
-        prefix_embs, prefix_pad_masks, prefix_att_masks = m.embed_prefix(
-            images, img_masks, tokens, masks, states, state_masks
-        )
+        # 1. Image embeddings (on-device Blackhole ttnn SigLIP-SO400M when enabled) + language prefix
+        if self.tt_vision is not None and len(images) > 0 and all(im.ndim == 4 for im in images):
+            orig_embed_image = m.paligemma_with_expert.embed_image
+            m.paligemma_with_expert.embed_image = lambda _img, **kw: self.tt_vision(_img).to(dtype=_img.dtype)
+            try:
+                prefix_embs, prefix_pad_masks, prefix_att_masks = m.embed_prefix(
+                    images, img_masks, tokens, masks, states, state_masks
+                )
+            finally:
+                m.paligemma_with_expert.embed_image = orig_embed_image
+        else:
+            prefix_embs, prefix_pad_masks, prefix_att_masks = m.embed_prefix(
+                images, img_masks, tokens, masks, states, state_masks
+            )
         prefix_embs_np = prefix_embs.float().cpu().numpy().astype(np.float32)
         seq_p = prefix_pad_masks.shape[1]
 
@@ -344,17 +370,36 @@ class TTPI05InferenceEngine:
         )
 
 
-def attach_tt_inference(policy) -> Any:
-    """Attach the appropriate Blackhole TTML/TTNN inference engine onto a loaded LeRobot policy."""
+def attach_tt_inference(
+    policy,
+    *,
+    engine: str = "ttml",
+    backend: Any = None,
+    backend_spec: Optional[str] = None,
+    use_tt_vision: bool = True,
+) -> Any:
+    """Attach the appropriate Blackhole TTML/TTNN or external megakernel inference engine."""
     policy_type = getattr(policy.config, "type", None)
     if policy_type == "smolvla":
-        engine = TTSmolVLAInferenceEngine(policy)
-        policy.model.sample_actions = engine.sample_actions
-        policy._tt_inference_engine = engine
-        return engine
+        if engine != "ttml":
+            raise ValueError(f"Unsupported engine={engine!r} for SmolVLA (only 'ttml' is supported)")
+        eng = TTSmolVLAInferenceEngine(policy, use_tt_vision=use_tt_vision)
+        policy.model.sample_actions = eng.sample_actions
+        policy._tt_inference_engine = eng
+        return eng
     if policy_type == "pi05":
-        engine = TTPI05InferenceEngine(policy)
-        policy.model.sample_actions = engine.sample_actions
-        policy._tt_inference_engine = engine
-        return engine
+        if engine == "megakernel":
+            from .tt_pi05_adapter import attach_tt_pi05_megakernel
+
+            return attach_tt_pi05_megakernel(
+                policy,
+                backend=backend,
+                backend_spec=backend_spec,
+            )
+        if engine != "ttml":
+            raise ValueError(f"Unsupported engine={engine!r} for pi05 (expected 'ttml' or 'megakernel')")
+        eng = TTPI05InferenceEngine(policy, use_tt_vision=use_tt_vision)
+        policy.model.sample_actions = eng.sample_actions
+        policy._tt_inference_engine = eng
+        return eng
     raise ValueError(f"Unsupported policy type for Blackhole inference engine: {policy_type!r}")

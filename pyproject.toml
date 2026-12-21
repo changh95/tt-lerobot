@@ -17,6 +17,7 @@ tt-lerobot-train-pi05 = "tt_lerobot.train.pi05_trainer:main"
 tt-lerobot-policy-server = "tt_lerobot.serve.policy_server:main"
 tt-lerobot-vlm-server = "tt_lerobot.vlm.openai_server:main"
 tt-lerobot-score = "tt_lerobot.rewards.score_cli:main"
+tt-lerobot-eval = "tt_lerobot.eval.eval_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

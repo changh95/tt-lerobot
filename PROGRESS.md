@@ -24,9 +24,36 @@
 - **GitHub Push**: Configured `gh auth setup-git` and pushed initial `PLAN.md`, `PROGRESS.md`, `docs/porting/{DECISIONS,ENV}.md`, and Phase 0 scripts to [`https://github.com/changh95/tt-lerobot`](https://github.com/changh95/tt-lerobot).
 - **Venv Conflict Prevention**: Audited `tt-metal/tt_metal/python_env/requirements-dev.txt` (`numpy<2`, `datasets<3`, `transformers==5.12.1`) vs LeRobot v0.7 (`numpy>=2`, `datasets>=4.8`, `transformers>=5.22`) and confirmed `_ttml` uses `nanobind STABLE_ABI`. Updated `scripts/phase0_setup.sh` to create a clean dedicated Python 3.12.3 `.venv` with `torch==2.11.0+cpu`, `lerobot[dataset,training,smolvla,pi]`, and `--no-deps` editable `ttnn` + `ttml.pth`/`_ttml.pth`.
 
-### In Progress
-- Priorities 1, 2, 3, and 4 are all verified end-to-end on QuietBox 2 (`phase-3-done`, `priority-2-done`, `priority-3-done`, `priority-4-done`).
-- Next up: **Track 3 (Priority 5)** — on-device Blackhole `ttnn` `SigLIP` vision encoders (SmolVLA 512×512 & `π0.5` SO400M 224×224), `changh95/tt-pi-0.5` megakernel adapter for `tt-lerobot-policy-server`, and simulation evaluation (`lerobot-eval`).
+### Status
+- **All 5 Roadmap Tracks Complete on QuietBox 2 (`phase-3-done`, `priority-2-done`, `priority-3-done`, `priority-4-done`, `track-3-done`)**:
+  1. `lerobot-train`: 1-chip & 4-chip DDP fine-tuning for SmolVLA + 3.3B `π0.5` (+ VLM LoRA + Training-Time `RTC`).
+  2. `lerobot-policy-server` (Zenoh): KV-cached Blackhole inference (`134.9 ms` SmolVLA, `255.6 ms` 3.3B `π0.5`) + `RTC (trained)` + `changh95/tt-pi-0.5` megakernel adapter.
+  3. Dual-Chip System 2 + System 1 & `lerobot-annotate`: Blackhole `Qwen3-VL-4B-Instruct` (`46.9 tok/s`) OpenAI server running simultaneously on Chip 2 alongside Zenoh `PolicyServer` on Chip 0.
+  4. `Robometer-4B` & Zero-Shot `TOPReward`: Native Blackhole `ttnn` prefill (`14.9×` & `10.0×` single-chip speedup) + 4-chip episode-parallel `tt-lerobot-score` (`47.78 frames/s`).
+  5. Inference & Eval Deepening: On-device Blackhole `ttnn` SigLIP (`14.3×` SmolVLA, `25.8×` `π0.5` SO400M), `tt-pi-0.5` megakernel adapter, and closed-loop `tt-lerobot-eval` (`gym_pusht/PushT-v0`).
+
+## 2026-12-21 — Track 3 Complete (`track-3-done`: On-Device Blackhole `SigLIP`, `tt-pi-0.5` Adapter, & Closed-Loop `lerobot-eval`)
+
+### Completed
+- **On-Device Blackhole `ttnn` SigLIP Vision Encoders (`tt_lerobot/models/siglip_ttnn.py`)**:
+  - Runs on the **same open Blackhole mesh device** already used by `ttml` (`ttml.autograd.AutoContext.get_instance().get_device()`), eliminating host CPU vision bottlenecks with zero second device handle.
+  - Ports BOTH:
+    - **SmolVLA SigLIP (`512×512`, `patch=16`, 1024 patches, 12L `H=768, I=3072, heads=12`) + on-device 4×4 pixel-shuffle `SmolVLMConnector` (`12288 -> 960`)**: **`PCC = 0.999714`**, **`18.2 ms` vs `259.8 ms` CPU (`14.3×` speedup)**.
+    - **`π0.5` SigLIP-SO400M (`224×224`, `patch=14`, 256 patches, 27L `H=1152, I=4304->4320, heads=16, head_dim=72->96` with exact `scale=1/sqrt(72)`) + `PaliGemmaMultiModalProjector` (`1152 -> 2048`)**: **`PCC = 0.999931`**, **`20.3 ms` vs `522.5 ms` CPU (`25.8×` speedup)**.
+  - Wired into `TTSmolVLAInferenceEngine` and `TTPI05InferenceEngine` (`tt_lerobot/serve/engines.py`, default `use_tt_vision=True`), slashing end-to-end 10-step Blackhole inference latency:
+    - **SmolVLA (`2× 512×512` + 16L VLM + 10-step Expert)**: `446.9 ms` → **`134.9 ms`** (`119.6 ms` raw `sample_actions`, **`3.31×` faster e2e**, `Action PCC = 0.999907`).
+    - **3.3B `π0.5` (`2× 224×224` + 18L PaliGemma-2B + 10-step AdaRMS Expert)**: `760.0 ms` → **`255.6 ms`** (`chunk`, **`2.97×` faster e2e**, `PCC = 0.999930`); `763.3 ms` → **`265.4 ms`** (`rtc_trained delay=4`, **`2.88×` faster e2e**, `PCC = 0.999272`).
+  - Re-verified `tests/test_remote_policy_server.py` (2/2 PASS, including live Zenoh `PolicyServer` for both SmolVLA and `π0.5` `RTC_TRAINED`).
+- **`changh95/tt-pi-0.5` Pluggable Megakernel Adapter (`tt_lerobot/serve/tt_pi05_adapter.py`)**:
+  - Defines `PI05MegakernelBackend` protocol, `resolve_pi05_megakernel_backend` (`TT_PI05_BACKEND="pkg.mod:Class"`), and `TTPI05MegakernelAdapter` wired into `attach_tt_inference(..., engine="megakernel")` and `tt-lerobot-policy-server` (`TT_LEROBOT_ENGINE=megakernel`, example YAML `examples/remote_inference/pi05_megakernel_server.yaml`).
+  - Extracts LeRobot `RTC mode="trained"` hard-prefix tensors (`hard_prefix`, `hard_prefix_mask`) for megakernels advertising `supports_rtc_trained=True` and supports seamless fallback to `TTPI05InferenceEngine` otherwise.
+- **Closed-Loop Blackhole Simulation Evaluation (`tt-lerobot-eval`, `tt_lerobot/eval/eval_cli.py`)**:
+  - Drop-in Blackhole wrapper around unmodified `lerobot.scripts.lerobot_eval.eval_policy_all`, supporting any LeRobot gym suite (`pusht`, `aloha`, `libero`, `metaworld`, ...), MP4 rollout recording, and `eval_info.json`.
+  - Fixed `tt_lerobot/train/pi05_trainer.py` import (`lerobot.utils.feature_utils.dataset_to_policy_features`).
+  - **100% Blackhole Train → Blackhole Inference → Simulation Eval Closed Loop**:
+    - Trained `SmolVLA` on `lerobot/pusht` across **4 Blackhole chips** (`100 steps`, `batch_size=16`, `12.03 s` wall, **`167.4 samples/s`**, `loss: 0.852 → 0.443`, `max_shard_diff = 0.0`, exported to `outputs/smolvla_pusht_4chip/pretrained_model`).
+    - Evaluated that checkpoint via unmodified `eval_policy_all` on Blackhole Chip 0 (`ttnn` SigLIP + `ttml` VLM/Expert) inside headless `gym_pusht/PushT-v0`: **2 episodes × 100 steps completed in `1.16 s` (`0.58 s/episode`, `172.7 env steps/s`)**, writing `eval_info.json` and valid MP4 video (`11.6 KB`).
+- **Verification (`tests/test_siglip_and_eval.py`)**: **3/3 PASS in 146.7 s on QuietBox 2**.
 
 ## 2026-12-21 — Priority 4 Complete (`priority-4-done`: Blackhole `Robometer-4B`, Zero-Shot `TOPReward`, & 4-Chip `tt-lerobot-score`)
 

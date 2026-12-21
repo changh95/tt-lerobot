@@ -11,6 +11,7 @@ Usage:
 """
 
 import logging
+import os
 import signal
 from collections.abc import Callable
 from copy import deepcopy
@@ -50,7 +51,14 @@ from .engines import attach_tt_inference
 logger = logging.getLogger(__name__)
 
 
-def load_tt_deployment(cfg: ServerConfig) -> tuple[PolicyRunner, str]:
+def load_tt_deployment(
+    cfg: ServerConfig,
+    *,
+    engine: str | None = None,
+    backend: Any = None,
+    backend_spec: str | None = None,
+    use_tt_vision: bool = True,
+) -> tuple[PolicyRunner, str]:
     """Load, attach Blackhole TT inference engine, pin artifact identity, and warm up."""
     action_feature = cfg.action_feature
     if action_feature is None:
@@ -89,7 +97,15 @@ def load_tt_deployment(cfg: ServerConfig) -> tuple[PolicyRunner, str]:
         policy = policy_class.from_pretrained(path, config=policy_cfg)
 
     policy.to("cpu").eval()
-    attach_tt_inference(policy)
+    resolved_engine = engine or os.environ.get("TT_LEROBOT_ENGINE", "ttml")
+    resolved_backend_spec = backend_spec or os.environ.get("TT_PI05_BACKEND")
+    attach_tt_inference(
+        policy,
+        engine=resolved_engine,
+        backend=backend,
+        backend_spec=resolved_backend_spec,
+        use_tt_vision=use_tt_vision,
+    )
 
     preprocessor, postprocessor = make_pre_post_processors(
         policy_cfg=policy_cfg,
