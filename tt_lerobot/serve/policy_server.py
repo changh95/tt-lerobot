@@ -10,8 +10,6 @@ Usage:
   tt-lerobot-policy-server --config_path=server.yaml
 """
 
-from __future__ import annotations
-
 import logging
 import signal
 from collections.abc import Callable

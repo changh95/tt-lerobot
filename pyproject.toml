@@ -15,6 +15,7 @@ tt-lerobot-train = "tt_lerobot.train.smolvla_trainer:main"
 tt-lerobot-train-smolvla = "tt_lerobot.train.smolvla_trainer:main"
 tt-lerobot-train-pi05 = "tt_lerobot.train.pi05_trainer:main"
 tt-lerobot-policy-server = "tt_lerobot.serve.policy_server:main"
+tt-lerobot-vlm-server = "tt_lerobot.vlm.openai_server:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

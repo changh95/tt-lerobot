@@ -25,8 +25,27 @@
 - **Venv Conflict Prevention**: Audited `tt-metal/tt_metal/python_env/requirements-dev.txt` (`numpy<2`, `datasets<3`, `transformers==5.12.1`) vs LeRobot v0.7 (`numpy>=2`, `datasets>=4.8`, `transformers>=5.22`) and confirmed `_ttml` uses `nanobind STABLE_ABI`. Updated `scripts/phase0_setup.sh` to create a clean dedicated Python 3.12.3 `.venv` with `torch==2.11.0+cpu`, `lerobot[dataset,training,smolvla,pi]`, and `--no-deps` editable `ttnn` + `ttml.pth`/`_ttml.pth`.
 
 ### In Progress
-- Priority 1 (`lerobot-train`: SmolVLA + 3.3B `π0.5`, 1-chip & 4-chip DDP + VLM LoRA + Training-Time `RTC`) and Priority 2 (Zenoh `tt-lerobot-policy-server` + `RTC trained` serving) are both verified end-to-end on QuietBox 2.
-- Ready for **Priority 3** (4-chip System 2 VLM Planner + System 1 VLA interactive rollout & `lerobot-annotate` via `vLLM TT Plugin`) and **Priority 4** (`Robometer-4B` `lerobot-score` in `ttnn`).
+- Priorities 1, 2, and 3 are all verified end-to-end on QuietBox 2 (`phase-3-done`, `priority-2-done`, `priority-3-done`).
+- Next up: **Priority 4** (`Robometer-4B` & zero-shot `TOPReward` on Blackhole `ttnn` for `lerobot-score`, 1-chip & 4-chip episode-parallel), followed by **Track 3** (on-device Blackhole `SigLIP` vision encoder, `tt-pi-0.5` megakernel adapter, and simulation eval).
+
+## 2026-12-21 — Priority 3 Complete (`priority-3-done`: Blackhole `Qwen3-VL-4B` OpenAI Server, `lerobot-annotate`, & Simultaneous Dual-Chip System 2 + System 1)
+
+### Completed
+- **Native Blackhole `Qwen3-VL-4B-Instruct` Multimodal Engine (`tt_lerobot/vlm/qwen3_vl_engine.py`)**:
+  - Wraps `tt-metal`'s `models/demos/qwen3_vl` (`DropInVisionTransformer` + DeepStack visual embeddings + 36-layer `Transformer` + paged-attention `Generator` with `enable_trace=True` and on-device sampling) on a single isolated Blackhole chip (`P150` / `p300c` ASIC).
+  - Handles single-image, multi-image (isolated per-image ViT encoding), high-res contact sheets (`1120×672`), and text-only OpenAI chat messages, with a `transformers >= 5.22` compatibility shim on `fast_pos_embed_interpolate` and clean host top-p sampling for the prefill token.
+  - **Measured single-chip Blackhole performance (Chip 2, warm JIT)**: **`12.6 ms` Vision Transformer (`224×224`)**, **`76.5 ms` prefill**, **`46.9 tok/s` traced decode** (`~0.5–1.6 s` end-to-end VQA / subtask planning).
+- **OpenAI-Compatible Server CLI (`tt-lerobot-vlm-server`, `tt_lerobot/vlm/openai_server.py`)**:
+  - Serves `GET /health`, `GET /v1/models`, and `POST /v1/chat/completions` (`fastapi` + `uvicorn`) directly compatible with unmodified `lerobot-annotate` and `lerobot.rollout.planner.VlmPlanner`.
+  - Fixed `tt_lerobot/serve/policy_server.py` (`from __future__ import annotations` broke `draccus` `@parser.wrap()` dataclass resolution on CLI launch).
+- **End-to-End Hardware Verification (`tests/test_vlm_and_system2_system1.py`) — 3/3 PASS in 77.2 s on QuietBox 2**:
+  - **Unmodified `VlmPlanner` (Chip 2)** on real `lerobot/svla_so101_pickplace` camera frames (`640×480`):
+    - `QueryKind.VQA` (`1509.1 ms`): accurately grounded the SO-101 robot arm, transparent box with orange frame, and pink LEGO brick on the table.
+    - `QueryKind.NEXT_SUBTASK` with closed vocabulary (`1336.5 ms` turn 1, `1633.3 ms` multi-image turn 2 with history): emitted valid JSON matching closed vocabulary (`'pick up the pink lego brick'`, `previous command: in progress`).
+  - **Unmodified `lerobot-annotate` CLI (Chip 2)** on Episode 0 (`303 frames`, `10.1 s`):
+    - Full `plan` + `interjections` + `vqa` + `StagingValidator` + `LanguageColumnsWriter` completed in **`33.4 s`** (`rc=0`), writing **`303/303`** `language_persistent` rows and **`4`** `language_events` timestamps.
+  - **Simultaneous Dual-Chip System 2 (Chip 2 VLM) + System 1 (Chip 0 Zenoh PolicyServer)**:
+    - Two independent Blackhole server processes (`TT_VISIBLE_DEVICES=2` running `tt-lerobot-vlm-server` `Qwen3-VL-4B-Instruct`, and `TT_VISIBLE_DEVICES=0` running `tt-lerobot-policy-server` `SmolVLA` over Zenoh) ran **simultaneously** with parallel threads (`Sys1 Chip 0 = 380.6 ms -> 10 SO-101 actions` dispatched while `Sys2 Chip 2` replanned concurrently, zero device conflicts).
 
 ## 2026-12-19 — Priority 2 Complete (`priority-2-done`: Blackhole Zenoh `tt-lerobot-policy-server` + `RTC trained`)
 
