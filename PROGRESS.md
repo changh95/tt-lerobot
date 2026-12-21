@@ -25,8 +25,32 @@
 - **Venv Conflict Prevention**: Audited `tt-metal/tt_metal/python_env/requirements-dev.txt` (`numpy<2`, `datasets<3`, `transformers==5.12.1`) vs LeRobot v0.7 (`numpy>=2`, `datasets>=4.8`, `transformers>=5.22`) and confirmed `_ttml` uses `nanobind STABLE_ABI`. Updated `scripts/phase0_setup.sh` to create a clean dedicated Python 3.12.3 `.venv` with `torch==2.11.0+cpu`, `lerobot[dataset,training,smolvla,pi]`, and `--no-deps` editable `ttnn` + `ttml.pth`/`_ttml.pth`.
 
 ### In Progress
-- Priorities 1, 2, and 3 are all verified end-to-end on QuietBox 2 (`phase-3-done`, `priority-2-done`, `priority-3-done`).
-- Next up: **Priority 4** (`Robometer-4B` & zero-shot `TOPReward` on Blackhole `ttnn` for `lerobot-score`, 1-chip & 4-chip episode-parallel), followed by **Track 3** (on-device Blackhole `SigLIP` vision encoder, `tt-pi-0.5` megakernel adapter, and simulation eval).
+- Priorities 1, 2, 3, and 4 are all verified end-to-end on QuietBox 2 (`phase-3-done`, `priority-2-done`, `priority-3-done`, `priority-4-done`).
+- Next up: **Track 3 (Priority 5)** — on-device Blackhole `ttnn` `SigLIP` vision encoders (SmolVLA 512×512 & `π0.5` SO400M 224×224), `changh95/tt-pi-0.5` megakernel adapter for `tt-lerobot-policy-server`, and simulation evaluation (`lerobot-eval`).
+
+## 2026-12-21 — Priority 4 Complete (`priority-4-done`: Blackhole `Robometer-4B`, Zero-Shot `TOPReward`, & 4-Chip `tt-lerobot-score`)
+
+### Completed
+- **Shared Blackhole `ttnn` Qwen3-VL Prefill Engine (`tt_lerobot/rewards/qwen3_vl_prefill.py`)**:
+  - Converts any fine-tuned HF `Qwen3VLForConditionalGeneration` checkpoint (including `lerobot/Robometer-4B`'s resized vocab `151,674` padded to `151,936`) with isolated per-model `TT_CACHE_PATH` and race-free `.cache_ready` `fcntl` locking (`LOCK_EX` on first build, concurrent `LOCK_SH` across 4-chip workers).
+  - Supports multi-image (`pixel_values` + `image_grid_thw`) AND video (`pixel_values_videos` + `video_grid_thw`, decomposed into per-frame temporal slices), full-sequence hidden-state extraction (`get_last_token=-1` + final RMSNorm), and three precision tiers (`bf16` full BF16 + HiFi4 across ViT & LM, `accuracy` BF16 Attn + BFP8 MLP, `performance`).
+  - **Root-Cause Fix for `tt-metal` ViT Padding Leakage (`install_vit_window_mask_wrapper`)**: Discovered `tt-metal`'s `DropInVisionTransformer.forward_single_user` pads each image from `unpadded_seq_len` up to a multiple of `2048` with zeros and runs unmasked non-causal `scaled_dot_product_attention`, causing real patches to attend to padded zeros (`ViT PCC = 0.808`). Supplying `cu_window_seqlens = [0, unpadded_seq_len, padded_seq_len]` on-device isolates real patches at zero extra memory cost, jumping ViT PCC from `0.808` → `0.97+` (applied to BOTH `Qwen3VLPrefillEngine` and `Qwen3VLBlackholeEngine`).
+- **Native Blackhole Reward Model Backends & Multi-Chip CLI**:
+  - `tt_lerobot/rewards/robometer_ttnn.py` (`TTRobometerEngine`, `attach_tt_robometer`): hooks directly into unmodified `RobometerRewardModel._compute_rbm_logits`.
+  - `tt_lerobot/rewards/topreward_ttnn.py` (`TTTOPRewardEngine`, `attach_tt_topreward`): hooks directly into unmodified `TOPRewardModel.compute_log_probability` (full BF16 + HiFi4 ViT & LM + exact BF16 `lm_head` on `hidden[-2:-1]`).
+  - `tt_lerobot/rewards/score_cli.py` (`tt-lerobot-score`): 1-chip and 4-chip episode-parallel CLI (`--num_chips 4`, isolated Chips `0..3` via `scripts/tt_env.sh 1chip <id>` + `OMP_NUM_THREADS=4`) writing native LeRobot `scores/<name>.parquet` + `scores/<name>_info.json` via `add_scores`.
+- **End-to-End Hardware Verification (`tests/test_robometer_parity.py`) — 3/3 PASS on QuietBox 2**:
+  - **`Robometer-4B` (`lerobot/Robometer-4B`, Chip 0, 4 real `svla_so101_pickplace` prefixes × 4 `480×640` frames)**:
+    - `progress`: **`PCC = 0.999859`**, **`MAE = 0.004706`** (`pt=[0.217, 0.232, 0.726, 0.796]` vs `tt=[0.224, 0.230, 0.726, 0.787]`).
+    - `success_probability`: **`PCC = 0.999842`**, **`MAE = 0.007654`** (`0.0005` → `0.8470`).
+    - Speed: **`2.12 s`** Blackhole vs `31.65 s` PyTorch CPU (**`14.92×` single-chip speedup**).
+  - **Zero-Shot `TOPReward` (`Qwen/Qwen3-VL-4B-Instruct`, Chip 0, 5 real video prefixes)**:
+    - `add_chat_template=True`: **`MAE = 0.0886 nats`** (exact `-0.1269` at episode completion).
+    - `add_chat_template=False`: **`MAE = 0.3500 nats`**, **`PCC = 0.8555`**.
+    - Speed: **`0.867 s`** Blackhole vs `8.680 s` PyTorch CPU (**`10.01×` single-chip speedup**).
+  - **4-Chip Episode-Parallel `tt-lerobot-score` (Chips `0, 1, 2, 3`, 4 real episodes / `982` frames / `96` prefixes)**:
+    - 1-chip compute `59.12 s` (`16.61 frames/s`) → 4-chip compute **`20.55 s` (`47.78 frames/s`, `2.88×` multi-chip compute scaling, ~`43×` faster than CPU)**; total wall time `145.51 s` → `121.66 s`.
+    - Native `list_scores` / `load_scores_info` / `load_episode_scores` verified with **bit-identical 1-chip vs 4-chip parity** (`1c_vs_4c_max_diff = 0.000000` on all 4 episodes).
 
 ## 2026-12-21 — Priority 3 Complete (`priority-3-done`: Blackhole `Qwen3-VL-4B` OpenAI Server, `lerobot-annotate`, & Simultaneous Dual-Chip System 2 + System 1)
 

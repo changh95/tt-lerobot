@@ -235,6 +235,9 @@ class Qwen3VLBlackholeEngine:
                 vision_args,
                 debug=False,
             )
+            from tt_lerobot.rewards.qwen3_vl_prefill import install_vit_window_mask_wrapper
+
+            install_vit_window_mask_wrapper(self.visual_model, mesh_device)
         else:
             self.visual_model = hf_visual
 
