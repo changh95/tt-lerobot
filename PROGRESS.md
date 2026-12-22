@@ -32,6 +32,13 @@
   4. `Robometer-4B` & Zero-Shot `TOPReward`: Native Blackhole `ttnn` prefill (`14.9×` & `10.0×` single-chip speedup) + 4-chip episode-parallel `tt-lerobot-score` (`47.78 frames/s`).
   5. Inference & Eval Deepening: On-device Blackhole `ttnn` SigLIP (`14.3×` SmolVLA, `25.8×` `π0.5` SO400M), `tt-pi-0.5` megakernel adapter, and closed-loop `tt-lerobot-eval` (`gym_pusht/PushT-v0`).
 
+## 2026-12-22 — Milestone 6 Complete (`milestone-6-production-docs`: Production `README.md`, Quickstarts, & Final Release)
+
+### Completed
+- Rewrote `README.md` with full QuietBox 2 architecture diagram, verified training/inference/VLM/reward/sim-eval benchmark tables, copy-paste quickstarts for all 7 CLIs (`tt-lerobot-train`, `tt-lerobot-train-pi05`, `tt-lerobot-train-act`, `tt-lerobot-policy-server`, `tt-lerobot-vlm-server`, `tt-lerobot-score`, `tt-lerobot-eval`), SO-101 & PushT interactive rollout tutorials, and complete hardware verification suite reference.
+- Embedded 4-frame PushT Episode 0 completion visual (`docs/assets/act_pusht_ep0_success.png`) from Blackhole-trained dilated-ResNet50 ACT closed-loop evaluation.
+- All 6 production-completion milestones (`milestone-1-trainer-siglip` through `milestone-6-production-docs`) hardware-verified on QuietBox 2, committed, tagged, and pushed to `origin/main`.
+
 ## 2026-12-22 — Milestone 5 Complete (`milestone-5-act-pusht`: Native Blackhole `ACTPolicy` + 4-Chip PushT Training & Closed-Loop Sim Success)
 
 ### Completed
