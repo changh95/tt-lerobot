@@ -18,6 +18,7 @@ _EAGER_TT_TEST_FILES = frozenset(
         "test_ops_parity.py",
         "test_phase0_smoke.py",
         "test_pi05_megakernel_live.py",
+        "test_pi0_parity.py",
         "test_pi05_parity.py",
         "test_remote_policy_server.py",
         "test_smolvla_parity.py",
