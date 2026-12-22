@@ -1,34 +1,19 @@
 """Multi-chip QuietBox 2 Serving Orchestrator (``tt-lerobot-cluster``).
 
-Launches and supervises up to 4 isolated Tenstorrent Blackhole chips simultaneously
-(``TT_VISIBLE_DEVICES=<chip>`` + ``p150_mesh_graph_descriptor.textproto`` per process):
+Launches and supervises up to 4 isolated Tenstorrent Blackhole chips simultaneously across:
   - **4× Multi-Robot PolicyServers** (``arm-0..3`` on Chips 0, 1, 2, 3 over Zenoh)
-  - **Hybrid System 1 + System 2 Cluster** (e.g. 3× Zenoh ``tt-lerobot-policy-server``
-    on Chips 0–2 + 1× OpenAI ``tt-lerobot-vlm-server`` ``Qwen3-VL-4B-Instruct`` on Chip 3)
-
-Example YAML (``examples/remote_inference/quietbox2_4chip_cluster.yaml``):
-  workers:
-    - name: arm-0
-      chip: 0
-      kind: policy_server
-      config_path: examples/remote_inference/smolvla_pusht_server.yaml
-      port: 7447
-      engine: ttml
-    - name: planner
-      chip: 3
-      kind: vlm_server
-      host: 0.0.0.0
-      port: 8000
-      model_id: Qwen/Qwen3-VL-4B-Instruct
+  - **Hybrid System 1 + 1-Chip System 2** (3× PolicyServers on Chips 0–2 + 1× Qwen3-VL-4B on Chip 3)
+  - **Hybrid System 1 + 2-Chip TP System 2** (Board B Chips 0,1 PolicyServers + Board A Chips ``[2, 3]``
+    2-chip Tensor-Parallel ``Qwen3-VL-4B-Instruct`` via ``scripts/tt_env.sh 2chip 2,3``!)
 
 Usage:
   tt-lerobot-cluster --config examples/remote_inference/quietbox2_4chip_cluster.yaml
+  tt-lerobot-cluster --config examples/remote_inference/quietbox2_2chip_tp_vlm_plus_sys1.yaml
 """
 
 from __future__ import annotations
 
 import argparse
-import os
 import signal
 import socket
 import subprocess
@@ -38,7 +23,7 @@ import time
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 
@@ -49,9 +34,10 @@ TT_ENV_SCRIPT = REPO_ROOT / "scripts" / "tt_env.sh"
 @dataclass
 class ClusterWorkerSpec:
     name: str
-    chip: int
     kind: str  # "policy_server" | "vlm_server"
     port: int
+    chip: Optional[int] = None
+    chips: Optional[List[int]] = None
     host: str = "127.0.0.1"
     # policy_server fields
     config_path: Optional[str] = None
@@ -61,6 +47,20 @@ class ClusterWorkerSpec:
     model_id: str = "Qwen/Qwen3-VL-4B-Instruct"
     max_seq_len: int = 4096
     extra_env: Dict[str, str] = field(default_factory=dict)
+
+    def resolved_chips(self) -> Tuple[int, ...]:
+        if self.chips is not None:
+            out = tuple(int(c) for c in self.chips)
+            if not out:
+                raise ValueError(f"Worker '{self.name}' has empty chips list")
+            return out
+        if self.chip is not None:
+            return (int(self.chip),)
+        raise ValueError(f"Worker '{self.name}' must specify 'chip' or 'chips'")
+
+    def chip_label(self) -> str:
+        cs = self.resolved_chips()
+        return str(cs[0]) if len(cs) == 1 else "_".join(str(c) for c in cs)
 
 
 def _port_open(host: str, port: int) -> bool:
@@ -82,7 +82,7 @@ def _http_healthy(host: str, port: int) -> bool:
 
 
 class TTClusterOrchestrator:
-    """Supervises isolated Blackhole serving workers across QuietBox 2 chips."""
+    """Supervises isolated 1-chip and 2-chip TP Blackhole workers across QuietBox 2 chips."""
 
     def __init__(
         self,
@@ -92,11 +92,17 @@ class TTClusterOrchestrator:
     ) -> None:
         chips_seen = set()
         for w in workers:
-            if w.chip in chips_seen:
-                raise ValueError(f"Duplicate Blackhole chip assignment: chip {w.chip} assigned more than once")
             if w.kind not in ("policy_server", "vlm_server"):
                 raise ValueError(f"Unknown worker kind '{w.kind}' for worker '{w.name}'")
-            chips_seen.add(w.chip)
+            cs = w.resolved_chips()
+            if w.kind == "policy_server" and len(cs) != 1:
+                raise ValueError(f"policy_server worker '{w.name}' requires exactly 1 chip, got {cs}")
+            if w.kind == "vlm_server" and len(cs) not in (1, 2):
+                raise ValueError(f"vlm_server worker '{w.name}' supports 1 or 2 chips, got {cs}")
+            for c in cs:
+                if c in chips_seen:
+                    raise ValueError(f"Duplicate Blackhole chip assignment: chip {c} assigned more than once")
+                chips_seen.add(c)
 
         self.workers = workers
         self.log_dir = Path(log_dir) if log_dir else Path(tempfile.mkdtemp(prefix="tt_lerobot_cluster_"))
@@ -117,21 +123,32 @@ class TTClusterOrchestrator:
             raw["deployment"] = worker.deployment
         raw.setdefault("zenoh", {})
         raw["zenoh"]["listen_endpoints"] = [f"tcp/{worker.host}:{worker.port}"]
-        out_cfg = self.log_dir / f"{worker.name}_chip{worker.chip}.yaml"
+        out_cfg = self.log_dir / f"{worker.name}_chip{worker.chip_label()}.yaml"
         out_cfg.write_text(yaml.safe_dump(raw, sort_keys=False))
         self._tmp_cfgs.append(out_cfg)
         return out_cfg
 
+    def _build_env_prefix(self, worker: ClusterWorkerSpec) -> str:
+        cs = worker.resolved_chips()
+        if len(cs) == 1:
+            mode = f"1chip {cs[0]}"
+        elif len(cs) == 2:
+            mode = f"2chip {cs[0]},{cs[1]}"
+        else:
+            raise ValueError(f"Unsupported chip count {len(cs)} for worker '{worker.name}'")
+        env_prefix = f"source {TT_ENV_SCRIPT} {mode} && PYTHONUNBUFFERED=1 "
+        for k, v in worker.extra_env.items():
+            env_prefix += f"{k}={v} "
+        return env_prefix
+
     def start(self) -> None:
         bin_dir = Path(sys.executable).parent
         for w in self.workers:
-            log_path = self.log_dir / f"{w.name}_chip{w.chip}.log"
+            cs = w.resolved_chips()
+            log_path = self.log_dir / f"{w.name}_chip{w.chip_label()}.log"
             fh = open(log_path, "w")
             self._fhs[w.name] = fh
-
-            env_prefix = f"source {TT_ENV_SCRIPT} 1chip {w.chip} && PYTHONUNBUFFERED=1 "
-            for k, v in w.extra_env.items():
-                env_prefix += f"{k}={v} "
+            env_prefix = self._build_env_prefix(w)
 
             if w.kind == "policy_server":
                 cfg_file = self._prepare_policy_config(w)
@@ -143,10 +160,13 @@ class TTClusterOrchestrator:
                 cmd = (
                     f"{env_prefix}{bin_dir / 'tt-lerobot-vlm-server'} "
                     f"--model {w.model_id} --host {w.host} --port {w.port} "
-                    f"--max_seq_len {w.max_seq_len}"
+                    f"--max_seq_len {w.max_seq_len} --num_chips {len(cs)}"
                 )
 
-            print(f"[cluster] Launching '{w.name}' ({w.kind}) on Blackhole Chip {w.chip} -> {w.host}:{w.port} (log: {log_path})")
+            print(
+                f"[cluster] Launching '{w.name}' ({w.kind}) on Blackhole Chip(s) {list(cs)} "
+                f"-> {w.host}:{w.port} (log: {log_path})"
+            )
             proc = subprocess.Popen(
                 ["bash", "-lc", cmd],
                 cwd=str(REPO_ROOT),
@@ -166,8 +186,10 @@ class TTClusterOrchestrator:
                 proc = self._procs[w.name]
                 if proc.poll() is not None:
                     self._fhs[w.name].flush()
-                    log_txt = (self.log_dir / f"{w.name}_chip{w.chip}.log").read_text()[-2500:]
-                    raise RuntimeError(f"Worker '{w.name}' (chip {w.chip}) exited early (rc={proc.returncode}):\n{log_txt}")
+                    log_txt = (self.log_dir / f"{w.name}_chip{w.chip_label()}.log").read_text()[-2500:]
+                    raise RuntimeError(
+                        f"Worker '{w.name}' (chips {list(w.resolved_chips())}) exited early (rc={proc.returncode}):\n{log_txt}"
+                    )
                 is_up = (
                     _port_open(w.host, w.port)
                     if w.kind == "policy_server"
@@ -175,7 +197,10 @@ class TTClusterOrchestrator:
                 )
                 if is_up:
                     ready_times[w.name] = time.perf_counter() - t0
-                    print(f"[cluster] READY '{w.name}' (chip {w.chip}, {w.kind}) in {ready_times[w.name]:.1f}s")
+                    print(
+                        f"[cluster] READY '{w.name}' (chips {list(w.resolved_chips())}, {w.kind}) "
+                        f"in {ready_times[w.name]:.1f}s"
+                    )
             if len(ready_times) == len(self.workers):
                 return ready_times
             time.sleep(0.5)
@@ -186,10 +211,10 @@ class TTClusterOrchestrator:
         if self._stopping:
             return
         self._stopping = True
-        for name, proc in self._procs.items():
+        for _, proc in self._procs.items():
             if proc.poll() is None:
                 proc.terminate()
-        for name, proc in self._procs.items():
+        for _, proc in self._procs.items():
             try:
                 proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
@@ -209,12 +234,14 @@ class TTClusterOrchestrator:
         prev_sigterm = signal.signal(signal.SIGTERM, lambda *_: self.stop())
         try:
             self.wait_ready(timeout_s=startup_timeout_s)
-            print(f"[cluster] All {len(self.workers)} Blackhole chips READY! Serving (Ctrl-C to stop)...")
+            print(f"[cluster] All {len(self.workers)} worker(s) READY! Serving (Ctrl-C to stop)...")
             while not self._stopping:
                 for w in self.workers:
                     proc = self._procs.get(w.name)
                     if proc is not None and proc.poll() is not None:
-                        raise RuntimeError(f"Worker '{w.name}' (chip {w.chip}) terminated unexpectedly (rc={proc.returncode})")
+                        raise RuntimeError(
+                            f"Worker '{w.name}' (chips {list(w.resolved_chips())}) terminated unexpectedly (rc={proc.returncode})"
+                        )
                 time.sleep(1.0)
         finally:
             signal.signal(signal.SIGINT, prev_sigint)
@@ -229,7 +256,7 @@ def load_cluster_config(path: str | Path) -> List[ClusterWorkerSpec]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Multi-chip QuietBox 2 Blackhole serving orchestrator")
-    parser.add_argument("--config", required=True, help="YAML cluster manifest (see examples/remote_inference/quietbox2_4chip_cluster.yaml)")
+    parser.add_argument("--config", required=True, help="YAML cluster manifest")
     parser.add_argument("--log_dir", default="outputs/cluster_logs")
     parser.add_argument("--startup_timeout_s", type=float, default=240.0)
     args = parser.parse_args()

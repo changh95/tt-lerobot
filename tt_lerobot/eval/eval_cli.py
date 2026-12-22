@@ -1,65 +1,217 @@
 """Blackhole-accelerated simulation evaluation CLI (``tt-lerobot-eval``).
 
-Drop-in Blackhole wrapper around unmodified upstream ``lerobot.scripts.lerobot_eval.eval_policy_all``:
-  1. Opens a single Blackhole ``ttml`` mesh device (``1x1``).
-  2. Loads any SmolVLA or π0.5 checkpoint and attaches ``attach_tt_inference(policy)``
-     (on-device Blackhole ``ttnn`` SigLIP + ``ttml`` VLM KV-cache + Action Expert Euler,
-     or an external ``changh95/tt-pi-0.5`` megakernel via ``--engine=megakernel``).
-  3. Runs unmodified ``eval_policy_all`` on any LeRobot gym environment (``pusht``,
-     ``aloha``, ``libero``, ``metaworld``, ...), recording rollout videos & ``eval_info.json``.
-
-Example:
-  source scripts/tt_env.sh 1chip 0
-  SDL_VIDEODRIVER=dummy tt-lerobot-eval \\
-      --policy_path outputs/smolvla_pusht_4chip/pretrained_model \\
-      --env_type pusht --n_episodes 4 --max_episode_steps 100 \\
-      --max_episodes_rendered 2 --output_dir outputs/eval_pusht
+Supports **both**:
+  1. **Exact upstream ``lerobot-eval`` CLI & YAML configs** (``@parser.wrap()`` over
+     ``lerobot.configs.eval.EvalPipelineConfig``):
+       ``--policy.path=...``, ``--policy.temporal_ensemble_coeff=...``,
+       ``--env.type=pusht|libero``, ``--env.task=...``, ``--env.task_ids=[0]``,
+       ``--eval.n_episodes=...``, ``--eval.batch_size=...``, ``--eval.recording=true``,
+       ``--eval.recording_repo_id=...``, ``--eval.max_episode_steps=...``,
+       ``--rename_map=...``, ``--output_dir=...``, ``--seed=...``
+     Select Blackhole engine via ``TT_LEROBOT_ENGINE=auto|ttml|megakernel`` (default ``auto``).
+  2. **Legacy ``tt-lerobot-eval`` flags** (``--policy_path``, ``--env_type``, ``--engine``, ...)
+     preserved automatically for backward compatibility.
 """
-
-from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
+import sys
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Any
+from pprint import pformat
+from typing import Any, Dict, List, Optional
 
 import torch
-import ttml
 
+from lerobot.configs import parser
+from lerobot.configs.eval import EvalPipelineConfig
 from lerobot.configs.policies import PreTrainedConfig
 from lerobot.envs.factory import make_env, make_env_config, make_env_pre_post_processors
-from lerobot.policies.factory import get_policy_class, make_pre_post_processors
+from lerobot.envs.utils import close_envs
+from lerobot.policies.factory import get_policy_class, make_policy, make_pre_post_processors
 from lerobot.scripts.lerobot_eval import eval_policy_all
-from lerobot.utils.io_utils import write_video
+from lerobot.utils.import_utils import register_third_party_plugins
+from lerobot.utils.random_utils import set_seed
 
-from tt_lerobot.serve.engines import attach_tt_inference
 from tt_lerobot.serve.tt_pi05_adapter import resolve_effective_engine
+
+_LEGACY_EVAL_FLAGS = frozenset(
+    {
+        "--policy_path",
+        "--env_type",
+        "--env_task",
+        "--env_task_ids",
+        "--n_episodes",
+        "--batch_size",
+        "--max_episode_steps",
+        "--max_episodes_rendered",
+        "--task",
+        "--engine",
+        "--backend_spec",
+        "--no_tt_vision",
+        "--n_action_steps",
+    }
+)
+
+
+def _is_legacy_eval_cli(argv: List[str]) -> bool:
+    if any(a.startswith("--policy.") or a.startswith("--env.") or a.startswith("--eval.") for a in argv):
+        return False
+    return any(a.split("=")[0] in _LEGACY_EVAL_FLAGS for a in argv)
+
+
+def eval_pipeline_on_blackhole(
+    cfg: EvalPipelineConfig,
+    *,
+    engine: Optional[str] = None,
+    backend_spec: Optional[str] = None,
+    use_tt_vision: Optional[bool] = None,
+    open_mesh: bool = True,
+) -> Dict[str, Any]:
+    """Run unmodified upstream ``EvalPipelineConfig`` on Tenstorrent Blackhole."""
+    import ttml
+    from lerobot.envs import descriptor_features, validate_checkpoint
+    from tt_lerobot.serve.engines import attach_tt_inference
+
+    if cfg.policy is None:
+        raise ValueError("Evaluation requires a policy: pass --policy.path=<dir> or --policy.type=<name>.")
+
+    os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+    if getattr(cfg.env, "type", None) in ("libero", "aloha", "metaworld"):
+        os.environ.setdefault("MUJOCO_GL", "egl")
+
+    engine = engine or os.environ.get("TT_LEROBOT_ENGINE", "auto")
+    backend_spec = backend_spec or os.environ.get("TT_LEROBOT_BACKEND_SPEC")
+    if use_tt_vision is None:
+        use_tt_vision = os.environ.get("TT_NO_TT_VISION", "0") != "1"
+
+    cfg.policy.device = "cpu"
+    out_dir = Path(cfg.output_dir or "outputs/tt_eval")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    set_seed(cfg.seed)
+
+    envs = make_env(cfg.env, n_envs=cfg.eval.batch_size, use_async_envs=cfg.eval.use_async_envs)
+    env_preprocessor, env_postprocessor = make_env_pre_post_processors(env_cfg=cfg.env, policy_cfg=cfg.policy)
+
+    first_env = next(env for tasks in envs.values() for env in tasks.values())
+    descriptor = getattr(first_env, "descriptor", None)
+    if descriptor is not None:
+        cfg.env.features = descriptor_features(descriptor)
+        validate_checkpoint(
+            descriptor,
+            cfg.policy,
+            cfg.rename_map,
+            env_preprocessor=env_preprocessor,
+            env_postprocessor=env_postprocessor,
+        )
+
+    rtc_cfg = getattr(cfg.policy, "rtc_config", None)
+    rtc_trained = bool(rtc_cfg is not None and getattr(rtc_cfg, "enabled", False) and getattr(rtc_cfg, "mode", None) == "trained")
+    effective_engine = resolve_effective_engine(
+        getattr(cfg.policy, "type", None),
+        engine,
+        rtc_trained=rtc_trained,
+        backend_spec=backend_spec,
+    )
+
+    policy = make_policy(cfg=cfg.policy, env_cfg=cfg.env, rename_map=cfg.rename_map)
+    policy.to("cpu").eval()
+
+    preprocessor, postprocessor = make_pre_post_processors(
+        policy_cfg=cfg.policy,
+        pretrained_path=cfg.policy.pretrained_path,
+        pretrained_revision=cfg.policy.pretrained_revision,
+        preprocessor_overrides={
+            "device_processor": {"device": "cpu"},
+            "rename_observations_processor": {"rename_map": cfg.rename_map},
+        },
+    )
+
+    recording_dir = out_dir / "recordings" if cfg.eval.recording else None
+    max_episodes_rendered = 0 if cfg.eval.recording else 10
+    videos_dir = None if cfg.eval.recording else out_dir / "videos"
+
+    opened_ttml_mesh = open_mesh and effective_engine != "megakernel"
+    if opened_ttml_mesh:
+        ttml.open_device_mesh(ttml.Mesh((1, 1), ("tp", "dp")))
+    attached_eng = None
+    try:
+        attached_eng = attach_tt_inference(
+            policy,
+            engine=effective_engine,
+            backend_spec=backend_spec,
+            use_tt_vision=use_tt_vision,
+        )
+        t0 = time.perf_counter()
+        with torch.no_grad():
+            info = eval_policy_all(
+                envs=envs,
+                policy=policy,
+                env_preprocessor=env_preprocessor,
+                env_postprocessor=env_postprocessor,
+                preprocessor=preprocessor,
+                postprocessor=postprocessor,
+                n_episodes=cfg.eval.n_episodes,
+                max_episodes_rendered=max_episodes_rendered,
+                videos_dir=videos_dir,
+                return_episode_data=False,
+                start_seed=cfg.seed,
+                max_parallel_tasks=cfg.env.max_parallel_tasks,
+                recording_dir=recording_dir,
+                env_features=cfg.env.features if cfg.eval.recording else None,
+                recording_repo_id=cfg.eval.recording_repo_id,
+                recording_private=cfg.eval.recording_private,
+                max_episode_steps=cfg.eval.max_episode_steps,
+            )
+        info["tt_wall_s"] = time.perf_counter() - t0
+        info["tt_engine"] = effective_engine
+        info["tt_use_vision"] = use_tt_vision
+
+        descriptions = {
+            f"{group}_{task_id}": env.latest.task[0]
+            for group, tasks in envs.items()
+            for task_id, env in tasks.items()
+            if getattr(env, "latest", None) is not None
+        }
+        if descriptions:
+            (out_dir / "task_descriptions.json").write_text(json.dumps(descriptions, indent=2))
+        (out_dir / "eval_info.json").write_text(json.dumps(info, indent=2, default=str))
+        return info
+    finally:
+        close_envs(envs)
+        if attached_eng is not None and hasattr(attached_eng, "close"):
+            attached_eng.close()
+        if opened_ttml_mesh:
+            ttml.close_device_mesh()
 
 
 def evaluate_policy_on_blackhole(
     *,
     policy_path: str | Path,
     env_type: str = "pusht",
-    env_task: str | None = None,
-    env_task_ids: list[int] | None = None,
+    env_task: Optional[str] = None,
+    env_task_ids: Optional[List[int]] = None,
     n_episodes: int = 4,
     batch_size: int = 1,
-    max_episode_steps: int | None = None,
+    max_episode_steps: Optional[int] = None,
     max_episodes_rendered: int = 1,
     seed: int = 1000,
     output_dir: str | Path = "outputs/tt_eval",
-    rename_map: dict[str, str] | None = None,
-    task_override: str | None = None,
+    rename_map: Optional[Dict[str, str]] = None,
+    task_override: Optional[str] = None,
     engine: str = "auto",
-    backend_spec: str | None = None,
+    backend_spec: Optional[str] = None,
     use_tt_vision: bool = True,
-    n_action_steps: int | None = None,
+    n_action_steps: Optional[int] = None,
     open_mesh: bool = True,
-) -> dict[str, Any]:
+) -> Dict[str, Any]:
     """Run unmodified ``lerobot.scripts.lerobot_eval.eval_policy_all`` on Tenstorrent Blackhole."""
+    import ttml
+    from tt_lerobot.serve.engines import attach_tt_inference
+
     os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
     if env_type in ("libero", "aloha", "metaworld"):
         os.environ.setdefault("MUJOCO_GL", "egl")
@@ -67,7 +219,7 @@ def evaluate_policy_on_blackhole(
     out_dir.mkdir(parents=True, exist_ok=True)
     videos_dir = out_dir / "videos" if max_episodes_rendered > 0 else None
 
-    env_kwargs: dict[str, Any] = {}
+    env_kwargs: Dict[str, Any] = {}
     if env_task is not None:
         env_kwargs["task"] = env_task
     if env_task_ids is not None:
@@ -96,7 +248,7 @@ def evaluate_policy_on_blackhole(
     policy = policy_cls.from_pretrained(str(policy_path), config=policy_cfg)
     policy.to("cpu").eval()
 
-    pre_overrides: dict[str, Any] = {"device_processor": {"device": "cpu"}}
+    pre_overrides: Dict[str, Any] = {"device_processor": {"device": "cpu"}}
     if rename_map:
         pre_overrides["rename_observations_processor"] = {"rename_map": rename_map}
 
@@ -107,7 +259,6 @@ def evaluate_policy_on_blackhole(
     )
     env_preprocessor, env_postprocessor = make_env_pre_post_processors(env_cfg=env_cfg, policy_cfg=policy_cfg)
 
-    # Inject a default language task string if the gym env (e.g. PushT) emits empty `task`
     if task_override is not None:
         from lerobot.processor import ProcessorStep, TransitionKey
 
@@ -159,34 +310,39 @@ def evaluate_policy_on_blackhole(
         (out_dir / "eval_info.json").write_text(json.dumps(info, indent=2, default=str))
         return info
     finally:
-        for suite in envs.values():
-            for vec_env in suite.values():
-                vec_env.close()
+        close_envs(envs)
         if attached_eng is not None and hasattr(attached_eng, "close"):
             attached_eng.close()
         if opened_ttml_mesh:
             ttml.close_device_mesh()
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Blackhole-accelerated LeRobot simulation evaluation")
-    parser.add_argument("--policy_path", required=True)
-    parser.add_argument("--env_type", default="pusht")
-    parser.add_argument("--env_task", default=None)
-    parser.add_argument("--env_task_ids", default=None, help="Comma-separated task IDs for multi-task suites (e.g. LIBERO '0,1')")
-    parser.add_argument("--n_episodes", type=int, default=4)
-    parser.add_argument("--batch_size", type=int, default=1)
-    parser.add_argument("--max_episode_steps", type=int, default=None)
-    parser.add_argument("--max_episodes_rendered", type=int, default=1)
-    parser.add_argument("--seed", type=int, default=1000)
-    parser.add_argument("--output_dir", default="outputs/tt_eval")
-    parser.add_argument("--rename_map", default=None, help="JSON dict, e.g. '{\"observation.image\":\"observation.images.camera1\"}'")
-    parser.add_argument("--task", default=None, help="Default task string for envs without language instructions")
-    parser.add_argument("--engine", choices=["auto", "ttml", "megakernel"], default="auto")
-    parser.add_argument("--backend_spec", default=None, help="External megakernel 'pkg.mod:Class'")
-    parser.add_argument("--no_tt_vision", action="store_true")
-    parser.add_argument("--n_action_steps", type=int, default=None)
-    args = parser.parse_args()
+@parser.wrap()
+def _eval_upstream_cli(cfg: EvalPipelineConfig) -> None:
+    logging.info(pformat(asdict(cfg)))
+    info = eval_pipeline_on_blackhole(cfg)
+    print(json.dumps(info["overall"], indent=2), flush=True)
+
+
+def _eval_legacy_cli() -> None:
+    ap = argparse.ArgumentParser(description="Blackhole-accelerated LeRobot simulation evaluation")
+    ap.add_argument("--policy_path", required=True)
+    ap.add_argument("--env_type", default="pusht")
+    ap.add_argument("--env_task", default=None)
+    ap.add_argument("--env_task_ids", default=None, help="Comma-separated task IDs for multi-task suites (e.g. LIBERO '0,1')")
+    ap.add_argument("--n_episodes", type=int, default=4)
+    ap.add_argument("--batch_size", type=int, default=1)
+    ap.add_argument("--max_episode_steps", type=int, default=None)
+    ap.add_argument("--max_episodes_rendered", type=int, default=1)
+    ap.add_argument("--seed", type=int, default=1000)
+    ap.add_argument("--output_dir", default="outputs/tt_eval")
+    ap.add_argument("--rename_map", default=None, help="JSON dict, e.g. '{\"observation.image\":\"observation.images.camera1\"}'")
+    ap.add_argument("--task", default=None, help="Default task string for envs without language instructions")
+    ap.add_argument("--engine", choices=["auto", "ttml", "megakernel"], default="auto")
+    ap.add_argument("--backend_spec", default=None, help="External megakernel 'pkg.mod:Class'")
+    ap.add_argument("--no_tt_vision", action="store_true")
+    ap.add_argument("--n_action_steps", type=int, default=None)
+    args = ap.parse_args()
 
     rename_map = json.loads(args.rename_map) if args.rename_map else None
     env_task_ids = [int(x.strip()) for x in args.env_task_ids.split(",") if x.strip()] if args.env_task_ids else None
@@ -209,6 +365,14 @@ def main() -> None:
         n_action_steps=args.n_action_steps,
     )
     print(json.dumps(info["overall"], indent=2), flush=True)
+
+
+def main() -> None:
+    register_third_party_plugins()
+    if _is_legacy_eval_cli(sys.argv[1:]):
+        _eval_legacy_cli()
+        return
+    _eval_upstream_cli()
 
 
 if __name__ == "__main__":

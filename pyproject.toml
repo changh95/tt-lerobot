@@ -23,13 +23,19 @@ dev = ["pytest>=8.0"]
 tt-lerobot-train = "tt_lerobot.train.unified_train:main"
 tt-lerobot-train-smolvla = "tt_lerobot.train.smolvla_trainer:main"
 tt-lerobot-train-pi05 = "tt_lerobot.train.pi05_trainer:main"
+tt-lerobot-train-pi0 = "tt_lerobot.train.pi0_trainer:main"
+tt-lerobot-train-joint = "tt_lerobot.train.joint_vla_trainer:main"
 tt-lerobot-train-act = "tt_lerobot.train.act_trainer:main"
 tt-lerobot-train-diffusion = "tt_lerobot.train.diffusion_trainer:main"
+tt-lerobot-grpo = "tt_lerobot.rl.grpo_cli:main"
 tt-lerobot-policy-server = "tt_lerobot.serve.policy_server:main"
 tt-lerobot-cluster = "tt_lerobot.serve.cluster:main"
 tt-lerobot-vlm-server = "tt_lerobot.vlm.openai_server:main"
 tt-lerobot-score = "tt_lerobot.rewards.score_cli:main"
 tt-lerobot-eval = "tt_lerobot.eval.eval_cli:main"
+tt-lerobot-record = "tt_lerobot.scripts.record_cli:main"
+tt-lerobot-rollout = "tt_lerobot.scripts.rollout_cli:main"
+tt-lerobot-info = "tt_lerobot.scripts.info_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

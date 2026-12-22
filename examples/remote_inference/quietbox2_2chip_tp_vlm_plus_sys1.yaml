@@ -1,0 +1,24 @@
+# QuietBox 2 Hybrid 2-Chip TP System 2 VLM + Dual System 1 PolicyServers
+#   Board B Chip 0: Zenoh PolicyServer (arm-0, port 7447)
+#   Board B Chip 1: Zenoh PolicyServer (arm-1, port 7448)
+#   Board A Chips [2, 3]: 2-Chip TP Qwen3-VL-4B-Instruct OpenAI VLM (port 8000, ~58 tok/s)
+workers:
+  - name: arm-0
+    chip: 0
+    kind: policy_server
+    config_path: examples/remote_inference/smolvla_pusht_server.yaml
+    port: 7447
+    engine: ttml
+  - name: arm-1
+    chip: 1
+    kind: policy_server
+    config_path: examples/remote_inference/smolvla_pusht_server.yaml
+    port: 7448
+    engine: ttml
+  - name: planner-tp2
+    chips: [2, 3]
+    kind: vlm_server
+    host: 127.0.0.1
+    port: 8000
+    model_id: Qwen/Qwen3-VL-4B-Instruct
+    max_seq_len: 4096

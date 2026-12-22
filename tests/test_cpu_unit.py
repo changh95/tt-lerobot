@@ -150,3 +150,39 @@ def test_split_train_eval_episodes_and_ema_schedules():
     assert 0.0 <= ema_p.get_decay(10) <= 1.0
 
 
+def test_cluster_2chip_tp_yaml_and_multi_chip_conflict(tmp_path: Path):
+    cfg_path = (
+        Path(__file__).resolve().parents[1]
+        / "examples"
+        / "remote_inference"
+        / "quietbox2_2chip_tp_vlm_plus_sys1.yaml"
+    )
+    workers = load_cluster_config(cfg_path)
+    assert len(workers) == 3
+    assert [w.resolved_chips() for w in workers] == [(0,), (1,), (2, 3)]
+    orch = TTClusterOrchestrator(workers, log_dir=tmp_path)
+    assert "2chip 2,3" in orch._build_env_prefix(workers[2])
+
+    conflict = [
+        ClusterWorkerSpec(name="a", chip=2, kind="policy_server", port=7447, config_path="x.yaml"),
+        ClusterWorkerSpec(name="vlm", chips=[2, 3], kind="vlm_server", port=8000),
+    ]
+    with pytest.raises(ValueError, match="Duplicate Blackhole chip"):
+        TTClusterOrchestrator(conflict, log_dir=tmp_path)
+
+
+def test_tt_lerobot_info_zero_umd_and_eval_cli_routing():
+    from tt_lerobot.eval.eval_cli import _is_legacy_eval_cli
+    from tt_lerobot.scripts.info_cli import get_tt_sys_info
+
+    info = get_tt_sys_info()
+    assert "LeRobot version" in info
+    assert "tt-lerobot version" in info
+    assert "Tenstorrent devices (/dev/tenstorrent/*)" in info
+    assert "tt-lerobot-rollout" in info["tt-lerobot scripts"]
+
+    assert _is_legacy_eval_cli(["--policy_path", "x", "--env_type", "pusht"]) is True
+    assert _is_legacy_eval_cli(["--policy.path=x", "--env.type=pusht", "--eval.n_episodes=2"]) is False
+
+
+
