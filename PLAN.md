@@ -17,7 +17,7 @@ See [`docs/porting/DECISIONS.md`](docs/porting/DECISIONS.md) for full ADRs and [
 
 ---
 
-## Priority 1 (Active): `lerobot-train` on Blackhole (`tt-train` / `ttml`)
+## Priority 1 (Complete): `lerobot-train` on Blackhole (`tt-train` / `ttml`)
 
 ### Source-Level Op Audit (`tt-metal @ fc953f683af` vs. `SmolVLA` & `π0.5`)
 
@@ -95,14 +95,20 @@ Once Phases 0–3 prove the `ttml` ↔ `LeRobotDataset` trainer core, extend cle
 
 ---
 
-## Priority 2 (Planned): `ttnn` `lerobot-policy-server` (Zenoh) + `RTC (trained)`
-- Wrap `ttnn` VLA engines (`π0.5` megakernel, `VLA-JEPA`, and Priority 1 checkpoints) behind `lerobot_policy_tt_*` plugins for `lerobot-policy-server` (`lerobot.remote_inference`).
-- Support `mode=chunk` (`chunk_merge=aligned`) and **`mode=rtc_trained`** (forward-only hard-prefix conditioning in Metal trace).
-- Validate loopback, `lerobot-env-server` sim robot (`--robot.type=sim`), and 4-chip multi-robot serving (`--deployment=arm-0..3`).
+## Priority 2 (Complete): `ttnn` `lerobot-policy-server` (Zenoh) + `RTC (trained)`
+- Wrap `ttnn`/`ttml` VLA & imitation engines (`π0.5` 53.5 ms megakernel, `π0.5`/`π0`/`SmolVLA`/`ACT`/`Diffusion`/`VQ-BeT`/`MultiTaskDiT`) behind `attach_tt_inference` for `tt-lerobot-policy-server` and `tt-lerobot-rollout`.
+- Support `mode=chunk` (`chunk_merge=aligned`) and **`mode=rtc_trained`** (forward-only hard-prefix conditioning).
+- Validated loopback, `SimRobot` (`--robot.type=sim`), and 4-chip multi-robot serving (`tt-lerobot-cluster`).
 
-## Priority 3 (Planned): 4-Chip System 2 (VLM Planner) + System 1 (VLA) & `lerobot-annotate`
-- **Offline**: Run `lerobot-annotate` against `tt-inference-server` (`Qwen3.6-27B` on `P300X2` with `--vlm.chat_template_kwargs='{"enable_thinking": false}'`) and verify 100% `StagingValidator` pass rate.
-- **Online**: Partition QuietBox 2 by board — **Board A (chips 0–1)** serving `vLLM TT Plugin` (`--planner.api_base`) + **Board B (chips 2–3)** serving `ttnn` `lerobot-policy-server` — driving `lerobot-rollout --interactive=true` (`/vqa`, `/autosteer`, `/subtask`, `dagger`).
+## Priority 3 (Complete): 4-Chip System 2 (VLM Planner) + System 1 (VLA) & `lerobot-annotate`
+- **Offline**: `lerobot-annotate` verified against `tt-lerobot-vlm-server` (`Qwen3-VL-4B-Instruct`, 1-chip `46.9 tok/s` & 2-chip TP `58.7 tok/s`) with 100% `StagingValidator` pass rate.
+- **Online**: Board-partitioned QuietBox 2 — **Board A (Chips 2–3, `1×2` TP `FABRIC_1D`)** serving `tt-lerobot-vlm-server` + **Board B (Chips 0–1)** serving Zenoh `tt-lerobot-policy-server` — driving unmodified `lerobot-rollout --interactive=true` (`/vqa`, `/autosteer`, `/subtask`).
 
-## Priority 4 (Planned): `Robometer-4B` (`lerobot-score`) in `ttnn`
-- Port `lerobot/Robometer-4B` (`Qwen3-VL-4B-Instruct` prefill-only, resized vocab `151674`, hidden-state gather at `<|prog_token|>`, 10-bin `progress_head` + `success_head`) atop `tt-metal`'s existing `Qwen3-VL` TTNN blocks with 4-chip episode-parallel `lerobot-score` execution (and optional direct-logit `TOPReward`).
+## Priority 4 (Complete): `Robometer-4B` & `TOPReward` (`tt-lerobot-score`) in `ttnn`
+- Ported `lerobot/Robometer-4B` (`14.9×` vs CPU) and `TOPReward` (`10.0×` vs CPU) atop Blackhole `ttnn` Qwen3-VL prefill with 4-chip episode-parallel `tt-lerobot-score` (`47.78 frames/s`), closed-loop RABC training, and 2-chip Blackhole `Robometer-4B + GRPO` post-training (`tt-lerobot-grpo`).
+
+## Priority 5 (Complete — `feature-complete-v1`): Upstream-Identical CLI & Full Policy Parity
+- **FC-1**: Upstream-identical `tt-lerobot-train` (`@parser.wrap()` over `TrainPipelineConfig`) with EMA (`constant`/`warmup`/`power`), `image_transforms`, `exclude_episodes`, `eval_split` val loss, `env_eval_freq` + `best_model/`, `save_checkpoint_to_hub`, and bit-exact 4-chip FSDP resume (`step3_diff = 0.0`).
+- **FC-2**: Upstream-identical `tt-lerobot-eval` (`EvalPipelineConfig` + `--eval.recording` + temporal ensemble), `tt-lerobot-rollout` (local Blackhole `SimRobot`/real + Zenoh), `tt-lerobot-record`, `tt-lerobot-info` (zero-UMD), `tt-lerobot-train-pi0`, `tt-lerobot-train-joint`, 2-chip `tt-lerobot-grpo` (`Robometer-4B`), and 2-chip TP `tt-lerobot-cluster`.
+- **FC-3**: Native Blackhole `VQBeTPolicy` (`VQBeTTTML`, `0.99997` PCC) & `MultiTaskDiTPolicy` (`MultiTaskDiTTTML`, Diffusion & Flow Matching `0.99999` PCC) + inference engines.
+- **FC-4**: GitHub Actions CPU CI (`.github/workflows/ci.yml`), ADR/doc sync, and ASD-STE100 `README.md` completeness matrix.

@@ -59,3 +59,46 @@ Modeled on the porting discipline of [`changh95/tt_rsl_rl`](https://github.com/c
   - Works natively for any even tile-aligned `head_dim` (including `π0.5` `head_dim=256` with full layer forward PCC `0.999938` and backward grad PCC `0.999849` vs PyTorch FP32).
   - Eliminates Q/K weight permutation at load/export time, simplifying 1:1 HuggingFace safetensors interoperability and LoRA merging.
   - Keep `unpermute_hf_qk_rows` / `ttml.ops.rope` available as an optional fast path for `head_dim <= 128` models if profiling warrants it.
+
+---
+
+## ADR-0006 — Hybrid Host-Encoder + Blackhole-Backbone Exact Autograd (`ACT`, `Diffusion`, `VQ-BeT`, `MultiTaskDiT`)
+- **Status**: Accepted (Verified ≥ 0.999 grad PCC across all 4 policies on QuietBox 2, 2026-12-22)
+- **Context**: Classical visuomotor policies combine small 2D CNN/CLIP image encoders (and in VQ-BeT, ResidualVQ codebooks) with deep Transformer or 1D Conditional U-Net action backbones.
+- **Decision**: Execute the heavy Transformer / 1D U-Net / Causal GPT / DiT backbone natively in Blackhole `ttml`, mark the uploaded feature/conditioning boundary tensor `requires_grad=True`, and after Blackhole `loss.backward()` pull the exact boundary gradient back to host PyTorch (`d_cam_features`, `d_global_cond`, `d_input_tokens`, `d_cond_vec`) to step the vision encoder / VQ-BeT head synchronously (averaging across DP shards on 4-chip DDP).
+- **Consequences**: Achieves `0.9985–0.99998` end-to-end gradient PCC vs PyTorch FP32 while training ResNet18/CLIP encoders end-to-end (raising PushT ACT closed-loop success 7× from `5%` to `35%`).
+
+---
+
+## ADR-0007 — Topology-Agnostic Checkpointing & 4-Chip FSDP Exact Resume
+- **Status**: Accepted (Verified bit-exact `step3_diff = 0.0`, `step4_diff = 0.0` on 4-chip QuietBox 2, 2026-12-22)
+- **Context**: `ttml.fsdp.fully_shard` shards linear weights across the `fsdp` mesh axis, and `ttml.optimizers.AdamW` maintains equally sharded `exp_avg` / `exp_avg_sq` moment tensors.
+- **Decision**: Inspect `ttml.fsdp._get_placements(tensor)` inside `_read_replicated_param` / `_write_replicated_param` in `tt_lerobot/train/train_utils.py` to automatically compose sharded tensors along their shard dim on save and redistribute via `ttnn.ShardTensorToMesh` on load.
+- **Consequences**: A single portable `training_state.safetensors` format supports exact save/resume across 1-chip, 4-chip DDP, and 4-chip FSDP (including weights, AdamW moments, float32 EMA shadows, and RNGs).
+
+---
+
+## ADR-0008 — Upstream-Identical `@parser.wrap()` CLI Layer with Legacy Flag Fallback
+- **Status**: Accepted (2026-12-22)
+- **Context**: To enable clean upstream contribution into `huggingface/lerobot`, users must be able to run `tt-lerobot-train`, `tt-lerobot-eval`, `tt-lerobot-rollout`, `tt-lerobot-record`, and `tt-lerobot-info` with exact upstream `TrainPipelineConfig`, `EvalPipelineConfig`, `RolloutConfig`, and `RecordConfig` flags and YAML configs.
+- **Decision**: Wrap unmodified upstream `draccus` dataclasses via `@parser.wrap()` (without `from __future__ import annotations` on wrapper modules so `draccus` resolves annotations natively), while inspecting `sys.argv` only when legacy `tt-lerobot` flags are passed so existing scripts remain backward compatible.
+
+---
+
+## ADR-0009 — Pluggable `changh95/tt-pi-0.5` Megakernel Auto-Routing & RTC Fail-Fast
+- **Status**: Accepted (2026-12-22)
+- **Decision**: Default `engine="auto"` in `resolve_effective_engine` selects the 53.5 ms `changh95/tt-pi-0.5` Metal-trace megakernel for `pi05` chunk-mode inference when present and falls back to Blackhole `ttml` for `rtc_trained` or all other policies. Explicit `engine="megakernel"` + `rtc_trained` without a fallback fails fast with an actionable error.
+
+---
+
+## ADR-0010 — Board-Partitioned QuietBox 2 Serving (2-Chip TP VLM + Isolated 1-Chip System 1)
+- **Status**: Accepted (Verified `58.7 tok/s` Board A + live Board B Zenoh PolicyServer, 2026-12-22)
+- **Decision**: On QuietBox 2 (`2× p300c`), pair Chips `[2, 3]` (Board A, `bh_1_2_line_line.textproto`, `FABRIC_1D`) for 2-chip TP `Qwen3-VL-4B-Instruct` while dedicating Chips `0` and `1` (Board B, `p150_mesh_graph_descriptor.textproto`) to independent 1-chip Zenoh PolicyServers or isolated 2-chip `Policy (Chip 0) + Robometer-4B (Chip 1)` GRPO RL loops.
+- **Consequences**: Prevents UMD chip-ownership collisions while maximizing both System 2 VLM decode throughput and System 1 control latency.
+
+---
+
+## ADR-0011 — Zero-UMD Pure-CPU Import Isolation for CI & Diagnostics
+- **Status**: Accepted (Verified 9/9 CPU unit tests in `3.8 s` with zero UMD init, 2026-12-22)
+- **Decision**: Keep all `ttml`/`ttnn` imports lazy inside functions or `__getattr__` package loaders (`models/__init__.py`, `train/__init__.py`, `serve/__init__.py`, `eval_cli.py`, `rollout_cli.py`, `info_cli.py`).
+- **Consequences**: `tt-lerobot-info` and `pytest -m "not tt"` run safely on CPU-only GitHub Actions runners and on busy Blackhole hosts without touching `/dev/tenstorrent/*`.

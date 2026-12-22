@@ -2,6 +2,25 @@
 
 ---
 
+## 2026-12-22 — Feature-Complete v1 (`feature-complete-v1`, FC-1 → FC-4): 1:1 Upstream LeRobot v0.7.1 Interface & Policy Parity
+
+### Completed
+- **FC-1 (`350ade4`) — Upstream-Identical `tt-lerobot-train` (`TrainPipelineConfig`) & Bit-Exact 4-Chip FSDP Resume**:
+  - Unified `@parser.wrap() TrainPipelineConfig` entry point supporting `--policy.type=act|diffusion|smolvla|pi0|pi05|vqbet|multi_task_dit`, `--dataset.exclude_episodes`, `--dataset.eval_split`, `--dataset.image_transforms.enable=true`, `--ema.type=constant|warmup|power`, `--env.type=... --env_eval_freq=...` (`best_model/`), `--save_checkpoint_to_hub`, and exact `--config_path=.../pretrained_model/train_config.json --resume=true`.
+  - Upgraded `save_training_state` / `load_training_state` in `tt_lerobot/train/train_utils.py` via `ttml.fsdp._get_placements` to compose/redistribute sharded weights + sharded AdamW moments across 4-chip FSDP.
+  - Verified `tests/test_unified_train_and_fsdp_resume.py` **2/2 PASS**: upstream CLI ACT full-feature run + `--resume=true` PASS; 4-chip FSDP save/resume **bit-exact (`step3_diff = 0.0`, `step4_diff = 0.0`, `ema_updates = 4`)**.
+- **FC-2 (`66c8b95`) — Upstream-Identical CLIs (`eval`, `rollout`, `record`, `info`) + `pi0`/`joint-vla`/`grpo` CLIs + 2-Chip TP Cluster**:
+  - Upgraded `tt-lerobot-eval` to accept unmodified upstream `EvalPipelineConfig` (`--policy.path`, `--env.*`, `--eval.recording=true`, `--policy.temporal_ensemble_coeff`) while preserving legacy CLI compatibility.
+  - Added `tt-lerobot-rollout` (local Blackhole `sync`/`rtc` + remote Zenoh), `tt-lerobot-record` (`RecordConfig`), zero-UMD `tt-lerobot-info`, `tt-lerobot-train-pi0`, `tt-lerobot-train-joint` (consuming real `lerobot-annotate` text columns + actions), `tt-lerobot-grpo` (sim or 2-chip isolated Blackhole `Robometer-4B` reward worker), and multi-chip `chips: [2, 3]` 2-chip TP support in `tt-lerobot-cluster`.
+  - Verified `tests/test_upstream_clis.py` **3/3 PASS**: upstream `tt-lerobot-eval` with temporal ensemble & recording (`0.37 s`), local Blackhole `tt-lerobot-rollout --robot.type=sim --robot.env.type=pusht`, and live 2-chip Blackhole `Chip 0 ACT GRPO + Chip 1 Robometer-4B` closed RLHF loop (`6.69 s`, `group_rewards = [0.6455, 0.6252]`).
+- **FC-3 (`c5d1dfe`) — Native Blackhole `VQBeTPolicy` (`vqbet`) & `MultiTaskDiTPolicy` (`multi_task_dit`)**:
+  - Implemented `VQBeTTTML` (causal GPT + hybrid `VQBeTRgbEncoder`/`VQBeTHead` + Phase-1 RVQ) & `TTVQBeTInferenceEngine`: **`gpt_out_pcc = 0.999972`**, **`grad PCC = 0.999967–0.999978`**, **`inf_pcc = 0.999974`**, E2E `tt-lerobot-train --policy.type=vqbet` on `lerobot/pusht` PASS.
+  - Implemented `MultiTaskDiTTTML` (RoPE + AdaLN-Zero `DiffusionTransformer` supporting both Diffusion & Flow Matching) & `TTMultiTaskDiTInferenceEngine`: Diffusion **`pred_pcc = 0.999978`, `sample_pcc = 0.999996`**, Flow Matching **`pred_pcc = 0.999982`, `sample_pcc = 0.999999`**, **`grad PCC = 0.999920–0.999988`** (`tests/test_vqbet_parity.py` + `tests/test_dit_parity.py` **4/4 PASS**).
+- **FC-4 — CI, Docs, & Release**:
+  - Added `.github/workflows/ci.yml` (CPU unit tests + syntax check), synced `PLAN.md`, added ADRs 0006–0011 in `docs/porting/DECISIONS.md`, and finalized the ASD-STE100 `README.md` Feature Completeness Matrix (100% Done across all tracked CLIs, training features, and policies).
+
+---
+
 ## 2026-12-19 — Project Bootstrap, `tt_rsl_rl` Audit & Phase 0 Preparation
 
 ### Completed
