@@ -32,6 +32,17 @@
   4. `Robometer-4B` & Zero-Shot `TOPReward`: Native Blackhole `ttnn` prefill (`14.9×` & `10.0×` single-chip speedup) + 4-chip episode-parallel `tt-lerobot-score` (`47.78 frames/s`).
   5. Inference & Eval Deepening: On-device Blackhole `ttnn` SigLIP (`14.3×` SmolVLA, `25.8×` `π0.5` SO400M), `tt-pi-0.5` megakernel adapter, and closed-loop `tt-lerobot-eval` (`gym_pusht/PushT-v0`).
 
+## 2026-12-22 — Milestone 4 Complete (`milestone-4-interactive-rollout`: Unmodified `lerobot-rollout --interactive=true` Dual-Chip E2E)
+
+### Completed
+- **SmolVLA Feature Schema Sync (`tt_lerobot/train/smolvla_trainer.py`)**:
+  - Synced exported `policy_cfg.input_features` / `output_features` to `ds_meta.features` (via `dataset_to_policy_features` + `rename_map`), matching `pi05_trainer.py` so every SmolVLA checkpoint passes unmodified `PolicyRunner` and `lerobot-rollout` contract admission out of the box (refreshed `outputs/smolvla_pusht_4chip/pretrained_model` on 4 Blackhole chips: `256` PushT samples cached in `3.8 s` (`67.6 samples/s`), **`225.4 samples/s`** 4-chip DDP throughput, `max_shard_diff = 0.0`).
+  - Added ready-to-run `examples/remote_inference/smolvla_pusht_server.yaml`.
+- **Unmodified `lerobot-rollout --interactive=true` Dual-Chip Hardware Verification (`tests/test_interactive_rollout_dual_chip.py`) — PASS in 31.5 s**:
+  - **Simultaneous Blackhole Chip 0 (System 1 `tt-lerobot-policy-server` Zenoh SmolVLA) + Blackhole Chip 2 (System 2 `tt-lerobot-vlm-server` `Qwen3-VL-4B-Instruct` OpenAI HTTP)** driving unmodified `lerobot-rollout --strategy.type=base --robot.type=sim --robot.env.type=pusht --interactive=true`.
+  - Exercised live `/help` → `/start` → `/vqa` (`2.4 s`, accurately identified green T-shaped block & gray T-shaped target) → `/subtask` → `/autosteer` (`1.2 s`, live Chip 2 closed-vocabulary subtask replanning) → `/stop`.
+  - Measured **`9.99 Hz` exact cadence** (`116 ticks`, **`0/115` over-budget**, `97` live Zenoh Blackhole actions sent, `98.5 ms` average pacing headroom).
+
 ## 2026-12-22 — Milestone 3 Complete (`milestone-3-rabc-resume`: Closed-Loop Blackhole `Robometer-4B` → `RABC`, `grad_accum`, Exact AdamW Resume, & JSONL/Trackio/WandB Logging)
 
 ### Completed

@@ -1,0 +1,59 @@
+# Example Zenoh PolicyServer config for serving a Blackhole-trained SmolVLA PushT checkpoint
+# to unmodified `lerobot-rollout --robot.type=sim --robot.env.type=pusht --interactive=true`.
+#
+# Launch System 1 (Chip 0):
+#   source scripts/tt_env.sh 1chip 0
+#   tt-lerobot-policy-server --config_path=examples/remote_inference/smolvla_pusht_server.yaml
+#
+# Launch System 2 (Chip 2, optional VLM planner):
+#   source scripts/tt_env.sh 1chip 2
+#   tt-lerobot-vlm-server --port 8000
+#
+# Launch unmodified interactive rollout:
+#   SDL_VIDEODRIVER=dummy lerobot-rollout \
+#     --strategy.type=base --robot.type=sim --robot.env.type=pusht \
+#     --fps=10 --interactive=true --play_sounds=false \
+#     --rename_map='{"observation.images.image": "observation.images.camera1"}' \
+#     --inference.type=remote --inference.endpoint=tcp/127.0.0.1:7447 \
+#     --inference.deployment=smolvla-pusht-bh --inference.semantics=pusht-position-v1 \
+#     --planner.backend=openai --planner.api_base=http://127.0.0.1:8000/v1 \
+#     --planner.model_id=Qwen/Qwen3-VL-4B-Instruct
+
+deployment: smolvla-pusht-bh
+robot_type: sim_robot
+semantics: pusht-position-v1
+
+model:
+  repo_or_path: outputs/smolvla_pusht_4chip/pretrained_model
+  device: cpu
+
+execution:
+  supported_modes: [chunk]
+  action_fps: 10.0
+  action_deadline_s: 5.0
+  idle_timeout_s: 30.0
+  warmup_calls: 2
+
+zenoh:
+  mode: peer
+  listen_endpoints: [tcp/0.0.0.0:7447]
+  connect_endpoints: []
+
+features:
+  - name: observation.state
+    shape: [2]
+    dtype: float32
+    names: [agent.x, agent.y]
+    semantics: pusht-position-v1
+  - name: observation.images.camera1
+    shape: [96, 96, 3]
+    dtype: uint8
+    kind: rgb
+    semantics: pusht-position-v1
+
+action_feature:
+  name: action
+  shape: [2]
+  dtype: float32
+  names: [agent.x, agent.y]
+  semantics: pusht-position-v1

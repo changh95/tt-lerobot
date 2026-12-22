@@ -32,12 +32,14 @@ from torch.utils.data import DataLoader
 import ttml
 import ttnn
 
+from lerobot.configs.types import FeatureType
 from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
 from lerobot.policies.factory import make_policy, make_pre_post_processors
 from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
 from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
 from lerobot.processor import rename_stats
 from lerobot.utils.constants import ACTION, OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS
+from lerobot.utils.feature_utils import dataset_to_policy_features
 
 from tt_lerobot.models.siglip_ttnn import SigLIPVisionTTNN
 from tt_lerobot.models.smolvla_ttml import (
@@ -122,10 +124,15 @@ def _load_upstream_smolvla(
     policy_cfg.freeze_vision_encoder = True
     policy_cfg.train_expert_only = True
     policy_cfg.train_state_proj = True
-    if train_cfg.empty_cameras > 0:
-        policy_cfg.empty_cameras = train_cfg.empty_cameras
-
     rename_map = train_cfg.rename_map or {}
+    # Sync input/output features to the target dataset (after rename_map) so exported
+    # config.json matches the target robot's exact state/action dims and camera keys
+    # for unmodified lerobot-policy-server & lerobot-rollout admission.
+    ds_policy_feats = dataset_to_policy_features(ds_meta.features)
+    renamed_ds_feats = {rename_map.get(k, k): v for k, v in ds_policy_feats.items()}
+    policy_cfg.output_features = {k: v for k, v in renamed_ds_feats.items() if v.type is FeatureType.ACTION}
+    policy_cfg.input_features = {k: v for k, v in renamed_ds_feats.items() if k not in policy_cfg.output_features}
+    policy_cfg.empty_cameras = train_cfg.empty_cameras
     policy = make_policy(cfg=policy_cfg, ds_meta=ds_meta, rename_map=rename_map)
     policy.float()
     policy.eval()
