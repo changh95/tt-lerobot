@@ -113,6 +113,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--max_seq_len", type=int, default=8192)
     parser.add_argument("--page_max_num_blocks", type=int, default=1024)
+    parser.add_argument("--num_chips", type=int, choices=[1, 2], default=1, help="1 (single ASIC) or 2 (1x2 TP across a P300c board)")
     parser.add_argument("--no_trace", action="store_true")
     parser.add_argument("--no_on_device_sampling", action="store_true")
     parser.add_argument("--no_tt_vision", action="store_true")
@@ -125,6 +126,7 @@ def main() -> None:
         use_tt_vision=not args.no_tt_vision,
         enable_trace=not args.no_trace,
         on_device_sampling=not args.no_on_device_sampling,
+        num_chips=args.num_chips,
     )
     engine = Qwen3VLBlackholeEngine(cfg)
     app = create_vlm_app(engine)

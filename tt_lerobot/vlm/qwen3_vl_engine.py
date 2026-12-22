@@ -112,20 +112,25 @@ class Qwen3VLBlackholeConfig:
     on_device_sampling: bool = True
     trace_region_size: int = 64 * 1024 * 1024
     dtype: str = "bfloat8_b"
+    num_chips: int = 1  # 1 (single P300c ASIC) or 2 (1x2 TP across a full P300c board)
 
 
 class Qwen3VLBlackholeEngine:
-    """Thread-safe single-chip Blackhole ``Qwen3-VL`` multimodal generator."""
+    """Thread-safe 1-chip or 2-chip TP Blackhole ``Qwen3-VL`` multimodal generator."""
 
     def __init__(self, cfg: Qwen3VLBlackholeConfig, mesh_device=None) -> None:
         _ensure_tt_metal_on_path()
         self.cfg = cfg
         self._lock = threading.Lock()
         self._owns_device = mesh_device is None
+        self._fabric_enabled = False
 
-        # Configure tt-metal ModelArgs environment for Qwen3-VL on P150 / isolated P300c chip
+        if cfg.num_chips not in (1, 2):
+            raise ValueError(f"Qwen3VLBlackholeConfig.num_chips must be 1 or 2, got {cfg.num_chips}")
+
+        # Configure tt-metal ModelArgs environment for Qwen3-VL on P150 (1-chip) or N300/P300c (1x2 TP)
         os.environ["HF_MODEL"] = cfg.model_id
-        os.environ.setdefault("MESH_DEVICE", "P150")
+        os.environ["MESH_DEVICE"] = "N300" if cfg.num_chips == 2 else os.environ.get("MESH_DEVICE", "P150")
         os.environ.setdefault("TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES", "0")
         repo_cache = Path(__file__).resolve().parents[2] / ".run" / "tt_vlm_cache"
         repo_cache.mkdir(parents=True, exist_ok=True)
@@ -147,8 +152,11 @@ class Qwen3VLBlackholeEngine:
         transformers_logging.set_verbosity_error()
 
         if mesh_device is None:
+            if cfg.num_chips > 1:
+                ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
+                self._fabric_enabled = True
             mesh_device = ttnn.open_mesh_device(
-                ttnn.MeshShape(1, 1),
+                ttnn.MeshShape(1, cfg.num_chips),
                 trace_region_size=cfg.trace_region_size,
                 l1_small_size=24576,
             )
@@ -254,6 +262,9 @@ class Qwen3VLBlackholeEngine:
         if self._owns_device and self.mesh_device is not None:
             ttnn.close_mesh_device(self.mesh_device)
             self.mesh_device = None
+            if self._fabric_enabled:
+                ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+                self._fabric_enabled = False
 
     def _encode_visual_single_user(
         self,

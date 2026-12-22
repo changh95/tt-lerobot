@@ -2,9 +2,9 @@
 
 Production **Tenstorrent Blackhole** training, serving, planning, reward-scoring, and evaluation backend for **Hugging Face [LeRobot](https://github.com/huggingface/lerobot) (v0.7+)** — built directly on Tenstorrent's active native stack (**`tt-metal` / `ttnn`** and **`tt-train` / `ttml`**; no `tt-xla` or `tt-blacksmith`).
 
-> Complements [`changh95/tt_rsl_rl`](https://github.com/changh95/tt_rsl_rl) (parallel-sim PPO/SAC/distillation RL on Blackhole) by accelerating **dataset-driven VLA & Transformer policy training (`SmolVLA`, 3.3B `π0.5`, `ACT`), Zenoh remote serving (`PolicyServer` + `RTC` + 53 ms `π0.5` megakernel), dual-chip System 2 VLM planning (`Qwen3-VL-4B-Instruct`), reward scoring (`Robometer-4B` / `TOPReward` → `RABC`), and closed-loop simulation evaluation**.
+> Complements [`changh95/tt_rsl_rl`](https://github.com/changh95/tt_rsl_rl) (parallel-sim PPO/SAC/distillation RL on Blackhole) by accelerating **dataset-driven VLA, Diffusion, & Transformer policy training (`SmolVLA`, 3.3B `π0.5`, `π0`, `ACT`, `DiffusionPolicy`, joint System 2+1 `FineART-VLA` text+action co-training, and `GRPO` RL post-training), 4-chip FSDP full VLM unfreezing, 4-chip multi-robot Zenoh serving (`tt-lerobot-cluster` + `RTC` + 53 ms `π0.5` megakernel), 1-chip & 2-chip TP System 2 VLM planning (`Qwen3-VL-4B-Instruct`), reward scoring (`Robometer-4B` / `TOPReward` → `RABC`), and closed-loop PushT & LIBERO MuJoCo evaluation**.
 
-Every exported checkpoint is 100% native Hugging Face LeRobot format (`save_pretrained` + processor JSONs) and loads directly in unmodified `SmolVLAPolicy.from_pretrained`, `PI05Policy.from_pretrained`, `ACTPolicy.from_pretrained`, `lerobot-eval`, and `lerobot-rollout`.
+Every exported checkpoint is 100% native Hugging Face LeRobot format (`save_pretrained` + processor JSONs) and loads directly in unmodified `SmolVLAPolicy.from_pretrained`, `PI05Policy.from_pretrained`, `PI0Policy.from_pretrained`, `ACTPolicy.from_pretrained`, `DiffusionPolicy.from_pretrained`, `lerobot-eval`, and `lerobot-rollout`.
 
 ---
 
@@ -14,22 +14,24 @@ Every exported checkpoint is 100% native Hugging Face LeRobot format (`save_pret
 ┌────────────────────────────────────────────────────────────────────────────┐
 │                   Tenstorrent QuietBox 2 (4× Blackhole p300c)              │
 ├────────────────────────────────────────────────────────────────────────────┤
-│  TRAINING (1-chip or 4-chip 1×4 Ring DDP via tt-train / ttml)              │
-│   • tt-lerobot-train       : SmolVLA (~450M) + VLM LoRA + 4-chip ttnn SigLIP│
-│   • tt-lerobot-train-pi05  : π0.5 (~3.3B) + PaliGemma LoRA + RTC(trained)  │
-│   • tt-lerobot-train-act   : ACTPolicy (CVAE + Transformer, >2,380 samp/s) │
-│   • Production features    : RABC, grad_accum, exact AdamW resume, JSONL   │
+│  TRAINING (1-chip, 4-chip 1×4 Ring DDP, or 4-chip FSDP via tt-train/ttml)  │
+│   • tt-lerobot-train           : SmolVLA (~450M) + LoRA + 4-chip SigLIP    │
+│   • tt-lerobot-train-pi05      : π0.5 (~3.3B) + LoRA / 2.41B FSDP Unfreeze │
+│   • tt-lerobot-train-act       : ACTPolicy (>2,380 samp/s, --train_backbone│
+│   • tt-lerobot-train-diffusion : DiffusionPolicy (1D U-Net + DDPM/DDIM)    │
+│   • Joint S2+S1 & RL           : JointTextActionVLATTML + GRPO post-train  │
+│   • Production features        : --streaming, --fsdp, --memory_efficient,  │
+│                                  RABC, grad_accum, exact AdamW resume      │
 ├────────────────────────────────────────────────────────────────────────────┤
-│  DUAL-CHIP SYSTEM 1 + SYSTEM 2 INTERACTIVE DEPLOYMENT                      │
-│   • Chip 0 (System 1) : tt-lerobot-policy-server (Zenoh)                   │
-│       – SmolVLA 134.9 ms | π0.5 RTC 255.6 ms | π0.5 Megakernel 53.5 ms     │
-│   • Chip 2 (System 2) : tt-lerobot-vlm-server (OpenAI HTTP, 46.9 tok/s)    │
-│       – Qwen3-VL-4B-Instruct for unmodified VlmPlanner & lerobot-annotate  │
-│   • Client            : Unmodified `lerobot-rollout --interactive=true`    │
+│  MULTI-ROBOT & ASYMMETRIC SYSTEM 1 + SYSTEM 2 SERVING (tt-lerobot-cluster) │
+│   • 4-Chip Cluster : 3× Zenoh PolicyServers (Chips 0..2) + 1× VLM (Chip 3) │
+│   • Board B (Sys1) : SmolVLA 134.9 ms | π0.5 RTC 255.6 ms | MK 53.5 ms     │
+│   • Board A (Sys2) : Qwen3-VL-4B 1-chip (46.9 tok/s) OR 2-chip TP (58.7 t/s)
+│   • Client         : Unmodified `lerobot-rollout --interactive=true`       │
 ├────────────────────────────────────────────────────────────────────────────┤
-│  DATA CURATION & EVALUATION (1-chip or 4-chip Episode-Parallel)            │
+│  DATA CURATION & CLOSED-LOOP SIM EVAL (PushT + LIBERO MuJoCo)              │
 │   • tt-lerobot-score  : Robometer-4B (14.9×) & TOPReward (10.0×) → RABC    │
-│   • tt-lerobot-eval   : Unmodified `lerobot-eval` on Blackhole + MP4 video │
+│   • tt-lerobot-eval   : --engine auto (53 ms megakernel for LIBERO π0.5!)  │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -37,13 +39,15 @@ Every exported checkpoint is 100% native Hugging Face LeRobot format (`save_pret
 
 ## Verified Hardware Benchmarks (QuietBox 2, `2× p300c` = 4× Blackhole)
 
-### 1. Training Throughput & Multi-Chip DDP Scaling (`ttml` BF16 + Stochastic Rounding)
+### 1. Training Throughput, Multi-Chip DDP, & 4-Chip FSDP Scaling (`ttml` BF16 + Stochastic Rounding)
 
-| Policy | Mode | Chips | Global BS | Trainable / Device Params | Device Step | Device Throughput | Wall Throughput | DDP Scaling | 4-Chip `max_diff` |
+| Policy | Mode | Chips | Global BS | Trainable / Device Params | Device Step | Device Throughput | Wall Throughput | Scaling | 4-Chip `max_diff` |
 | :--- | :--- | :---: | :---: | ---: | ---: | ---: | ---: | :---: | :---: |
 | **ACT** (`ResNet18`) | Full CVAE + Transformer (`PushT`) | 1 | 16 | 40.4M / 40.4M | 13.9 ms | **1,154.5 samples/s** | 823.5 samples/s | 1.00× | — |
 | **ACT** (`ResNet18`) | Full CVAE + Transformer (`PushT`, `1×4` DDP) | 4 | 64 | 40.4M / 40.4M | 26.9 ms | **2,381.6 samples/s** | 2,120.8 samples/s | **2.58× wall** | **`0.000000`** |
+| **ACT** (`ResNet18`, `--train_backbone`) | Hybrid Trainable ResNet18 + Transformer (`PushT`) | 4 | 32 | 51.6M / 40.4M | 91.5 ms | **349.9 samples/s** | 268.8 samples/s | — | **`0.000000`** |
 | **ACT** (Dilated `ResNet50` `6×6`) | Full CVAE + Transformer (`PushT`, `1×4` DDP) | 4 | 64 | 41.2M / 41.2M | 30.2 ms | **2,122.0 samples/s** | 1,201.4 samples/s | — | **`0.000000`** |
+| **DiffusionPolicy** (`1D U-Net` + `DDIM`) | Hybrid Trainable `DiffusionRgbEncoder` (`PushT`) | 4 | 32 | 263M / 252M | 161.1 ms | **198.6 samples/s** | 150.7 samples/s | — | **`0.000000`** |
 | **SmolVLA** (`so101`, 3 cams) | Action Expert (`1×1`) | 1 | 4 | 99.9M / 257.2M | 81.1 ms | **49.3 samples/s** | 46.4 samples/s | 1.00× | — |
 | **SmolVLA** (`so101`, 3 cams) | Action Expert (`1×4` DDP) | 4 | 16 | 99.9M / 257.2M | 95.6 ms | **167.4 samples/s** | 140.5 samples/s | **3.39× (84.8%)** | **`0.000000`** |
 | **SmolVLA** (`so101`, 3 cams) | VLM LoRA (`r=8`) + Expert (`1×4` DDP) | 4 | 16 | 100.3M / 257.6M | 107.4 ms | **148.9 samples/s** | 127.3 samples/s | — | **`0.000000`** |
@@ -51,30 +55,42 @@ Every exported checkpoint is 100% native Hugging Face LeRobot format (`save_pret
 | **3.3B `π0.5`** (`so101`, 3 cams) | Gemma-300M `AdaRMS` Expert (`1×1`) | 1 | 2 | 430.1M / 2.41B | 249.9 ms | **8.00 samples/s** | 7.29 samples/s | 1.00× | — |
 | **3.3B `π0.5`** (`so101`, 3 cams) | Gemma-300M `AdaRMS` Expert (`1×4` DDP) | 4 | 8 | 430.1M / 2.41B | 280.8 ms | **28.49 samples/s** | 20.93 samples/s | **3.56× (89.0%)** | **`0.000000`** |
 | **3.3B `π0.5`** (`so101`, `grad_accum=2`) | Gemma-300M `AdaRMS` Expert (`1×4` DDP, `eff_bs=8`) | 4 | 8 | 430.1M / 2.41B | 248.0 ms | **32.25 samples/s** | 22.57 samples/s | — | **`0.000000`** |
-| **3.3B `π0.5`** (`so101`, LoRA + `RTC`) | PaliGemma-2B LoRA (`r=8`) + Expert + `RTC(delay=8)` | 4 | 4 | 431.1M / 2.41B | 332.2 ms | **12.04 samples/s** | 10.52 samples/s | — | **`0.000000`** |
+| **3.3B `π0.5`** (`LIBERO Spatial`, LoRA) | PaliGemma-2B LoRA (`r=8`) + Expert (`grad_accum=2`) | 4 | 8 | 431.1M / 2.41B | 352.4 ms | **22.70 samples/s** | 16.09 samples/s | — | **`0.000000`** |
+| **3.3B `π0.5` (`--fsdp --unfreeze_vlm`)** | **FULL 18L PaliGemma-2B + 18L Expert FSDP + MemEff** | 4 | 4 | **2.412B (607M/chip, `3.97×`)** | **307.2 ms** | **13.02 samples/s** | — | **`3.97×` sharded** | FSDP |
 
-- **On-Device Blackhole `SigLIP` Vision Acceleration in Trainers**:
+- **On-Device Blackhole `SigLIP` Vision Acceleration & Zero-Download `--streaming`**:
   - 4-chip `--cache_vision`: SmolVLA `PushT` 256 samples in **`3.8 s` (`67.6 samples/s`)**; `π0.5` SO-101 64 samples (3 cams, 27L SO400M) in **`4.8 s` (`13.3 samples/s`, ~21× vs CPU)**.
   - 1-chip Online Uncached (`cache_vision=False`): SmolVLA `BS=4` **`211.8 ms/step`** (~15× vs CPU vision); 3.3B `π0.5` `BS=2` **`349.7 ms/step`** (~10× vs CPU vision).
+  - Live `StreamingLeRobotDataset` (`--streaming`): verified across all 4 trainers (`279.4 samples/s` wall on Chip 0 ACT PushT).
+- **Additional Verified Parity**: `PI0Policy` (`π0`, loss rel `0.135%`, grad PCC **`0.999958–0.999986`**), Joint System 2+1 `FineART-VLA` Text+Action (`v_pcc=0.999995`, `logits_pcc=0.999983`, grad PCC **`0.99994–1.00000`**, Knowledge Insulation `0.0` leak), `GRPO` RL Post-Training (`grad PCC=0.999974`, live PushT reward `0.881 → 0.907`, max `0.974` in `3.54 s`).
 
-### 2. Single-Chip Inference, Zenoh Serving, VLM Planning, & Reward Models
+### 2. Single-Chip & Multi-Chip Inference, Zenoh Cluster, VLM Planning, & Reward Models
 
 | Workload | Backend / Engine | Measured Latency / Throughput | Accuracy vs PyTorch FP32 | Speedup vs CPU |
 | :--- | :--- | :--- | :--- | :---: |
-| **3.3B `π0.5` (`chunk`)** | `TT_LEROBOT_ENGINE=megakernel` ([`changh95/tt-pi-0.5`](https://github.com/changh95/tt-pi-0.5)) | **`53.55 ms`** (`sample_actions`) / **`55.3–56.4 ms`** (`predict_action_chunk`, **17.8–18.7 Hz**) | **`PCC = 0.999954`**, `MAE = 0.0061` | **14.2×** vs pre-Track-3 |
+| **3.3B `π0.5` (`chunk`)** | `TT_LEROBOT_ENGINE=megakernel` / `auto` ([`changh95/tt-pi-0.5`](https://github.com/changh95/tt-pi-0.5)) | **`53.55 ms`** (`sample_actions`) / **`55.3–56.4 ms`** (`predict_action_chunk`, **17.8–18.7 Hz**) | **`PCC = 0.999954`**, `MAE = 0.0061` | **14.2×** vs pre-Track-3 |
 | **3.3B `π0.5` (`chunk` / `rtc_trained`)** | Built-in `ttnn` SigLIP-SO400M + `ttml` KV-cached Euler | **`255.6 ms`** (`chunk`) / **`265.4 ms`** (`rtc_trained delay=4`) | **`PCC = 0.999930`** (`chunk`), **`0.999272`** (`rtc`) | **2.97×** vs CPU vision |
 | **SmolVLA (`chunk`)** | Built-in `ttnn` SigLIP + `ttml` KV-cached Euler | **`119.6 ms`** (`sample_actions`) / **`134.9 ms`** e2e | **`PCC = 0.999907`** | **3.31×** vs CPU vision |
 | **SigLIP Vision Encoders** | `SigLIPVisionTTNN` (`512×512` SmolVLA / `224×224` SO400M) | **`18.2 ms`** (SmolVLA) / **`20.3 ms`** (`π0.5` SO400M) | **`PCC = 0.999714`** / **`0.999931`** | **14.3×** / **25.8×** |
-| **System 2 VLM (`Qwen3-VL-4B`)** | `tt-lerobot-vlm-server` (traced decode, Chip 2) | **`12.6 ms`** ViT, **`76.5 ms`** prefill, **`46.9 tok/s`** decode | Unmodified `VlmPlanner` + `lerobot-annotate` (`33.4 s`/ep) | — |
+| **System 2 VLM (`Qwen3-VL-4B`, 1-chip)** | `tt-lerobot-vlm-server --num_chips 1` (traced decode, Chip 2) | **`12.6 ms`** ViT, **`76.5 ms`** prefill, **`46.9 tok/s`** decode | Unmodified `VlmPlanner` + `lerobot-annotate` (`33.4 s`/ep) | — |
+| **System 2 VLM (`Qwen3-VL-4B`, 2-chip TP)** | `tt-lerobot-vlm-server --num_chips 2` (Board A `1×2` `FABRIC_1D`) | **`77.4 ms`** prefill, **`57.8–58.7 tok/s`** decode (`303.5 ms` VQA) | Concurrent with Board B Chip 0 System 1 Zenoh PolicyServer | **+25% decode**, 2× DRAM |
+| **4-Chip Multi-Robot Cluster** | `tt-lerobot-cluster` (Chips 0..2 Zenoh Arms + Chip 3 VLM) | **All 4 chips READY in `14.0 s`**, 4-thread concurrent queries | Zero UMD contention across all 4 QuietBox 2 ASICs | — |
 | **Dual-Chip Interactive Rollout** | Chip 0 `PolicyServer` + Chip 2 `VLM` + unmodified `lerobot-rollout` | **`9.99 Hz` exact cadence** (`0/115` over-budget, `/vqa` `2.4 s`, `/autosteer` `1.2 s`) | 97/97 live Zenoh actions dispatched | — |
 | **`Robometer-4B` (`tt-lerobot-score`)** | `ttnn` Qwen3-VL Prefill (1-chip / 4-chip episode-parallel) | **`16.61 fps`** (1-chip) → **`47.78 fps`** (4-chip, `2.88×` scaling) | **`PCC = 0.999859`**, `MAE = 0.0047` (1c vs 4c `max_diff=0.0`) | **14.9×** (1c) / **~43×** (4c) |
 | **Zero-Shot `TOPReward`** | `ttnn` Qwen3-VL Prefill (BF16 + HiFi4) | **`0.867 s`** (5 video prefixes) | **`MAE = 0.0886 nats`** | **10.0×** |
 
-### 3. Closed-Loop Simulation Verification (`gym_pusht/PushT-v0` on Blackhole)
+### 3. Closed-Loop Simulation Verification (`PushT-v0` & `LIBERO Spatial` MuJoCo on Blackhole)
 
-Trained **`ACTPolicy`** (dilated `ResNet50` `6×6` spatial grid) from scratch on all `25,650` `lerobot/pusht` frames across **4 Blackhole chips** (`8,000` steps, `batch_size=64`, `l1_loss: 0.927 → 0.101`, `max_shard_diff = 0.0`), then evaluated closed-loop on **Blackhole Chip 0** via `tt-lerobot-eval` (`20` full 300-step episodes in **`18.39 s`**, `0.92 s/ep`):
-- **`pc_success = 15.0%`** (`3/20` full `≥ 95%` IoU completions, episodes `0, 13, 16` reaching `1.000` reward)
-- **`30%` (`6/20`)** of episodes exceeding `≥ 0.90` reward (`avg_max_reward = 0.580`, up to `0.624` at `n_action_steps=32`)
+- **3.3B `π0.5` on `LIBERO Spatial` (4-Chip Blackhole Fine-Tuning → 53 ms Megakernel Sim Eval)**:
+  - Fine-tuned from generalist `lerobot/pi05_base` (0% zero-shot) on `lerobot/libero_spatial_image` task 0 (`24` episodes / `2,380` frames) across **4 Blackhole chips** (`400` steps, `eff_bs=8`, `lora_rank=8`, `loss: 0.627 → 0.174` in **`210.1 s`**, `max_shard_diff = 0.0`), then evaluated closed-loop in headless MuJoCo via **`tt-lerobot-eval --engine auto`** (auto-selecting the **53.5 ms `changh95/tt-pi-0.5` megakernel**):
+  - **`pc_success = 30.0%` (`3/10`)** across 10 episodes (**`40.0%` (`2/5`)** on first 5 episodes, **`6.3 s/episode`**, `100%` JIT cache hit rate)!
+
+![4-chip Blackhole-trained pi0.5 LIBERO Spatial closed-loop completion via 53 ms megakernel](docs/assets/pi05_libero_spatial_success.png)
+
+- **`ACTPolicy` Hybrid Trainable `ResNet18` (`--train_backbone`) on `gym_pusht/PushT-v0`**:
+  - Trained from scratch on all `25,650` `lerobot/pusht` frames across **4 Blackhole chips** (`4,000` steps, `BS=32`, `--train_backbone --preload_images`, `349.9 samples/s` device, `l1: 0.844 → 0.138`, `max_shard_diff = 0.0`), evaluated on **Blackhole Chip 0** via `tt-lerobot-eval` (`20` episodes):
+  - **`pc_success = 35.0%` (`7/20` full `≥ 95%` IoU completions — 7× over frozen `ResNet18`!)**, **`60%` (`12/20`) `≥ 0.90` reward**, **`avg_max_reward = 0.811`**, **`avg_sum_reward = 99.3`**!
+  - *(Frozen dilated `ResNet50` `6×6` also reaches `15.0%` success / `0.580` `avg_max_reward` at `2,122 samples/s`.)*
 
 ![Blackhole-trained ACT PushT Episode 0 full completion](docs/assets/act_pusht_ep0_success.png)
 
@@ -241,36 +257,38 @@ Unmodified `lerobot-annotate` also targets Chip 2 directly:
 
 | CLI Entry Point | Purpose |
 | :--- | :--- |
-| `tt-lerobot-train` / `tt-lerobot-train-smolvla` | 1-chip & 4-chip DDP SmolVLA fine-tuning (+ LoRA, Blackhole SigLIP, RABC, resume, JSONL/Trackio/WandB) |
-| `tt-lerobot-train-pi05` | 1-chip & 4-chip DDP 3.3B `π0.5` fine-tuning (+ PaliGemma LoRA, `RTC`, Blackhole SigLIP-SO400M, RABC, resume) |
-| `tt-lerobot-train-act` | 1-chip & 4-chip DDP `ACTPolicy` training (+ dilated ResNet50, RABC, resume, JSONL/Trackio/WandB) |
-| `tt-lerobot-policy-server` | Blackhole Zenoh `PolicyServer` (`SmolVLA`, `π0.5` `chunk`/`rtc_trained`, `ACT`, & 53 ms `π0.5` megakernel) |
-| `tt-lerobot-vlm-server` | Native Blackhole `Qwen3-VL-4B-Instruct` OpenAI HTTP server (`VlmPlanner` + `lerobot-annotate`) |
+| `tt-lerobot-train` / `tt-lerobot-train-smolvla` | 1-chip & 4-chip DDP SmolVLA fine-tuning (+ LoRA, Blackhole SigLIP, `--streaming`, RABC, resume) |
+| `tt-lerobot-train-pi05` | 1-chip & 4-chip DDP/FSDP 3.3B `π0.5` fine-tuning (`--fsdp --memory_efficient --unfreeze_vlm`, LoRA, `RTC`, `--streaming`, RABC) |
+| `tt-lerobot-train-act` | 1-chip & 4-chip DDP `ACTPolicy` training (`--train_backbone --preload_images`, dilated ResNet50, `--streaming`, RABC) |
+| `tt-lerobot-train-diffusion` | 1-chip & 4-chip DDP `DiffusionPolicy` training (1D Conditional U-Net + DDPM/DDIM + hybrid RGB encoder + `--streaming`) |
+| `tt-lerobot-policy-server` | Blackhole Zenoh `PolicyServer` (`TT_LEROBOT_ENGINE=auto\|ttml\|megakernel` for `SmolVLA`, `π0.5`, `π0`, `ACT`, `Diffusion`) |
+| `tt-lerobot-cluster` | 4-chip QuietBox 2 multi-robot orchestrator (`examples/remote_inference/quietbox2_4chip_cluster.yaml`) |
+| `tt-lerobot-vlm-server` | Native Blackhole `Qwen3-VL-4B-Instruct` OpenAI server (`--num_chips 1` or `--num_chips 2` `1×2` TP) |
 | `tt-lerobot-score` | 1-chip & 4-chip episode-parallel `Robometer-4B` & zero-shot `TOPReward` dataset scorer |
-| `tt-lerobot-eval` | Blackhole wrapper around unmodified `lerobot.scripts.lerobot_eval.eval_policy_all` + MP4 videos |
+| `tt-lerobot-eval` | Blackhole wrapper around unmodified `lerobot-eval` (`--engine auto`, PushT + LIBERO MuJoCo + MP4 videos) |
 
 ---
 
-## Hardware Verification Suite
+## Hardware & CPU Verification Suite
 
-All 12 test modules have been executed and verified directly on QuietBox 2 hardware:
+All 18 test modules (pure-CPU CI + single-chip + 4-chip QuietBox 2 hardware) are verified:
 
 ```bash
-# Single-chip tests (run with Chip 0 isolated):
-source scripts/tt_env.sh 1chip 0
-.venv/bin/pytest tests/test_ops_parity.py -v -s
-.venv/bin/pytest tests/test_smolvla_parity.py -v -s
-.venv/bin/pytest tests/test_pi05_parity.py -v -s
-.venv/bin/pytest tests/test_act_parity.py -v -s
-.venv/bin/pytest tests/test_remote_policy_server.py -v -s
-.venv/bin/pytest tests/test_pi05_megakernel_live.py -v -s
-.venv/bin/pytest tests/test_siglip_and_eval.py -v -s
+# Pure-CPU unit CI (runs in ~3s with ZERO Tenstorrent hardware / ZERO UMD init):
+.venv/bin/pytest -m "not tt" -v
 
-# Multi-process / Multi-chip tests (spawn isolated chip subprocesses internally):
-.venv/bin/pytest tests/test_vlm_and_system2_system1.py -v -s
-.venv/bin/pytest tests/test_robometer_parity.py -v -s
-.venv/bin/pytest tests/test_rabc_and_resume.py -v -s
-.venv/bin/pytest tests/test_interactive_rollout_dual_chip.py -v -s
+# Single-chip Blackhole parity & serving tests (Chip 0 isolated):
+source scripts/tt_env.sh 1chip 0
+.venv/bin/pytest tests/test_ops_parity.py tests/test_smolvla_parity.py tests/test_pi05_parity.py \
+  tests/test_pi0_parity.py tests/test_act_parity.py tests/test_diffusion_parity.py \
+  tests/test_vla_grpo.py tests/test_remote_policy_server.py tests/test_pi05_megakernel_live.py \
+  tests/test_siglip_and_eval.py -v -s
+
+# Multi-chip / multi-process QuietBox 2 tests (spawn isolated 1-chip / 2-chip / 4-chip processes):
+.venv/bin/pytest tests/test_fsdp_and_mem_eff.py tests/test_4chip_multi_robot_serving.py \
+  tests/test_joint_text_action_vla.py tests/test_2chip_tp_vlm_plus_sys1.py \
+  tests/test_vlm_and_system2_system1.py tests/test_robometer_parity.py \
+  tests/test_rabc_and_resume.py tests/test_interactive_rollout_dual_chip.py -v -s
 ```
 
 ---

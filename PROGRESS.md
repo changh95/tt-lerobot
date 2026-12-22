@@ -32,6 +32,42 @@
   4. `Robometer-4B` & Zero-Shot `TOPReward`: Native Blackhole `ttnn` prefill (`14.9×` & `10.0×` single-chip speedup) + 4-chip episode-parallel `tt-lerobot-score` (`47.78 frames/s`).
   5. Inference & Eval Deepening: On-device Blackhole `ttnn` SigLIP (`14.3×` SmolVLA, `25.8×` `π0.5` SO400M), `tt-pi-0.5` megakernel adapter, and closed-loop `tt-lerobot-eval` (`gym_pusht/PushT-v0`).
 
+## 2026-12-22 — Tracks 1 → 2 → 3 Complete (Full Production, Scalability, & Next-Gen Policy Suite)
+
+### Track 1 — Sim Success Proof, LIBERO Exit Gate 3, & Serving Ergonomics
+- **1A — `ACT` Hybrid Trainable ResNet Backbone (`--train_backbone`, `--preload_images`)**:
+  - `tests/test_act_parity.py` 2/2 PASS: `layer4.1.conv2` `0.999818`, `layer2.0.conv1` `0.999560`, `conv1` `0.998537` grad PCC vs pure PyTorch FP32 `ACTPolicy`.
+  - 4-chip PushT (`4,000` steps, `BS=32`, `349.9 samples/s` device, `l1: 0.844 → 0.138`, `max_shard_diff = 0.0`) → closed-loop 20-ep Blackhole PushT eval jumped **7×** over frozen ResNet18: **`pc_success = 35.0%` (`7/20`), `60%` (`12/20`) `≥ 0.90` reward, `avg_max_reward = 0.811`, `avg_sum_reward = 99.3`**.
+- **1B — LIBERO Spatial 3.3B `π0.5` 4-Chip Fine-Tuning → 53 ms Megakernel Sim Eval (`PLAN.md` Exit Gate 3)**:
+  - Installed `hf-libero` + `mujoco 3.3.7` + `robosuite 1.4.0` cleanly with `MUJOCO_GL=egl`.
+  - Fine-tuned from `lerobot/pi05_base` (0% zero-shot) on `lerobot/libero_spatial_image` task 0 (`24` episodes / `2,380` frames) across 4 Blackhole chips (`400` steps, `eff_bs=8`, `lora_rank=8`, `22.70 samples/s` device, `loss: 0.627 → 0.174` in `210.1 s`, `max_shard_diff = 0.0`, `export_verified = True`).
+  - Closed-loop MuJoCo `libero_spatial` task 0 eval via `tt-lerobot-eval --engine auto` (auto-selected 53.5 ms `changh95/tt-pi-0.5` **`megakernel`**): **`30.0%` (`3/10`)** across 10 episodes (**`40.0%` (`2/5`)** first 5 eps, **`6.3 s/episode`**, `100%` JIT hits), filmstrip saved to `docs/assets/pi05_libero_spatial_success.png`.
+- **1C — `--engine auto` & `megakernel` + `RTC` Ergonomics**:
+  - Added `is_pi05_megakernel_available()` & `resolve_effective_engine()` in `tt_pi05_adapter.py`, wired across `engines.py`, `policy_server.py`, and `eval_cli.py` with fail-fast actionable diagnostics when `megakernel` is explicitly requested with `rtc_trained`.
+
+### Track 2 — Multi-Chip Scalability & Production Ops
+- **2A — 4-Chip `ttml.fsdp` + `RunnerType.MemoryEfficient` (`tests/test_fsdp_and_mem_eff.py`, 2/2 PASS)**:
+  - `memory_efficient_runner` gradient parity vs default runner: **`out_pcc = 1.0`, `loss_diff = 0.0`, `min_grad_pcc = 1.0000`**.
+  - Full 18L PaliGemma-2B + 18L Gemma-300M AdaRMS **ALL UNFROZEN (`2,412,092,448` trainable params)** on 4 Blackhole chips via `ttml.fsdp.fully_shard` (`108` wrapped submodules, **`3.972×` sharding → `607.2M` params/chip**) + `memory_efficient_runner` + AdamW: **`307.2 ms/step`**, loss dropping cleanly, exact unshard→reshard roundtrip (`2,412,092,448`).
+- **2B — 4-Chip Simultaneous Multi-Robot Cluster (`tt-lerobot-cluster`, `tests/test_4chip_multi_robot_serving.py`, 1/1 PASS)**:
+  - Simultaneously launched Chips 0/1/2 (`arm-0`, `arm-1`, `arm-2` Zenoh PolicyServers) + Chip 3 (`Qwen3-VL-4B-Instruct` VLM Server): all 4 READY in **`14.0 s`**, queried concurrently from 4 threads with zero contention (`20.0 s` total test).
+- **2C — `--streaming` (`StreamingLeRobotDataset`) & Zero-UMD CPU CI**:
+  - Unified `build_lerobot_dataset` / `make_infinite_dataloader` across all 4 trainers (live verified on Chip 0 ACT PushT at `279.4 samples/s` wall).
+  - Lazy `__getattr__` in `serve/__init__.py`, `train/__init__.py`, `models/__init__.py` + `tests/conftest.py` → `pytest -m "not tt" -v`: **6/6 PASS in `3.15 s` with ZERO UMD initialization**.
+
+### Track 3 — Next-Gen Policies, Joint System 2+1 VLA, RL GRPO, & 2-Chip TP VLM
+- **3A — `DiffusionPolicy` (`1D U-Net` + `DDPM`/`DDIM`) & `PI0Policy` (`π0`)**:
+  - `DiffusionUnet1dTTML` (`tests/test_diffusion_parity.py` PASS): `pred_pcc = 0.999925`, `grad PCC = 0.99976–0.99998`, hybrid `DiffusionRgbEncoder` `0.999910`, export `0.999991`. 4-chip PushT training (`1,200` steps, `BS=32`, `198.6 samples/s` device, `loss: 1.024 → 0.057`, `max_shard_diff = 0.0`) + closed-loop 10-ep `TTDiffusionInferenceEngine` DDIM eval (`44.8 env steps/s`).
+  - `PI0FlowMatchingTTML` (`tests/test_pi0_parity.py` PASS): `loss rel = 0.135%`, `grad PCC = 0.999958–0.999986`, plus `TTPI0InferenceEngine`.
+- **3B — Joint System 2 + System 1 Text+Action VLA (`JointTextActionVLATTML`, `tests/test_joint_text_action_vla.py`, 2/2 PASS)**:
+  - Single fused pass computing `flow_matching` MSE + native `ttml.ops.loss.cross_entropy_loss` text CE: `v_pcc = 0.999995`, `logits_pcc = 0.999983`, `grad PCC = 0.99994–1.00000`, Knowledge Insulation `0.0` VLM leak.
+  - 4-chip DDP simultaneous convergence: `flow: 0.2905 → 0.0383`, `text: 6.4609 → 0.0717`, `max_shard_diff = 0.0`.
+- **3C — VLA RL Post-Training (`GRPO`, `tt_lerobot/rl/grpo_vla.py`, `tests/test_vla_grpo.py`, 2/2 PASS)**:
+  - Differentiable clipped GRPO surrogate + KL-to-SFT-reference anchor in `ttml.autograd.Function`: **`grad PCC = 0.999974`** vs PyTorch FP32.
+  - Live closed-loop PushT GRPO on Blackhole Chip 0 (`G=4` stochastic rollouts, 2 iterations in `3.54 s`): reward improved `mean 0.881 → 0.907` (`max 0.896 → 0.974`), exported native LeRobot checkpoint.
+- **3D — 2-Chip TP System 2 VLM (`--num_chips 2`, `FABRIC_1D`) + Asymmetric Multi-Board Serving (`tests/test_2chip_tp_vlm_plus_sys1.py`, 1/1 PASS)**:
+  - Board A (Chips 2–3, `1×2` TP `P300` `FABRIC_1D`) `Qwen3-VL-4B-Instruct` VLM Server: **`57.8–58.7 tok/s` decode (`77.4 ms` prefill, `303.5 ms` total multimodal VQA)** running simultaneously alongside Board B (Chip 0) System 1 Zenoh PolicyServer with zero contention!
+
 ## 2026-12-22 — Milestone 6 Complete (`milestone-6-production-docs`: Production `README.md`, Quickstarts, & Final Release)
 
 ### Completed
