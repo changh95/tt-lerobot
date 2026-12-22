@@ -164,9 +164,13 @@ def serve(cfg: ServerConfig) -> None:
     """Serve a Blackhole-accelerated LeRobot deployment over Zenoh."""
     init_logging(console_level=cfg.log_level)
     logger.info("TT Blackhole Policy Server lerobot_version=%s protocol=%s", __version__, PROTOCOL_VERSION)
-    ttml.open_device_mesh(ttml.Mesh((1, 1), ("tp", "dp")))
+    resolved_engine = os.environ.get("TT_LEROBOT_ENGINE", "ttml")
+    opened_ttml_mesh = resolved_engine != "megakernel"
+    if opened_ttml_mesh:
+        ttml.open_device_mesh(ttml.Mesh((1, 1), ("tp", "dp")))
+    runner = None
     try:
-        runner, identity = load_tt_deployment(cfg)
+        runner, identity = load_tt_deployment(cfg, engine=resolved_engine)
         worker = SessionWorker(
             runner,
             deployment=cfg.deployment,
@@ -180,8 +184,9 @@ def serve(cfg: ServerConfig) -> None:
         )
         server = PolicyServer(worker, ZenohTransport(cfg.zenoh))
         logger.info(
-            "Blackhole deployment ready: name=%s instance=%s modes=%s action_rate=%.1f Hz horizon=%.3fs",
+            "Blackhole deployment ready: name=%s engine=%s instance=%s modes=%s action_rate=%.1f Hz horizon=%.3fs",
             cfg.deployment,
+            resolved_engine,
             worker.instance_id,
             ",".join(mode.value for mode in runner.capabilities.modes),
             1 / runner.capabilities.action_interval,
@@ -197,7 +202,13 @@ def serve(cfg: ServerConfig) -> None:
             for sig, handler in previous_handlers.items():
                 signal.signal(sig, handler)
     finally:
-        ttml.close_device_mesh()
+        if runner is not None:
+            pol = getattr(runner, "_policy", None) or getattr(runner, "policy", None)
+            eng = getattr(pol, "_tt_inference_engine", None) if pol is not None else None
+            if eng is not None and hasattr(eng, "close"):
+                eng.close()
+        if opened_ttml_mesh:
+            ttml.close_device_mesh()
 
 
 def main() -> None:

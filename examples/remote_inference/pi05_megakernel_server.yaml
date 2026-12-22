@@ -1,10 +1,11 @@
 # Example Zenoh PolicyServer config for serving a Blackhole-trained 3.3B π0.5 checkpoint
-# via an external changh95/tt-pi-0.5 megakernel (~53 ms) over unmodified LeRobot Zenoh.
+# via changh95/tt-pi-0.5 PI05MegakernelTTNN (~53.5 ms, 18.7 Hz) over unmodified LeRobot Zenoh.
 #
 # Launch:
 #   source scripts/tt_env.sh 1chip 0
 #   export TT_LEROBOT_ENGINE=megakernel
-#   export TT_PI05_BACKEND=tt_pi05:PI05MegakernelEngine
+#   # Optional if tt-pi-0.5 is not at ../tt-pi-0.5:
+#   # export TT_PI05_REPO=/path/to/tt-pi-0.5
 #   tt-lerobot-policy-server --config_path=examples/remote_inference/pi05_megakernel_server.yaml
 
 deployment: pi05-so101-megakernel
@@ -16,15 +17,11 @@ model:
   device: cpu
 
 execution:
-  supported_modes: [chunk, rtc_trained]
+  supported_modes: [chunk]
   action_fps: 30.0
   action_deadline_s: 2.0
   idle_timeout_s: 10.0
   warmup_calls: 2
-  rtc:
-    enabled: true
-    mode: trained
-    execution_horizon: 12
 
 zenoh:
   mode: peer
@@ -46,12 +43,12 @@ features:
       ]
     semantics: so101-degrees-v1
   - name: observation.images.base_0_rgb
-    shape: [224, 224, 3]
+    shape: [480, 640, 3]
     dtype: uint8
     kind: rgb
     semantics: rgb-base-v1
   - name: observation.images.left_wrist_0_rgb
-    shape: [224, 224, 3]
+    shape: [480, 640, 3]
     dtype: uint8
     kind: rgb
     semantics: rgb-wrist-v1

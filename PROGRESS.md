@@ -32,6 +32,17 @@
   4. `Robometer-4B` & Zero-Shot `TOPReward`: Native Blackhole `ttnn` prefill (`14.9×` & `10.0×` single-chip speedup) + 4-chip episode-parallel `tt-lerobot-score` (`47.78 frames/s`).
   5. Inference & Eval Deepening: On-device Blackhole `ttnn` SigLIP (`14.3×` SmolVLA, `25.8×` `π0.5` SO400M), `tt-pi-0.5` megakernel adapter, and closed-loop `tt-lerobot-eval` (`gym_pusht/PushT-v0`).
 
+## 2026-12-22 — Milestone 2 Complete (`milestone-2-pi05-megakernel`: Live `changh95/tt-pi-0.5` 53 ms Megakernel in LeRobot + Zenoh)
+
+### Completed
+- **Real `changh95/tt-pi-0.5` Backend (`TTPI05RepoBackend` in `tt_lerobot/serve/tt_pi05_adapter.py`)**:
+  - Auto-discovers local `changh95/tt-pi-0.5` checkout (`TT_PI05_REPO`, sibling `../tt-pi-0.5`, or `~/experiments/tt-pi-0.5`), safely extending Python `models.__path__` without colliding with `tt-metal/models` and defaulting `PI05_DISPATCH=tensix` (`11×10` grid for QuietBox 2 `p300c`).
+  - Zero-copy in-memory `_InMemoryPI0WeightLoader` extracts weights directly from an already-loaded LeRobot `PI05Policy` (fixing `transformers >= 5.22` `vision_tower.vision_model.*` flattening) — works seamlessly on both HF `lerobot/pi05_base` and Blackhole-trained LoRA-merged checkpoints with zero duplicate 14 GB disk reads.
+  - Transparently drops LeRobot `empty_cameras` masked slots (mathematically equivalent under openpi attention) and manages the `open_pi05_device` 64 KiB worker-L1 cut lifecycle across `tt-lerobot-policy-server` (`TT_LEROBOT_ENGINE=megakernel`) and `tt-lerobot-eval` (`--engine=megakernel`).
+- **End-to-End Hardware Verification (`tests/test_pi05_megakernel_live.py`) — 2/2 PASS on QuietBox 2 Chip 0**:
+  - **Direct Real SO-101 Parity (`outputs/pi05_so101_4chip_lora_rtc/pretrained_model` on `lerobot/svla_so101_pickplace`)**: **`PCC = 0.999954`**, **`MAE = 0.006138`**, **`53.55 ms` raw `sample_actions` (`56.44 ms` median / `55.33 ms` min full `predict_action_chunk`, `17.7–18.7 Hz`, `4.77×` faster than Blackhole `ttml` `255.6 ms` and `14.2×` faster than pre-Track-3 `760 ms`)**.
+  - **Live Zenoh CLI Subprocess (`TT_LEROBOT_ENGINE=megakernel tt-lerobot-policy-server`)**: served unmodified LeRobot `RemoteClient` + `RemoteInferenceEngine` (`ExecutionMode.CHUNK`) with `480×640` dual RGB cameras — **`first_chunk = 135.8 ms`**, **15/15 finite SO-101 joint actions dispatched in `638.9 ms`**.
+
 ## 2026-12-22 — Milestone 1 Complete (`milestone-1-trainer-siglip`: 1-Chip & 4-Chip Data-Parallel Blackhole `SigLIP` in Trainers)
 
 ### Completed

@@ -113,10 +113,12 @@ def evaluate_policy_on_blackhole(
 
         env_preprocessor.steps.append(_DefaultTaskStep())
 
-    if open_mesh:
+    opened_ttml_mesh = open_mesh and engine != "megakernel"
+    if opened_ttml_mesh:
         ttml.open_device_mesh(ttml.Mesh((1, 1), ("tp", "dp")))
+    attached_eng = None
     try:
-        attach_tt_inference(
+        attached_eng = attach_tt_inference(
             policy,
             engine=engine,
             backend_spec=backend_spec,
@@ -145,7 +147,9 @@ def evaluate_policy_on_blackhole(
         for suite in envs.values():
             for vec_env in suite.values():
                 vec_env.close()
-        if open_mesh:
+        if attached_eng is not None and hasattr(attached_eng, "close"):
+            attached_eng.close()
+        if opened_ttml_mesh:
             ttml.close_device_mesh()
 
 
