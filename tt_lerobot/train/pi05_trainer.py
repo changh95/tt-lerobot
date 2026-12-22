@@ -53,8 +53,10 @@ from tt_lerobot.ops.rope import build_hf_rope_cos_sin
 from tt_lerobot.train.train_utils import (
     MetricsLogger,
     apply_sample_weights_to_loss_mask,
+    build_lerobot_dataset,
     build_rabc_weighter,
     load_training_state,
+    make_infinite_dataloader,
     save_training_state,
 )
 
@@ -76,9 +78,13 @@ class PI05TrainConfig:
     grad_clip_norm: float = 1.0
     lora_rank: int = 0
     lora_alpha: float = 16.0
+    unfreeze_vlm: bool = False  # Full 18-layer PaliGemma-2B + Gemma-300M unfreezing (use with --fsdp)
+    fsdp: bool = False  # 4-chip ttml.fsdp.fully_shard (shards weights, grads & AdamW moments 4x)
+    memory_efficient: bool = False  # RunnerType.MemoryEfficient gradient checkpointing
     rtc_training_max_delay: int = 0
     knowledge_insulation: bool = False
     chips: int = 1
+    streaming: bool = False  # Zero-download StreamingLeRobotDataset
     cache_vision: bool = False
     cache_file: Optional[str] = None
     max_cached_samples: int = 128
@@ -113,24 +119,28 @@ def _cosine_lr(step: int, total_steps: int, base_lr: float, min_lr: float, warmu
 
 def _ensure_quantile_stats(
     stats: Dict[str, Dict[str, Any]],
-    dataset: LeRobotDataset,
+    dataset: Any,
     rename_map: Dict[str, str],
 ) -> Dict[str, Dict[str, Any]]:
     """Populate missing q01/q99 quantile stats for QUANTILES normalization (used by π0.5)."""
     inv_rename = {v: k for k, v in rename_map.items()}
     augmented = {k: dict(v) for k, v in stats.items()}
-    hf_ds = dataset.hf_dataset
+    hf_ds = getattr(dataset, "hf_dataset", None)
     for key in ("observation.state", "action"):
         if key not in augmented:
             continue
         if "q01" in augmented[key] and "q99" in augmented[key]:
             continue
         src_key = inv_rename.get(key, key)
-        if src_key in hf_ds.column_names:
+        if hf_ds is not None and src_key in hf_ds.column_names:
             arr = np.asarray(hf_ds[src_key], dtype=np.float32)
             augmented[key]["q01"] = np.quantile(arr, 0.01, axis=0).astype(np.float32)
             augmented[key]["q99"] = np.quantile(arr, 0.99, axis=0).astype(np.float32)
             print(f"[pi05-train] Computed missing q01/q99 stats for '{key}' from {len(arr)} frames")
+        elif "min" in augmented[key] and "max" in augmented[key]:
+            augmented[key]["q01"] = np.asarray(augmented[key]["min"], dtype=np.float32)
+            augmented[key]["q99"] = np.asarray(augmented[key]["max"], dtype=np.float32)
+            print(f"[pi05-train] Fallback q01/q99 stats for '{key}' from dataset min/max (streaming mode)")
     return augmented
 
 
@@ -397,17 +407,27 @@ def train_pi05_ttml(cfg: PI05TrainConfig) -> Dict[str, Any]:
         chunk_size = PI05Config.from_pretrained(cfg.policy_path).chunk_size
     delta_timestamps = {ACTION: [i / fps for i in range(chunk_size)]}
 
-    dataset = LeRobotDataset(
+    dataset = build_lerobot_dataset(
         cfg.dataset_repo_id,
         root=cfg.dataset_root,
         episodes=cfg.episodes,
         delta_timestamps=delta_timestamps,
+        streaming=cfg.streaming,
+        seed=cfg.seed,
     )
+    if cfg.streaming and cfg.cache_vision:
+        raise ValueError("--streaming cannot be combined with --cache_vision")
+    if cfg.fsdp and cfg.chips < 2:
+        raise ValueError("--fsdp requires --chips > 1 (e.g. --chips 4 on QuietBox 2)")
+    if cfg.unfreeze_vlm and cfg.lora_rank > 0:
+        raise ValueError("--unfreeze_vlm and --lora_rank > 0 are mutually exclusive")
     pt_policy, preprocessor, postprocessor = _load_upstream_pi05(cfg, ds_meta, dataset)
     eff_bs = cfg.batch_size * cfg.grad_accum_steps
+    frames_lbl = "streaming" if cfg.streaming else str(len(dataset))
     print(
-        f"[pi05-train] dataset={cfg.dataset_repo_id} frames={len(dataset)} episodes={cfg.episodes or 'all'} "
-        f"chips={cfg.chips} micro_bs={cfg.batch_size} grad_accum={cfg.grad_accum_steps} eff_bs={eff_bs} "
+        f"[pi05-train] dataset={cfg.dataset_repo_id} frames={frames_lbl} episodes={cfg.episodes or 'all'} "
+        f"chips={cfg.chips} fsdp={cfg.fsdp} mem_eff={cfg.memory_efficient} unfreeze_vlm={cfg.unfreeze_vlm} "
+        f"micro_bs={cfg.batch_size} grad_accum={cfg.grad_accum_steps} eff_bs={eff_bs} "
         f"lora_rank={cfg.lora_rank} rtc_delay={cfg.rtc_training_max_delay}"
     )
 
@@ -432,13 +452,14 @@ def train_pi05_ttml(cfg: PI05TrainConfig) -> Dict[str, Any]:
         config=asdict(cfg),
     )
 
-    ttml.open_device_mesh(ttml.Mesh((1, cfg.chips), ("tp", "dp")))
+    data_axis = "fsdp" if cfg.fsdp else "dp"
+    ttml.open_device_mesh(ttml.Mesh((1, cfg.chips), ("tp", data_axis)))
     online_tt_vision: Optional[SigLIPVisionTTNN] = None
     orig_embed_image = None
     try:
         mesh = ttml.mesh()
         dev = ttml.autograd.AutoContext.get_instance().get_device()
-        dp_mapper = mesh.axis_mapper("dp", tdim=0) if cfg.chips > 1 else None
+        dp_mapper = mesh.axis_mapper(data_axis, tdim=0) if cfg.chips > 1 else None
         loss_composer = (
             ttml.core.distributed.concat_mesh_to_tensor_composer(dev, 0) if cfg.chips > 1 else None
         )
@@ -478,23 +499,18 @@ def train_pi05_ttml(cfg: PI05TrainConfig) -> Dict[str, Any]:
                 pwe = pt_policy.model.paligemma_with_expert
                 orig_embed_image = pwe.embed_image
                 pwe.embed_image = lambda _img, _tv=online_tt_vision, **kw: _tv(_img).to(dtype=_img.dtype)
-            loader = DataLoader(
+            loader_iter = make_infinite_dataloader(
                 dataset,
-                batch_size=cfg.batch_size,
-                shuffle=True,
-                drop_last=True,
+                cfg.batch_size,
+                streaming=cfg.streaming,
                 num_workers=cfg.num_workers,
             )
 
-            def _infinite_loader():
-                while True:
-                    for b in loader:
-                        yield b
-
-            loader_iter = _infinite_loader()
-
         tt_cfg = PI05TTMLConfig.from_pi05_policy(
-            pt_policy, train_expert_only=True, include_vlm_layers=True
+            pt_policy,
+            train_expert_only=not cfg.unfreeze_vlm,
+            include_vlm_layers=True,
+            runner_type="memory_efficient" if cfg.memory_efficient else "default",
         )
         tt_model = PI05FlowMatchingTTML(tt_cfg)
         print("[pi05-train] Uploading PaliGemma-2B + Gemma-300M AdaRMS weights to Blackhole...")
@@ -505,6 +521,9 @@ def train_pi05_ttml(cfg: PI05TrainConfig) -> Dict[str, Any]:
         run_model = tt_model
         if cfg.lora_rank > 0:
             run_model = tt_model.inject_vlm_lora(rank=cfg.lora_rank, alpha=cfg.lora_alpha)
+        if cfg.fsdp:
+            n_sharded = tt_model.apply_fsdp(mesh_axis="fsdp", reshard_after_forward=True)
+            print(f"[pi05-train] Applied ttml.fsdp.fully_shard to {n_sharded} submodules across {cfg.chips} Blackhole chips")
         run_model.train()
 
         trainable = tt_model.trainable_parameters()
@@ -686,7 +705,7 @@ def train_pi05_ttml(cfg: PI05TrainConfig) -> Dict[str, Any]:
         total_wall = time.perf_counter() - t_train_start
 
         max_shard_diff = 0.0
-        if cfg.chips > 1:
+        if cfg.chips > 1 and not cfg.fsdp:
             param_composer = ttml.core.distributed.concat_mesh_to_tensor_composer(dev, 0)
             for name, p in list(trainable.items())[:8]:
                 shards = p.to_numpy(ttnn.DataType.FLOAT32, composer=param_composer)
@@ -700,22 +719,23 @@ def train_pi05_ttml(cfg: PI05TrainConfig) -> Dict[str, Any]:
         export_dir = out_root / "pretrained_model"
         if cfg.save_checkpoint:
             _export_pi05_checkpoint(export_dir, tt_model, pt_policy, preprocessor, postprocessor)
-            save_training_state(
-                out_root,
-                step=cfg.steps,
-                trainable_params=trainable,
-                optimizer=opt,
-                chips=cfg.chips,
-                rng=rng,
-                extra_meta={"model": "pi05", "final_loss": loss_history[-1] if loss_history else None},
-            )
-            print(f"[pi05-train] Saved native LeRobot π0.5 checkpoint & resumable training state to {out_root}")
+            if not cfg.fsdp:
+                save_training_state(
+                    out_root,
+                    step=cfg.steps,
+                    trainable_params=trainable,
+                    optimizer=opt,
+                    chips=cfg.chips,
+                    rng=rng,
+                    extra_meta={"model": "pi05", "final_loss": loss_history[-1] if loss_history else None},
+                )
+            print(f"[pi05-train] Saved native LeRobot π0.5 checkpoint to {out_root}")
 
         export_verified = False
         if cfg.save_checkpoint and cfg.verify_export:
             reloaded = PI05Policy.from_pretrained(export_dir)
             reloaded.eval()
-            sample0 = dataset[0]
+            sample0 = next(iter(dataset)) if cfg.streaming else dataset[0]
             raw0 = torch.utils.data.default_collate([sample0])
             proc0 = preprocessor(raw0)
             with torch.no_grad():
@@ -777,9 +797,13 @@ def main() -> None:
     parser.add_argument("--grad_clip_norm", type=float, default=1.0)
     parser.add_argument("--lora_rank", type=int, default=0)
     parser.add_argument("--lora_alpha", type=float, default=16.0)
+    parser.add_argument("--unfreeze_vlm", action="store_true", help="Unfreeze all 18 PaliGemma-2B layers (use with --fsdp)")
+    parser.add_argument("--fsdp", action="store_true", help="Enable 4-chip ttml.fsdp parameter/grad/AdamW sharding")
+    parser.add_argument("--memory_efficient", action="store_true", help="Enable RunnerType.MemoryEfficient gradient checkpointing")
     parser.add_argument("--rtc_training_max_delay", type=int, default=0)
     parser.add_argument("--knowledge_insulation", action="store_true")
     parser.add_argument("--chips", type=int, choices=[1, 4], default=1)
+    parser.add_argument("--streaming", action="store_true", help="Stream dataset via StreamingLeRobotDataset (zero full download)")
     parser.add_argument("--cache_vision", action="store_true")
     parser.add_argument("--cache_file", type=str, default=None)
     parser.add_argument("--max_cached_samples", type=int, default=128)
@@ -820,9 +844,13 @@ def main() -> None:
         grad_clip_norm=args.grad_clip_norm,
         lora_rank=args.lora_rank,
         lora_alpha=args.lora_alpha,
+        unfreeze_vlm=args.unfreeze_vlm,
+        fsdp=args.fsdp,
+        memory_efficient=args.memory_efficient,
         rtc_training_max_delay=args.rtc_training_max_delay,
         knowledge_insulation=args.knowledge_insulation,
         chips=args.chips,
+        streaming=args.streaming,
         cache_vision=args.cache_vision,
         cache_file=args.cache_file,
         max_cached_samples=args.max_cached_samples,

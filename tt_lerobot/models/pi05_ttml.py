@@ -59,6 +59,7 @@ class PI05TTMLConfig:
     knowledge_insulation: bool = False
     rtc_training_max_delay: int = 0
     include_vlm_layers: bool = True  # Set False when training Expert-only against cached VLM K/V
+    runner_type: str = "default"  # "default" | "memory_efficient" (gradient checkpointing)
 
     @classmethod
     def from_pi05_policy(
@@ -67,6 +68,7 @@ class PI05TTMLConfig:
         *,
         train_expert_only: Optional[bool] = None,
         include_vlm_layers: bool = True,
+        runner_type: str = "default",
     ) -> "PI05TTMLConfig":
         from lerobot.policies.pi05.modeling_pi05 import get_gemma_config
 
@@ -92,6 +94,7 @@ class PI05TTMLConfig:
             knowledge_insulation=bool(getattr(policy.model.paligemma_with_expert, "knowledge_insulation", False)),
             rtc_training_max_delay=int(getattr(cfg, "rtc_training_max_delay", 0)),
             include_vlm_layers=include_vlm_layers,
+            runner_type=runner_type,
         )
 
 
@@ -125,6 +128,47 @@ class _GemmaExpertLayer(AbstractModuleBase):
         self.self_attn = _GemmaAttnProjections(width, q_out, kv_out)
         self.post_attention_layernorm = AdaRMSNorm(width, cond_dim=width, eps=eps)
         self.mlp = GeGLUMLP(width, mlp_dim, has_bias=False, gelu_variant=ttnn.GeluVariant.Tanh)
+
+    def forward(
+        self,
+        exp_h: ttml.autograd.Tensor,
+        adarms_cond: ttml.autograd.Tensor,
+        k_for_action: ttml.autograd.Tensor,
+        v_for_action: ttml.autograd.Tensor,
+        mask_action: ttml.autograd.Tensor,
+        cos_exp: ttml.autograd.Tensor,
+        sin_exp: ttml.autograd.Tensor,
+        *,
+        num_heads: int,
+        num_kv_heads: int,
+        memory_efficient: bool = False,
+    ) -> ttml.autograd.Tensor:
+        exp_normed, gate1 = self.input_layernorm(exp_h, adarms_cond)
+        q_exp = apply_hf_rope(
+            ttml.ops.multi_head_utils.split_heads(self.self_attn.q_proj(exp_normed), num_heads),
+            cos_exp,
+            sin_exp,
+        )
+        k_exp = apply_hf_rope(
+            ttml.ops.multi_head_utils.split_heads(self.self_attn.k_proj(exp_normed), num_kv_heads),
+            cos_exp,
+            sin_exp,
+        )
+        v_exp = ttml.ops.multi_head_utils.split_heads(self.self_attn.v_proj(exp_normed), num_kv_heads)
+
+        k_all = ttml.ops.reshape.concat([k_for_action, k_exp], dim=2)
+        v_all = ttml.ops.reshape.concat([v_for_action, v_exp], dim=2)
+        attn_exp = ttml.ops.multi_head_utils.heads_fusion(vla_sdpa(q_exp, k_all, v_all, mask_action))
+        exp_res1 = gated_residual(exp_h, self.self_attn.o_proj(attn_exp), gate1)
+
+        exp_normed2, gate2 = self.post_attention_layernorm(exp_res1, adarms_cond)
+        if memory_efficient:
+            mlp_out = ttml.models.memory_efficient_runner(
+                lambda x, _m: self.mlp(x), exp_normed2, None
+            )
+        else:
+            mlp_out = self.mlp(exp_normed2)
+        return gated_residual(exp_res1, mlp_out, gate2)
 
 
 # ---------------------------------------------------------------------------
@@ -255,6 +299,7 @@ class PI05FlowMatchingTTML(AbstractModuleBase):
         self.expert_norm = AdaRMSNorm(config.expert_width, cond_dim=config.expert_width, eps=config.rms_norm_eps)
 
         self._vlm_has_trainable = False
+        self._fsdp_modules: List[AbstractModuleBase] = []
         self._apply_freeze_policy()
 
     def _apply_freeze_policy(self) -> None:
@@ -266,6 +311,67 @@ class PI05FlowMatchingTTML(AbstractModuleBase):
                 tensor.set_requires_grad(True)
                 if "vlm_layers" in name:
                     self._vlm_has_trainable = True
+
+    def unfreeze_vlm(self) -> None:
+        """Unfreeze all 18 PaliGemma-2B text layers for full 2.41B+311M VLA fine-tuning (use with FSDP)."""
+        for name, tensor in self.parameters().items():
+            if "vlm_layers" in name:
+                tensor.set_requires_grad(True)
+        self._vlm_has_trainable = self.vlm_layers is not None
+
+    def apply_fsdp(
+        self,
+        *,
+        mesh_axis: str = "fsdp",
+        reshard_after_forward: bool = True,
+        replicate: Tuple[str, ...] = (r"bias$", r"layernorm\.weight$"),
+    ) -> int:
+        """Apply PyTorch FSDP2-style ``ttml.fsdp.fully_shard`` across single-output submodules.
+
+        Shards PaliGemma-2B MLP + attention projections and Gemma-300M AdaRMS Expert layers
+        (weights, gradients, and AdamW moments) across ``mesh_axis`` (4x DRAM reduction on
+        QuietBox 2), enabling full 2.41B VLM + 311M Expert unfreezing within 16 GB/chip DRAM.
+        Call BEFORE creating ``ttml.optimizers.AdamW``.
+        """
+        sharded_modules: List[AbstractModuleBase] = []
+        if self.vlm_layers is not None:
+            for layer in self.vlm_layers:
+                for sub in (
+                    layer.self_attn.q_proj,
+                    layer.self_attn.k_proj,
+                    layer.self_attn.v_proj,
+                    layer.self_attn.o_proj,
+                    layer.mlp,
+                ):
+                    ttml.fsdp.fully_shard(
+                        sub,
+                        mesh_axis=mesh_axis,
+                        reshard_after_forward=reshard_after_forward,
+                        replicate=replicate,
+                    )
+                    sharded_modules.append(sub)
+        for exp_layer in self.expert_layers:
+            ttml.fsdp.fully_shard(
+                exp_layer,
+                mesh_axis=mesh_axis,
+                reshard_after_forward=reshard_after_forward,
+                replicate=replicate,
+            )
+            sharded_modules.append(exp_layer)
+        self._fsdp_modules = sharded_modules
+        return len(sharded_modules)
+
+    def unshard_fsdp(self) -> None:
+        """All-gather all FSDP-sharded modules (e.g. before checkpoint export)."""
+        for mod in self._fsdp_modules:
+            if hasattr(mod, "unshard"):
+                mod.unshard()
+
+    def reshard_fsdp(self) -> None:
+        """Restore all FSDP-sharded modules back to local 1/N shards."""
+        for mod in self._fsdp_modules:
+            if hasattr(mod, "reshard"):
+                mod.reshard()
 
     def inject_vlm_lora(
         self,
@@ -356,32 +462,50 @@ class PI05FlowMatchingTTML(AbstractModuleBase):
         _set_adarms_norm(self.expert_norm, pwe.gemma_expert.model.norm)
 
     def export_to_pi05_policy(self, pt_policy) -> None:
-        """Write trained weights (merging any VLM LoRA adapters) back into unmodified ``PI05Policy``."""
+        """Write trained weights (merging any VLM LoRA adapters, unsharding FSDP if active) back into ``PI05Policy``."""
         m = pt_policy.model
         pwe = m.paligemma_with_expert
 
-        with torch.no_grad():
-            for attr in ("action_in_proj", "action_out_proj", "time_mlp_in", "time_mlp_out"):
-                dst = getattr(m, attr)
-                w, b = _get_linear(getattr(self, attr))
-                dst.weight.copy_(torch.from_numpy(w).to(dtype=dst.weight.dtype, device=dst.weight.device))
-                if b is not None and dst.bias is not None:
-                    dst.bias.copy_(torch.from_numpy(b).to(dtype=dst.bias.dtype, device=dst.bias.device))
+        was_fsdp = bool(self._fsdp_modules)
+        if was_fsdp:
+            self.unshard_fsdp()
+        try:
+            with torch.no_grad():
+                for attr in ("action_in_proj", "action_out_proj", "time_mlp_in", "time_mlp_out"):
+                    dst = getattr(m, attr)
+                    w, b = _get_linear(getattr(self, attr))
+                    dst.weight.copy_(torch.from_numpy(w).to(dtype=dst.weight.dtype, device=dst.weight.device))
+                    if b is not None and dst.bias is not None:
+                        dst.bias.copy_(torch.from_numpy(b).to(dtype=dst.bias.dtype, device=dst.bias.device))
 
-            if self.vlm_layers is not None:
-                pt_vlm_layers = pwe.paligemma.model.language_model.layers
-                for i, src_layer in enumerate(self.vlm_layers):
-                    dst_layer = pt_vlm_layers[i]
-                    dst_layer.input_layernorm.weight.copy_(
-                        torch.from_numpy(_get_gemma_norm(src_layer.input_layernorm)).to(
-                            dtype=dst_layer.input_layernorm.weight.dtype
+                if self.vlm_layers is not None:
+                    pt_vlm_layers = pwe.paligemma.model.language_model.layers
+                    for i, src_layer in enumerate(self.vlm_layers):
+                        dst_layer = pt_vlm_layers[i]
+                        dst_layer.input_layernorm.weight.copy_(
+                            torch.from_numpy(_get_gemma_norm(src_layer.input_layernorm)).to(
+                                dtype=dst_layer.input_layernorm.weight.dtype
+                            )
                         )
-                    )
-                    dst_layer.post_attention_layernorm.weight.copy_(
-                        torch.from_numpy(_get_gemma_norm(src_layer.post_attention_layernorm)).to(
-                            dtype=dst_layer.post_attention_layernorm.weight.dtype
+                        dst_layer.post_attention_layernorm.weight.copy_(
+                            torch.from_numpy(_get_gemma_norm(src_layer.post_attention_layernorm)).to(
+                                dtype=dst_layer.post_attention_layernorm.weight.dtype
+                            )
                         )
-                    )
+                        for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                            dst_p = getattr(dst_layer.self_attn, proj)
+                            w, _ = _get_linear(getattr(src_layer.self_attn, proj))
+                            dst_p.weight.copy_(torch.from_numpy(w).to(dtype=dst_p.weight.dtype))
+                        for proj in ("gate_proj", "up_proj", "down_proj"):
+                            dst_p = getattr(dst_layer.mlp, proj)
+                            w, _ = _get_linear(getattr(src_layer.mlp, proj))
+                            dst_p.weight.copy_(torch.from_numpy(w).to(dtype=dst_p.weight.dtype))
+
+                pt_exp_layers = pwe.gemma_expert.model.layers
+                for i, src_layer in enumerate(self.expert_layers):
+                    dst_layer = pt_exp_layers[i]
+                    _get_adarms_norm(src_layer.input_layernorm, dst_layer.input_layernorm)
+                    _get_adarms_norm(src_layer.post_attention_layernorm, dst_layer.post_attention_layernorm)
                     for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
                         dst_p = getattr(dst_layer.self_attn, proj)
                         w, _ = _get_linear(getattr(src_layer.self_attn, proj))
@@ -391,21 +515,10 @@ class PI05FlowMatchingTTML(AbstractModuleBase):
                         w, _ = _get_linear(getattr(src_layer.mlp, proj))
                         dst_p.weight.copy_(torch.from_numpy(w).to(dtype=dst_p.weight.dtype))
 
-            pt_exp_layers = pwe.gemma_expert.model.layers
-            for i, src_layer in enumerate(self.expert_layers):
-                dst_layer = pt_exp_layers[i]
-                _get_adarms_norm(src_layer.input_layernorm, dst_layer.input_layernorm)
-                _get_adarms_norm(src_layer.post_attention_layernorm, dst_layer.post_attention_layernorm)
-                for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
-                    dst_p = getattr(dst_layer.self_attn, proj)
-                    w, _ = _get_linear(getattr(src_layer.self_attn, proj))
-                    dst_p.weight.copy_(torch.from_numpy(w).to(dtype=dst_p.weight.dtype))
-                for proj in ("gate_proj", "up_proj", "down_proj"):
-                    dst_p = getattr(dst_layer.mlp, proj)
-                    w, _ = _get_linear(getattr(src_layer.mlp, proj))
-                    dst_p.weight.copy_(torch.from_numpy(w).to(dtype=dst_p.weight.dtype))
-
-            _get_adarms_norm(self.expert_norm, pwe.gemma_expert.model.norm)
+                _get_adarms_norm(self.expert_norm, pwe.gemma_expert.model.norm)
+        finally:
+            if was_fsdp:
+                self.reshard_fsdp()
 
     # ------------------------------------------------------------------
     # Precompute Frozen VLM K/V on Blackhole (zero-grad, 18 tiny [B,1,S_p,256] pairs)
@@ -493,6 +606,7 @@ class PI05FlowMatchingTTML(AbstractModuleBase):
             live_vlm = True
 
         # 3. 18-layer joint forward (VLM prefix stream + Gemma-300M AdaRMS Action Expert)
+        mem_eff = cfg.runner_type == "memory_efficient"
         vlm_h = prefix_embs
         for i in range(cfg.depth):
             if live_vlm:
@@ -512,9 +626,15 @@ class PI05FlowMatchingTTML(AbstractModuleBase):
                 if i < cfg.depth - 1:
                     attn_vlm = ttml.ops.multi_head_utils.heads_fusion(vla_sdpa(q_vlm, k_vlm, v_vlm, mask_prefix))
                     vlm_res1 = ttml.ops.binary.add(vlm_h, vlm_layer.self_attn.o_proj(attn_vlm))
-                    vlm_h = ttml.ops.binary.add(
-                        vlm_res1, vlm_layer.mlp(vlm_layer.post_attention_layernorm(vlm_res1))
-                    )
+                    if mem_eff:
+                        vlm_mlp_out = ttml.models.memory_efficient_runner(
+                            lambda x, _m, _l=vlm_layer: _l.mlp(_l.post_attention_layernorm(x)),
+                            vlm_res1,
+                            None,
+                        )
+                    else:
+                        vlm_mlp_out = vlm_layer.mlp(vlm_layer.post_attention_layernorm(vlm_res1))
+                    vlm_h = ttml.ops.binary.add(vlm_res1, vlm_mlp_out)
                 if cfg.knowledge_insulation:
                     k_for_action = ttml.autograd.create_tensor(k_vlm.get_value(), requires_grad=False)
                     v_for_action = ttml.autograd.create_tensor(v_vlm.get_value(), requires_grad=False)
@@ -523,28 +643,20 @@ class PI05FlowMatchingTTML(AbstractModuleBase):
             else:
                 k_for_action, v_for_action = vlm_kv_stream[i]
 
-            # Action Expert layer i with AdaRMSNorm + gated_residual
+            # Action Expert layer i with AdaRMSNorm + gated_residual (single-output forward for FSDP)
             exp_layer = self.expert_layers[i]
-            exp_normed, gate1 = exp_layer.input_layernorm(exp_h, adarms_cond)
-            q_exp = apply_hf_rope(
-                ttml.ops.multi_head_utils.split_heads(exp_layer.self_attn.q_proj(exp_normed), H_q),
+            exp_h = exp_layer(
+                exp_h,
+                adarms_cond,
+                k_for_action,
+                v_for_action,
+                mask_action,
                 cos_exp,
                 sin_exp,
+                num_heads=H_q,
+                num_kv_heads=H_kv,
+                memory_efficient=mem_eff,
             )
-            k_exp = apply_hf_rope(
-                ttml.ops.multi_head_utils.split_heads(exp_layer.self_attn.k_proj(exp_normed), H_kv),
-                cos_exp,
-                sin_exp,
-            )
-            v_exp = ttml.ops.multi_head_utils.split_heads(exp_layer.self_attn.v_proj(exp_normed), H_kv)
-
-            k_all = ttml.ops.reshape.concat([k_for_action, k_exp], dim=2)
-            v_all = ttml.ops.reshape.concat([v_for_action, v_exp], dim=2)
-            attn_exp = ttml.ops.multi_head_utils.heads_fusion(vla_sdpa(q_exp, k_all, v_all, mask_action))
-            exp_res1 = gated_residual(exp_h, exp_layer.self_attn.o_proj(attn_exp), gate1)
-
-            exp_normed2, gate2 = exp_layer.post_attention_layernorm(exp_res1, adarms_cond)
-            exp_h = gated_residual(exp_res1, exp_layer.mlp(exp_normed2), gate2)
 
         # 4. Final AdaRMSNorm + action_out_proj
         suffix_out, _ = self.expert_norm(exp_h, adarms_cond)
