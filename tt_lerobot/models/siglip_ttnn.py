@@ -35,18 +35,28 @@ def _pad_to_32(x: int) -> int:
     return ((x + 31) // 32) * 32
 
 
+def _num_mesh_devices(device) -> int:
+    if hasattr(device, "get_num_devices"):
+        return int(device.get_num_devices())
+    return 1
+
+
 def _to_tt_bf16(
     t: torch.Tensor,
     device,
     *,
     layout=ttnn.TILE_LAYOUT,
 ) -> ttnn.Tensor:
+    kwargs = {}
+    if _num_mesh_devices(device) > 1:
+        kwargs["mesh_mapper"] = ttnn.ReplicateTensorToMesh(device)
     return ttnn.from_torch(
         t.detach().to(device="cpu", dtype=torch.bfloat16).contiguous(),
         dtype=ttnn.bfloat16,
         layout=layout,
         device=device,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        **kwargs,
     )
 
 
@@ -262,6 +272,26 @@ class _SigLIPEncoderLayerTTNN:
         ttnn.deallocate(x1)
         return out
 
+    def deallocate(self) -> None:
+        for attr in (
+            "ln1_w",
+            "ln1_b",
+            "ln2_w",
+            "ln2_b",
+            "qkv_w",
+            "qkv_b",
+            "o_w",
+            "o_b",
+            "fc1_w",
+            "fc1_b",
+            "fc2_w",
+            "fc2_b",
+        ):
+            t = getattr(self, attr, None)
+            if t is not None:
+                ttnn.deallocate(t)
+                setattr(self, attr, None)
+
 
 class SigLIPVisionTTNN:
     """Complete Blackhole ``ttnn`` SigLIP Vision Encoder (+ optional multimodal projector)."""
@@ -399,16 +429,39 @@ class SigLIPVisionTTNN:
             patches = torch.nn.functional.pad(patches, (0, self.patch_dim_pad - self.patch_dim))
         return patches
 
+    def deallocate(self) -> None:
+        """Explicitly release all Blackhole DRAM weight buffers held by this SigLIP instance."""
+        for layer in self.layers:
+            layer.deallocate()
+        for attr in ("patch_w", "patch_b", "pos_emb", "post_ln_w", "post_ln_b", "proj_w", "proj_b"):
+            t = getattr(self, attr, None)
+            if t is not None:
+                ttnn.deallocate(t)
+                setattr(self, attr, None)
+
     @torch.no_grad()
     def forward_ttnn(self, pixel_values: torch.Tensor) -> ttnn.Tensor:
-        """Encode ``[B, 3, H, W]`` on Blackhole and return projected ``ttnn.Tensor`` ``[B, 1, S_out, D_out]``."""
+        """Encode ``[B, 3, H, W]`` on 1 or N Blackhole chips (auto data-parallel on multi-chip mesh)."""
         patches_pt = self._patchify_torch(pixel_values)
+        n_dev = _num_mesh_devices(self.device)
+        from_kwargs = {}
+        if n_dev > 1:
+            bsz = int(patches_pt.shape[0])
+            rem = bsz % n_dev
+            if rem != 0:
+                pad_b = n_dev - rem
+                patches_pt = torch.cat(
+                    [patches_pt, torch.zeros((pad_b,) + tuple(patches_pt.shape[1:]), dtype=patches_pt.dtype)],
+                    dim=0,
+                )
+            from_kwargs["mesh_mapper"] = ttnn.ShardTensorToMesh(self.device, dim=0)
         patches_tt = ttnn.from_torch(
             patches_pt,
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             device=self.device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            **from_kwargs,
         )
         x = ttnn.linear(
             patches_tt,
@@ -436,20 +489,20 @@ class SigLIPVisionTTNN:
         ttnn.deallocate(x)
 
         if self.cfg.projector_type == "smolvlm_connector":
-            bsz = int(pixel_values.shape[0])
+            local_bsz = int(out.shape[0])
             s = self.cfg.scale_factor
             side = self.cfg.num_patches_per_side
             d = self.cfg.hidden_size
             # Pixel-shuffle on-device in ROW_MAJOR layout matching SmolVLMConnector.pixel_shuffle exactly
             rm = ttnn.to_layout(out, ttnn.ROW_MAJOR_LAYOUT)
             ttnn.deallocate(out)
-            r1 = ttnn.reshape(rm, (bsz, side, side // s, d * s))
+            r1 = ttnn.reshape(rm, (local_bsz, side, side // s, d * s))
             p1 = ttnn.permute(r1, (0, 2, 1, 3))
             ttnn.deallocate(rm)
-            r2 = ttnn.reshape(p1, (bsz, side // s, side // s, d * s * s))
+            r2 = ttnn.reshape(p1, (local_bsz, side // s, side // s, d * s * s))
             p2 = ttnn.permute(r2, (0, 2, 1, 3))
             ttnn.deallocate(p1)
-            r3 = ttnn.reshape(p2, (bsz, 1, (side // s) * (side // s), d * s * s))
+            r3 = ttnn.reshape(p2, (local_bsz, 1, (side // s) * (side // s), d * s * s))
             shuf_tile = ttnn.to_layout(r3, ttnn.TILE_LAYOUT)
             ttnn.deallocate(p2)
             proj = ttnn.linear(
@@ -477,8 +530,16 @@ class SigLIPVisionTTNN:
 
     @torch.no_grad()
     def __call__(self, pixel_values: torch.Tensor) -> torch.Tensor:
-        """Encode ``[B, 3, H, W]`` on Blackhole and return ``torch.Tensor`` ``[B, S_out, D_out]``."""
+        """Encode ``[B, 3, H, W]`` on Blackhole (1-chip or multi-chip DP) and return ``[B, S_out, D_out]``."""
+        orig_bsz = int(pixel_values.shape[0])
         tt_out = self.forward_ttnn(pixel_values)
-        pt_out = ttnn.to_torch(tt_out).squeeze(1).to(dtype=torch.float32)
+        n_dev = _num_mesh_devices(self.device)
+        if n_dev > 1:
+            pt_out = ttnn.to_torch(
+                tt_out,
+                mesh_composer=ttnn.ConcatMeshToTensor(self.device, dim=0),
+            )
+        else:
+            pt_out = ttnn.to_torch(tt_out)
         ttnn.deallocate(tt_out)
-        return pt_out
+        return pt_out[:orig_bsz].squeeze(1).to(dtype=torch.float32)

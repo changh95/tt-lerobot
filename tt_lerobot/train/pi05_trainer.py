@@ -45,6 +45,7 @@ from tt_lerobot.models.pi05_ttml import (
     PI05TTMLConfig,
     extract_pi05_inputs,
 )
+from tt_lerobot.models.siglip_ttnn import SigLIPVisionTTNN
 from tt_lerobot.ops.attention import make_attention_mask_tensor
 from tt_lerobot.ops.losses import masked_mse_loss
 from tt_lerobot.ops.rope import build_hf_rope_cos_sin
@@ -76,6 +77,7 @@ class PI05TrainConfig:
     seed: int = 42
     rename_map: Optional[Dict[str, str]] = None
     empty_cameras: int = 0
+    use_tt_vision: bool = True
     save_checkpoint: bool = True
     verify_export: bool = True
 
@@ -175,6 +177,8 @@ def _precompute_pi05_prefix_cache(
     dataset: LeRobotDataset,
     max_samples: int,
     seed: int,
+    *,
+    tt_vision: Optional[SigLIPVisionTTNN] = None,
 ) -> List[Dict[str, np.ndarray]]:
     """Precompute frozen SigLIP + PaliGemma token prefix embeddings into host RAM."""
     from lerobot.policies.common.vla_utils import make_att_2d_masks
@@ -186,56 +190,63 @@ def _precompute_pi05_prefix_cache(
     n = min(total, max_samples) if max_samples > 0 else total
     indices = rng.choice(total, size=n, replace=False) if n < total else np.arange(total)
 
-    print(f"[pi05 cache_vision] Precomputing frozen SigLIP + PaliGemma prefix for {n} samples (of {total})...")
+    backend_lbl = "Blackhole ttnn SigLIP-SO400M" if tt_vision is not None else "CPU SigLIP-SO400M"
+    print(f"[pi05 cache_vision] Precomputing frozen {backend_lbl} + PaliGemma prefix for {n} samples (of {total})...")
     t0 = time.perf_counter()
     cached: List[Dict[str, np.ndarray]] = []
-    chunk_sz = 4
-    with torch.no_grad():
-        for start in range(0, len(indices), chunk_sz):
-            batch_idx = indices[start : start + chunk_sz]
-            items = [dataset[int(i)] for i in batch_idx]
-            raw_batch = torch.utils.data.default_collate(items)
-            batch = preprocessor(raw_batch)
+    chunk_sz = 8 if tt_vision is not None else 4
+    orig_embed_image = m.paligemma_with_expert.embed_image
+    if tt_vision is not None:
+        m.paligemma_with_expert.embed_image = lambda _img, **kw: tt_vision(_img).to(dtype=_img.dtype)
+    try:
+        with torch.no_grad():
+            for start in range(0, len(indices), chunk_sz):
+                batch_idx = indices[start : start + chunk_sz]
+                items = [dataset[int(i)] for i in batch_idx]
+                raw_batch = torch.utils.data.default_collate(items)
+                batch = preprocessor(raw_batch)
 
-            images, img_masks = pt_policy._preprocess_images(batch)
-            states, state_masks = pt_policy._prepare_memory_states(batch)
-            tokens = batch[OBS_LANGUAGE_TOKENS]
-            masks = batch[OBS_LANGUAGE_ATTENTION_MASK]
-            actions = pt_policy.prepare_action(batch).float()
-            actions_is_pad = batch.get("action_is_pad")
-            bsize = actions.shape[0]
+                images, img_masks = pt_policy._preprocess_images(batch)
+                states, state_masks = pt_policy._prepare_memory_states(batch)
+                tokens = batch[OBS_LANGUAGE_TOKENS]
+                masks = batch[OBS_LANGUAGE_ATTENTION_MASK]
+                actions = pt_policy.prepare_action(batch).float()
+                actions_is_pad = batch.get("action_is_pad")
+                bsize = actions.shape[0]
 
-            prefix_embs, prefix_pad_masks, prefix_att_masks = m.embed_prefix(
-                images, img_masks, tokens, masks, states=states, state_masks=state_masks
-            )
-            prefix_fp16 = prefix_embs.float().cpu().numpy().astype(np.float16)
-
-            seq_p = prefix_pad_masks.shape[1]
-            seq_s = cfg.chunk_size
-            suffix_pad = torch.ones((bsize, seq_s), dtype=torch.bool)
-            suffix_att = torch.tensor([1] + [0] * (seq_s - 1), dtype=torch.bool)[None, :].expand(bsize, -1)
-            full_pad = torch.cat([prefix_pad_masks, suffix_pad], dim=1)
-            full_att = torch.cat([prefix_att_masks, suffix_att], dim=1)
-            att_2d = make_att_2d_masks(full_pad, full_att).cpu().numpy()
-            pos_ids = (torch.cumsum(full_pad, dim=1) - 1).clamp_min(0).cpu().numpy()
-
-            actions_np = actions.cpu().numpy().astype(np.float32)
-            pad_np = (
-                actions_is_pad.bool().cpu().numpy()
-                if actions_is_pad is not None
-                else np.zeros((bsize, seq_s), dtype=bool)
-            )
-            for j in range(bsize):
-                cached.append(
-                    {
-                        "prefix_embs": prefix_fp16[j],  # fp16 [S_p, 2048]
-                        "actions": actions_np[j],  # fp32 [50, 32]
-                        "action_is_pad": pad_np[j],  # bool [50]
-                        "att_2d": att_2d[j],  # bool [S_p+50, S_p+50]
-                        "pos_ids": pos_ids[j],  # int64 [S_p+50]
-                        "seq_p": np.int32(seq_p),
-                    }
+                prefix_embs, prefix_pad_masks, prefix_att_masks = m.embed_prefix(
+                    images, img_masks, tokens, masks, states=states, state_masks=state_masks
                 )
+                prefix_fp16 = prefix_embs.float().cpu().numpy().astype(np.float16)
+
+                seq_p = prefix_pad_masks.shape[1]
+                seq_s = cfg.chunk_size
+                suffix_pad = torch.ones((bsize, seq_s), dtype=torch.bool)
+                suffix_att = torch.tensor([1] + [0] * (seq_s - 1), dtype=torch.bool)[None, :].expand(bsize, -1)
+                full_pad = torch.cat([prefix_pad_masks, suffix_pad], dim=1)
+                full_att = torch.cat([prefix_att_masks, suffix_att], dim=1)
+                att_2d = make_att_2d_masks(full_pad, full_att).cpu().numpy()
+                pos_ids = (torch.cumsum(full_pad, dim=1) - 1).clamp_min(0).cpu().numpy()
+
+                actions_np = actions.cpu().numpy().astype(np.float32)
+                pad_np = (
+                    actions_is_pad.bool().cpu().numpy()
+                    if actions_is_pad is not None
+                    else np.zeros((bsize, seq_s), dtype=bool)
+                )
+                for j in range(bsize):
+                    cached.append(
+                        {
+                            "prefix_embs": prefix_fp16[j],  # fp16 [S_p, 2048]
+                            "actions": actions_np[j],  # fp32 [50, 32]
+                            "action_is_pad": pad_np[j],  # bool [50]
+                            "att_2d": att_2d[j],  # bool [S_p+50, S_p+50]
+                            "pos_ids": pos_ids[j],  # int64 [S_p+50]
+                            "seq_p": np.int32(seq_p),
+                        }
+                    )
+    finally:
+        m.paligemma_with_expert.embed_image = orig_embed_image
     elapsed = time.perf_counter() - t0
     print(f"[pi05 cache_vision] Cached {len(cached)} samples in {elapsed:.1f}s ({len(cached)/elapsed:.1f} samples/s)")
     return cached
@@ -362,42 +373,9 @@ def train_pi05_ttml(cfg: PI05TrainConfig) -> Dict[str, Any]:
         f"rtc_delay={cfg.rtc_training_max_delay}"
     )
 
-    cached_samples = None
-    loader_iter = None
-    if cfg.cache_vision:
-        cache_path = Path(cfg.cache_file) if cfg.cache_file else None
-        if cache_path is not None and cache_path.is_file():
-            t0 = time.perf_counter()
-            cached_samples = torch.load(cache_path, weights_only=False)
-            print(
-                f"[pi05 cache_vision] Loaded {len(cached_samples)} cached samples from {cache_path} "
-                f"in {time.perf_counter()-t0:.2f}s"
-            )
-        else:
-            cached_samples = _precompute_pi05_prefix_cache(
-                pt_policy, preprocessor, dataset, max_samples=cfg.max_cached_samples, seed=cfg.seed
-            )
-            if cache_path is not None:
-                cache_path.parent.mkdir(parents=True, exist_ok=True)
-                torch.save(cached_samples, cache_path)
-                print(f"[pi05 cache_vision] Saved cache to {cache_path}")
-    else:
-        loader = DataLoader(
-            dataset,
-            batch_size=cfg.batch_size,
-            shuffle=True,
-            drop_last=True,
-            num_workers=cfg.num_workers,
-        )
-
-        def _infinite_loader():
-            while True:
-                for b in loader:
-                    yield b
-
-        loader_iter = _infinite_loader()
-
     ttml.open_device_mesh(ttml.Mesh((1, cfg.chips), ("tp", "dp")))
+    online_tt_vision: Optional[SigLIPVisionTTNN] = None
+    orig_embed_image = None
     try:
         mesh = ttml.mesh()
         dev = ttml.autograd.AutoContext.get_instance().get_device()
@@ -405,6 +383,56 @@ def train_pi05_ttml(cfg: PI05TrainConfig) -> Dict[str, Any]:
         loss_composer = (
             ttml.core.distributed.concat_mesh_to_tensor_composer(dev, 0) if cfg.chips > 1 else None
         )
+
+        cached_samples = None
+        loader_iter = None
+        if cfg.cache_vision:
+            cache_path = Path(cfg.cache_file) if cfg.cache_file else None
+            if cache_path is not None and cache_path.is_file():
+                t0 = time.perf_counter()
+                cached_samples = torch.load(cache_path, weights_only=False)
+                print(
+                    f"[pi05 cache_vision] Loaded {len(cached_samples)} cached samples from {cache_path} "
+                    f"in {time.perf_counter()-t0:.2f}s"
+                )
+            else:
+                tt_vis_cache = SigLIPVisionTTNN.from_pi05_policy(pt_policy, device=dev) if cfg.use_tt_vision else None
+                try:
+                    cached_samples = _precompute_pi05_prefix_cache(
+                        pt_policy,
+                        preprocessor,
+                        dataset,
+                        max_samples=cfg.max_cached_samples,
+                        seed=cfg.seed,
+                        tt_vision=tt_vis_cache,
+                    )
+                finally:
+                    if tt_vis_cache is not None:
+                        tt_vis_cache.deallocate()
+                if cache_path is not None:
+                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    torch.save(cached_samples, cache_path)
+                    print(f"[pi05 cache_vision] Saved cache to {cache_path}")
+        else:
+            if cfg.use_tt_vision:
+                online_tt_vision = SigLIPVisionTTNN.from_pi05_policy(pt_policy, device=dev)
+                pwe = pt_policy.model.paligemma_with_expert
+                orig_embed_image = pwe.embed_image
+                pwe.embed_image = lambda _img, _tv=online_tt_vision, **kw: _tv(_img).to(dtype=_img.dtype)
+            loader = DataLoader(
+                dataset,
+                batch_size=cfg.batch_size,
+                shuffle=True,
+                drop_last=True,
+                num_workers=cfg.num_workers,
+            )
+
+            def _infinite_loader():
+                while True:
+                    for b in loader:
+                        yield b
+
+            loader_iter = _infinite_loader()
 
         tt_cfg = PI05TTMLConfig.from_pi05_policy(
             pt_policy, train_expert_only=True, include_vlm_layers=True
@@ -561,6 +589,10 @@ def train_pi05_ttml(cfg: PI05TrainConfig) -> Dict[str, Any]:
         print(f"[pi05-train] Summary: {json.dumps(summary, indent=2)}")
         return summary
     finally:
+        if orig_embed_image is not None:
+            pt_policy.model.paligemma_with_expert.embed_image = orig_embed_image
+        if online_tt_vision is not None:
+            online_tt_vision.deallocate()
         ttml.close_device_mesh()
 
 
@@ -589,6 +621,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--rename_map", type=str, default=None)
     parser.add_argument("--empty_cameras", type=int, default=0)
+    parser.add_argument("--no_tt_vision", action="store_true", help="Disable Blackhole ttnn SigLIP (use CPU SigLIP)")
     parser.add_argument("--no_save", action="store_true")
     parser.add_argument("--no_verify_export", action="store_true")
     args = parser.parse_args()
@@ -621,6 +654,7 @@ def main() -> None:
         seed=args.seed,
         rename_map=rename_map,
         empty_cameras=args.empty_cameras,
+        use_tt_vision=not args.no_tt_vision,
         save_checkpoint=not args.no_save,
         verify_export=not args.no_verify_export,
     )

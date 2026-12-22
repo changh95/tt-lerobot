@@ -32,6 +32,22 @@
   4. `Robometer-4B` & Zero-Shot `TOPReward`: Native Blackhole `ttnn` prefill (`14.9×` & `10.0×` single-chip speedup) + 4-chip episode-parallel `tt-lerobot-score` (`47.78 frames/s`).
   5. Inference & Eval Deepening: On-device Blackhole `ttnn` SigLIP (`14.3×` SmolVLA, `25.8×` `π0.5` SO400M), `tt-pi-0.5` megakernel adapter, and closed-loop `tt-lerobot-eval` (`gym_pusht/PushT-v0`).
 
+## 2026-12-22 — Milestone 1 Complete (`milestone-1-trainer-siglip`: 1-Chip & 4-Chip Data-Parallel Blackhole `SigLIP` in Trainers)
+
+### Completed
+- **Multi-Chip Data-Parallel `SigLIPVisionTTNN` (`tt_lerobot/models/siglip_ttnn.py`)**:
+  - Upgraded `SigLIPVisionTTNN` for automatic `1×N` mesh replication (`ReplicateTensorToMesh` weights) and `dim=0` data-parallel batch sharding (`ShardTensorToMesh` → `ConcatMeshToTensor`, handling non-divisible batch padding and `local_bsz` pixel-shuffle in `SmolVLMConnector`).
+  - Added explicit `.deallocate()` on `SigLIPVisionTTNN` and `_SigLIPEncoderLayerTTNN` so `--cache_vision` frees Blackhole DRAM immediately before uploading `ttml` training weights.
+- **On-Device Vision Acceleration in Both Trainers (`smolvla_trainer.py`, `pi05_trainer.py`)**:
+  - Added `use_tt_vision: bool = True` (`--no_tt_vision` CLI flag) to both `tt-lerobot-train` and `tt-lerobot-train-pi05`.
+  - Accelerates BOTH `--cache_vision` (batched across all 1 or 4 Blackhole chips in parallel) AND online uncached full-dataset training (`cache_vision=False`, monkey-patching `embed_image` on the same open `ttml` mesh device with clean `finally` restore + deallocation).
+- **Verified Hardware Benchmarks (QuietBox 2)**:
+  - **4-Chip `--cache_vision` SmolVLA (`lerobot/pusht`, 256 samples × 3 cams)**: **`8.4 s` (`30.5 samples/s`, ~30× faster than CPU)**, followed seamlessly by 4-chip DDP training (`166.0 samples/s`, `max_shard_diff = 0.0`).
+  - **4-Chip `--cache_vision` `π0.5` (`lerobot/svla_so101_pickplace`, 64 samples × 3 cams)**: **`4.8 s` (`13.3 samples/s`, ~21× faster than CPU)**, followed seamlessly by 4-chip DDP training (`27.8 samples/s`, `max_shard_diff = 0.0`).
+  - **1-Chip Online Uncached Training (`cache_vision=False`, zero pre-caching)**:
+    - SmolVLA (`BS=4`, 12 `512×512` frames/step): `wall = 211.8 ms/step` (`18.9 samples/s`, ~15× faster than CPU vision).
+    - 3.3B `π0.5` (`BS=2`, 6 `224×224` SO400M frames/step): `wall = 349.7 ms/step` (`5.7 samples/s`, ~10× faster than CPU vision).
+
 ## 2026-12-21 — Track 3 Complete (`track-3-done`: On-Device Blackhole `SigLIP`, `tt-pi-0.5` Adapter, & Closed-Loop `lerobot-eval`)
 
 ### Completed
