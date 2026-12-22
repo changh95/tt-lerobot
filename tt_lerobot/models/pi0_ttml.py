@@ -202,11 +202,17 @@ class PI0FlowMatchingTTML(AbstractModuleBase):
                 if "vlm_layers" in name:
                     self._vlm_has_trainable = True
 
-    def inject_vlm_lora(self, rank: int = 8, alpha: float = 16.0) -> LoraModel:
+    def inject_vlm_lora(
+        self,
+        rank: int = 8,
+        alpha: float = 16.0,
+        target_modules: Optional[List[str]] = None,
+        lora_dropout: float = 0.0,
+    ) -> LoraModel:
         lora_cfg = LoraConfig(
             rank=rank,
             alpha=alpha,
-            target_modules=[r"vlm_layers\.\d+\.self_attn\.(q_proj|v_proj)$"],
+            target_modules=target_modules or [r"vlm_layers\.\d+\.self_attn\.(q_proj|v_proj)$"],
             trainable_modules=[
                 "expert_layers",
                 "expert_norm",
@@ -216,6 +222,7 @@ class PI0FlowMatchingTTML(AbstractModuleBase):
                 "action_time_mlp_out",
                 "action_out_proj",
             ],
+            lora_dropout=lora_dropout,
         )
         wrapped = LoraModel(self, lora_cfg)
         self._vlm_has_trainable = True

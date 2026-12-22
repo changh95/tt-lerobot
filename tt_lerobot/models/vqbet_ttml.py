@@ -58,14 +58,9 @@ def _upload_param(tensor: ttml.autograd.Tensor, arr: np.ndarray) -> None:
 
 
 def _read_param(tensor: ttml.autograd.Tensor) -> np.ndarray:
-    mesh = ttml.maybe_mesh()
-    if mesh is not None and mesh.num_devices() > 1:
-        dev = ttml.autograd.AutoContext.get_instance().get_device()
-        composer = ttml.core.distributed.concat_mesh_to_tensor_composer(dev, 0)
-        full = tensor.to_numpy(ttnn.DataType.FLOAT32, composer=composer)
-        n_dev = mesh.num_devices()
-        return np.array(full[: full.shape[0] // n_dev], dtype=np.float32, copy=True)
-    return np.array(tensor.to_numpy(ttnn.DataType.FLOAT32), dtype=np.float32, copy=True)
+    from tt_lerobot.models.model_utils import read_param_any_topology
+
+    return read_param_any_topology(tensor)
 
 
 def _set_linear(layer: LinearLayer, weight: np.ndarray, bias: Optional[np.ndarray]) -> None:
@@ -77,13 +72,10 @@ def _set_linear(layer: LinearLayer, weight: np.ndarray, bias: Optional[np.ndarra
         _upload_param(params[b_key], bias[None, None, None, :])
 
 
-def _get_linear(layer: LinearLayer) -> Tuple[np.ndarray, Optional[np.ndarray]]:
-    params = layer.parameters()
-    w_key = next(k for k in params if k.endswith("weight"))
-    w = _read_param(params[w_key])[0, 0]
-    b_keys = [k for k in params if k.endswith("bias")]
-    b = _read_param(params[b_keys[0]])[0, 0, 0] if b_keys else None
-    return w, b
+def _get_linear(layer: Any) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    from tt_lerobot.models.model_utils import get_linear_merged
+
+    return get_linear_merged(layer)
 
 
 class _LayerNorm(AbstractModuleBase):
@@ -297,7 +289,9 @@ def vqbet_gpt_loss_ttml(
     cfg = pt_policy.config
     batch = inp["batch"]
     mesh = ttml.maybe_mesh()
-    dp_mapper = mesh.axis_mapper("dp", tdim=0) if (chips > 1 and mesh is not None) else None
+    from tt_lerobot.models.model_utils import mesh_data_axis
+
+    dp_mapper = mesh.axis_mapper(mesh_data_axis(mesh), tdim=0) if (chips > 1 and mesh is not None) else None
 
     # Phase 1: train Residual VQ codebook on host before GPT phase begins
     if not inp["discretized"]:

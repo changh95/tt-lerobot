@@ -197,16 +197,10 @@ def _set_linear_weights(
 
 
 def _tensor_to_numpy_replicated(tensor: ttml.autograd.Tensor) -> np.ndarray:
-    """Download a replicated parameter tensor from a 1-chip or multi-chip mesh (returns shard 0)."""
-    m = ttml.maybe_mesh()
-    if m is not None and m.num_devices() > 1:
-        dev = ttml.autograd.AutoContext.get_instance().get_device()
-        composer = ttml.core.distributed.concat_mesh_to_tensor_composer(dev, 0)
-        raw = tensor.to_numpy(ttnn.DataType.FLOAT32, composer=composer)
-        n_dev = m.num_devices()
-        shard_len = raw.shape[0] // n_dev
-        return raw[:shard_len]
-    return tensor.to_numpy(ttnn.DataType.FLOAT32)
+    """Download a parameter tensor across 1-chip, DDP-replicated, or FSDP-sharded meshes."""
+    from tt_lerobot.models.model_utils import read_param_any_topology
+
+    return read_param_any_topology(tensor)
 
 
 def _get_linear_weights(layer: AbstractModuleBase) -> Tuple[np.ndarray, Optional[np.ndarray]]:
@@ -846,7 +840,7 @@ def extract_frozen_prefix_inputs(
         prefix_pad_tail = _upload(np.zeros((bsize, 1, pad_tail_len, vwe.config.text_config.hidden_size), dtype=np.float32))
 
     # Per-chip valid_count for masked_mse_loss (under DDP each chip averages its shard equally)
-    dp_size = ttml.mesh().axis_size("dp") if (dp_mapper is not None and ttml.maybe_mesh() is not None) else 1
+    dp_size = int(ttml.mesh().shape[1]) if (dp_mapper is not None and ttml.maybe_mesh() is not None) else 1
     if sample_weights is not None:
         from tt_lerobot.train.train_utils import apply_sample_weights_to_loss_mask
 

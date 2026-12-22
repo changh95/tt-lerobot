@@ -174,9 +174,10 @@ def save_training_state(
     chips: int,
     rng: np.random.Generator,
     ema: Any = None,
+    lr_scheduler: Any = None,
     extra_meta: Optional[Dict[str, Any]] = None,
 ) -> Path:
-    """Save trainable weights, ``ttml`` AdamW moments/step counter, optional EMA, and RNG state.
+    """Save trainable weights, ``ttml`` optimizer states (AdamW/SGD), optional EMA, LR scheduler, and RNG state.
 
     Supports 1-chip, 4-chip replicated DDP, and 4-chip ``ttml.fsdp`` sharded models seamlessly.
     """
@@ -192,9 +193,9 @@ def save_training_state(
         tensors[f"param::{name}"] = _read_replicated_param(p, chips, composer)
 
     opt_sd = optimizer.get_state_dict()
-    for state_key in ("exp_avg", "exp_avg_sq"):
-        if state_key in opt_sd:
-            for name, t in opt_sd[state_key].items():
+    for state_key, state_val in opt_sd.items():
+        if hasattr(state_val, "items"):
+            for name, t in state_val.items():
                 tensors[f"{state_key}::{name}"] = _read_replicated_param(t, chips, composer)
 
     if ema is not None:
@@ -204,7 +205,7 @@ def save_training_state(
     st_save_numpy(tensors, str(out / "training_state.safetensors"))
 
     rng_state = rng.bit_generator.state
-    meta = {
+    meta: Dict[str, Any] = {
         "step": int(step),
         "optimizer_steps": int(optimizer.get_steps()),
         "chips": int(chips),
@@ -213,6 +214,9 @@ def save_training_state(
         "torch_rng_state_hex": torch.get_rng_state().numpy().tobytes().hex(),
         "extra": extra_meta or {},
     }
+    if lr_scheduler is not None and hasattr(lr_scheduler, "state_dict"):
+        sched_sd = {k: v for k, v in lr_scheduler.state_dict().items() if k != "lr_lambdas"}
+        meta["lr_scheduler_state"] = sched_sd
     (out / "training_state.json").write_text(json.dumps(meta, indent=2))
     return out
 
@@ -224,8 +228,9 @@ def load_training_state(
     optimizer: Any,
     rng: np.random.Generator,
     ema: Any = None,
+    lr_scheduler: Any = None,
 ) -> int:
-    """Restore trainable weights, ``ttml`` AdamW moments/step counter, optional EMA, and RNG state.
+    """Restore trainable weights, ``ttml`` optimizer states (AdamW/SGD), optional EMA, LR scheduler, and RNG state.
 
     Works across 1-chip, 4-chip DDP, and 4-chip FSDP checkpoints.
     Returns the number of completed optimizer steps (``start_step``).
@@ -255,16 +260,17 @@ def load_training_state(
 
     opt_sd = optimizer.get_state_dict()
     restored_opt = 0
-    for state_key in ("exp_avg", "exp_avg_sq"):
-        if state_key in opt_sd:
-            for name, t in opt_sd[state_key].items():
+    for state_key, state_val in opt_sd.items():
+        if hasattr(state_val, "items"):
+            for name, t in state_val.items():
                 key = f"{state_key}::{name}"
                 if key in tensors:
                     _write_replicated_param(t, tensors[key])
                     restored_opt += 1
 
     opt_steps = int(meta.get("optimizer_steps", meta["step"]))
-    opt_sd["steps"] = opt_steps
+    if "steps" in opt_sd:
+        opt_sd["steps"] = opt_steps
     optimizer.set_state_dict(opt_sd)
     optimizer.set_steps(opt_steps)
 
@@ -272,6 +278,11 @@ def load_training_state(
         ema_sd = {k[len("ema::") :]: v for k, v in tensors.items() if k.startswith("ema::")}
         if ema_sd:
             ema.load_state_dict(ema_sd, num_updates=int(meta.get("ema_updates", 0)))
+
+    if lr_scheduler is not None and "lr_scheduler_state" in meta and hasattr(lr_scheduler, "load_state_dict"):
+        cur = lr_scheduler.state_dict()
+        cur.update(meta["lr_scheduler_state"])
+        lr_scheduler.load_state_dict(cur)
 
     if "numpy_rng_state" in meta:
         rng.bit_generator.state = meta["numpy_rng_state"]
@@ -282,7 +293,7 @@ def load_training_state(
     start_step = int(meta["step"])
     print(
         f"[resume] Restored step={start_step} (opt_steps={opt_steps}, "
-        f"params={restored_params}, adamw_moments={restored_opt}) from {src}"
+        f"params={restored_params}, opt_states={restored_opt}) from {src}"
     )
     return start_step
 

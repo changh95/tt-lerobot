@@ -791,7 +791,7 @@ def extract_pi05_inputs(
     cos_prefix, sin_prefix = build_hf_rope_cos_sin(pos_prefix, head_dim, 10_000.0, mapper=dp_mapper)
     cos_exp, sin_exp = build_hf_rope_cos_sin(pos_exp, head_dim, 10_000.0, mapper=dp_mapper)
 
-    dp_size = ttml.mesh().axis_size("dp") if (dp_mapper is not None and ttml.maybe_mesh() is not None) else 1
+    dp_size = int(ttml.mesh().shape[1]) if (dp_mapper is not None and ttml.maybe_mesh() is not None) else 1
     if sample_weights is not None:
         from tt_lerobot.train.train_utils import apply_sample_weights_to_loss_mask
 

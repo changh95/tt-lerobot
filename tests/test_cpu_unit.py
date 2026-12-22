@@ -185,4 +185,54 @@ def test_tt_lerobot_info_zero_umd_and_eval_cli_routing():
     assert _is_legacy_eval_cli(["--policy.path=x", "--env.type=pusht", "--eval.n_episodes=2"]) is False
 
 
+def test_all_7_upstream_schedulers_and_6_optimizers_exact():
+    from lerobot.optim.optimizers import (
+        AdamConfig,
+        AdamWConfig,
+        MultiAdamConfig,
+        PraxisAdamWConfig,
+        SGDConfig,
+        XVLAAdamWConfig,
+    )
+    from lerobot.optim.schedulers import (
+        ConstantWithWarmupSchedulerConfig,
+        CosineAnnealingWithWarmupSchedulerConfig,
+        CosineDecayWithWarmupSchedulerConfig,
+        DiffuserSchedulerConfig,
+        FrozenWarmupConstantSchedulerConfig,
+        VQBeTSchedulerConfig,
+        WarmupStableDecaySchedulerConfig,
+    )
+    from tt_lerobot.train.optim_factory import TTUpstreamLRScheduler, compute_param_groups_spec
+
+    schedulers = [
+        CosineDecayWithWarmupSchedulerConfig(num_warmup_steps=2, num_decay_steps=10, peak_lr=1e-3, decay_lr=1e-4),
+        CosineAnnealingWithWarmupSchedulerConfig(num_warmup_steps=3),
+        ConstantWithWarmupSchedulerConfig(num_warmup_steps=3),
+        WarmupStableDecaySchedulerConfig(num_warmup_steps=2, num_decay_steps=3, min_lr_ratio=0.1),
+        DiffuserSchedulerConfig(name="cosine", num_warmup_steps=2),
+        VQBeTSchedulerConfig(num_warmup_steps=2, num_vqvae_training_steps=3),
+        FrozenWarmupConstantSchedulerConfig(num_warmup_steps=2, freeze_steps=2, warmup_steps_heads=2),
+    ]
+    for scfg in schedulers:
+        init_lrs = [1e-3, 5e-4] if isinstance(scfg, FrozenWarmupConstantSchedulerConfig) else [1e-3]
+        ref_opt = torch.optim.SGD([{"params": [torch.zeros(1)], "lr": lr} for lr in init_lrs])
+        ref_sched = scfg.build(ref_opt, num_training_steps=10)
+        tt_sched = TTUpstreamLRScheduler(scfg, init_lrs, num_training_steps=10)
+        for _ in range(10):
+            assert tt_sched.get_lrs() == pytest.approx(ref_sched.get_last_lr(), abs=1e-9)
+            ref_sched.step()
+            tt_sched.step()
+
+    names = ["vlm_layers.0.q_proj", "soft_prompt.weight", "expert_layers.0.q_proj"]
+    g_xvla = compute_param_groups_spec(XVLAAdamWConfig(lr=1e-3, weight_decay=1e-2, soft_prompt_lr_scale=0.5), names, 1e-3, 1e-2)
+    assert len(g_xvla) == 3 and g_xvla[0]["lr"] == pytest.approx(1e-4) and g_xvla[1]["lr"] == pytest.approx(5e-4)
+    g_multi = compute_param_groups_spec(MultiAdamConfig(lr=1e-3, optimizer_groups={"vlm": {"lr": 2e-4}}), names, 1e-3, 0.0)
+    assert len(g_multi) == 2 and g_multi[0]["lr"] == pytest.approx(2e-4)
+    for ocfg in (AdamConfig(), AdamWConfig(), PraxisAdamWConfig(), SGDConfig()):
+        g = compute_param_groups_spec(ocfg, names, 1e-3, 1e-4)
+        assert len(g) == 1 and len(g[0]["params"]) == 3
+
+
+
 

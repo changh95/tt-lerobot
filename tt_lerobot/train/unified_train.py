@@ -44,6 +44,7 @@ from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_STATE
 from lerobot.utils.feature_utils import dataset_to_policy_features
 from lerobot.utils.import_utils import register_third_party_plugins
 
+from tt_lerobot.train.optim_factory import TTUpstreamLRScheduler, build_tt_optimizer
 from tt_lerobot.train.train_utils import (
     MetricsLogger,
     TTParameterEMA,
@@ -228,6 +229,7 @@ def _build_adapter(
     chips: int,
     use_fsdp: bool,
     dp_mapper: Any,
+    loss_composer: Any,
     grad_composer: Any,
     dev: Any,
     lr: float,
@@ -235,6 +237,7 @@ def _build_adapter(
 ) -> _PolicyTrainingAdapter:
     import ttml
     import ttnn
+    from tt_lerobot.models.model_utils import apply_fsdp_to_model, inject_lora_to_model
     from tt_lerobot.ops.losses import masked_mse_loss
 
     ptype = pt_policy.config.type
@@ -245,6 +248,14 @@ def _build_adapter(
     lora_alpha = float(getattr(peft_cfg, "lora_alpha", 16.0)) if peft_cfg is not None else 16.0
     use_tt_vision = os.environ.get("TT_NO_TT_VISION", "0") != "1"
 
+    def _finalize_model(tt_model: Any) -> Any:
+        run_m = inject_lora_to_model(tt_model, ptype, rank=lora_rank, alpha=lora_alpha) if lora_rank > 0 else tt_model
+        if use_fsdp:
+            n_sharded = apply_fsdp_to_model(tt_model, mesh_axis="fsdp", reshard_after_forward=True)
+            print(f"[tt-lerobot-train] FSDP sharded {n_sharded} submodule(s) on {ptype}")
+        run_m.train()
+        return run_m
+
     if ptype == "act":
         from tt_lerobot.models.act_ttml import (
             ACTTTML,
@@ -254,10 +265,10 @@ def _build_adapter(
             extract_act_inputs,
         )
 
-        train_bb = os.environ.get("TT_TRAIN_BACKBONE", "1") != "0" and bool(pt_policy.config.image_features)
+        train_bb = os.environ.get("TT_TRAIN_BACKBONE", "1") != "0" and bool(pt_policy.config.image_features) and lora_rank == 0
         tt_model = ACTTTML(ACTTTMLConfig.from_act_policy(pt_policy))
         tt_model.load_from_act_policy(pt_policy)
-        tt_model.train()
+        run_model = _finalize_model(tt_model)
         host_params: Dict[str, torch.nn.Parameter] = {}
         host_opt = None
         if train_bb:
@@ -271,7 +282,7 @@ def _build_adapter(
                 pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw,
                 training=True, train_backbone=(train_bb and is_train),
             )
-            ah, mu, lsv = tt_model(
+            ah, mu, lsv = run_model(
                 state=inp["state"], env_state=inp["env_state"],
                 cam_features=inp["cam_features"], cam_pos_embed=inp["cam_pos_embed"],
                 decoder_zeros=inp["decoder_zeros"], enc_mask=inp["enc_mask"],
@@ -286,9 +297,14 @@ def _build_adapter(
                 latent_dim=int(pt_policy.config.latent_dim),
                 kl_weight=float(pt_policy.config.kl_weight),
             )
-            metrics = {"l1_loss": float(l1.to_numpy(ttnn.DataType.FLOAT32).reshape(-1)[0])}
+            def _scalar(t):
+                if loss_composer is not None:
+                    return float(np.mean(t.to_numpy(ttnn.DataType.FLOAT32, composer=loss_composer).reshape(-1)))
+                return float(t.to_numpy(ttnn.DataType.FLOAT32).reshape(-1)[0])
+
+            metrics = {"l1_loss": _scalar(l1)}
             if kld is not None:
-                metrics["kld_loss"] = float(kld.to_numpy(ttnn.DataType.FLOAT32).reshape(-1)[0])
+                metrics["kld_loss"] = _scalar(kld)
             bwd_hook = (
                 (lambda: backward_act_backbone(inp["cam_features"], inp["pt_fmaps"], chips=chips, grad_composer=grad_composer))
                 if (train_bb and is_train and inp.get("pt_fmaps"))
@@ -297,7 +313,7 @@ def _build_adapter(
             return tot, metrics, bwd_hook
 
         return _PolicyTrainingAdapter(
-            pt_policy, tt_model, tt_model,
+            pt_policy, tt_model, run_model,
             forward_and_loss=_step,
             export_fn=lambda: tt_model.export_to_act_policy(pt_policy),
             host_params=host_params, host_opt=host_opt,
@@ -311,10 +327,10 @@ def _build_adapter(
             extract_diffusion_inputs,
         )
 
-        train_enc = bool(pt_policy.config.image_features)
+        train_enc = bool(pt_policy.config.image_features) and lora_rank == 0
         tt_model = DiffusionUnet1dTTML(DiffusionTTMLConfig.from_diffusion_policy(pt_policy))
         tt_model.load_from_diffusion_policy(pt_policy)
-        tt_model.train()
+        run_model = _finalize_model(tt_model)
         host_params = {}
         host_opt = None
         if train_enc:
@@ -327,7 +343,7 @@ def _build_adapter(
                 pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw,
                 train_encoder=(train_enc and is_train),
             )
-            pred = tt_model(inp["noisy_actions"], inp["timestep_sin_emb"], inp["global_cond"])
+            pred = run_model(inp["noisy_actions"], inp["timestep_sin_emb"], inp["global_cond"])
             loss = masked_mse_loss(pred, inp["target"], inp["loss_mask"], valid_count=inp["valid_count_per_shard"])
             bwd_hook = (
                 (lambda: backward_diffusion_encoder(inp["global_cond"], inp["global_cond_pt"], chips=chips, grad_composer=grad_composer))
@@ -337,7 +353,7 @@ def _build_adapter(
             return loss, {}, bwd_hook
 
         return _PolicyTrainingAdapter(
-            pt_policy, tt_model, tt_model,
+            pt_policy, tt_model, run_model,
             forward_and_loss=_step,
             export_fn=lambda: tt_model.export_to_diffusion_policy(pt_policy),
             host_params=host_params, host_opt=host_opt,
@@ -359,8 +375,7 @@ def _build_adapter(
 
         tt_model = SmolVLAFlowMatchingTTML(SmolVLATTMLConfig.from_smolvla_policy(pt_policy))
         tt_model.load_from_smolvla_policy(pt_policy)
-        run_model = tt_model.inject_vlm_lora(rank=lora_rank, alpha=lora_alpha) if lora_rank > 0 else tt_model
-        run_model.train()
+        run_model = _finalize_model(tt_model)
 
         def _step(proc_batch, sw, is_train):
             inp = extract_frozen_prefix_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw)
@@ -409,10 +424,7 @@ def _build_adapter(
         )
         tt_model = PI05FlowMatchingTTML(tt_cfg)
         tt_model.load_from_pi05_policy(pt_policy)
-        run_model = tt_model.inject_vlm_lora(rank=lora_rank, alpha=lora_alpha) if lora_rank > 0 else tt_model
-        if use_fsdp:
-            tt_model.apply_fsdp(mesh_axis="fsdp", reshard_after_forward=True)
-        run_model.train()
+        run_model = _finalize_model(tt_model)
 
         def _step(proc_batch, sw, is_train):
             inp = extract_pi05_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw)
@@ -451,8 +463,7 @@ def _build_adapter(
         tt_cfg = PI0TTMLConfig.from_pi0_policy(pt_policy, train_expert_only=True, include_vlm_layers=True)
         tt_model = PI0FlowMatchingTTML(tt_cfg)
         tt_model.load_from_pi0_policy(pt_policy)
-        run_model = tt_model.inject_vlm_lora(rank=lora_rank, alpha=lora_alpha) if lora_rank > 0 else tt_model
-        run_model.train()
+        run_model = _finalize_model(tt_model)
 
         def _step(proc_batch, sw, is_train):
             inp = extract_pi0_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw)
@@ -490,7 +501,7 @@ def _build_adapter(
 
         tt_model = VQBeTTTML(VQBeTTTMLConfig.from_vqbet_policy(pt_policy))
         tt_model.load_from_vqbet_policy(pt_policy)
-        tt_model.train()
+        run_model = _finalize_model(tt_model)
         pt_policy.vqbet.train()
         host_params = {
             n: p
@@ -501,14 +512,14 @@ def _build_adapter(
 
         def _step(proc_batch, sw, is_train):
             inp = extract_vqbet_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, training=is_train)
-            gpt_out = tt_model(inp["input_tokens"], inp["causal_mask"])
+            gpt_out = run_model(inp["input_tokens"], inp["causal_mask"])
             loss, metrics, bwd_hook = vqbet_gpt_loss_ttml(
                 pt_policy, gpt_out, inp, chips=chips, grad_composer=grad_composer, is_train=is_train
             )
             return loss, metrics, (lambda: backward_vqbet_host(inp, bwd_hook)) if (is_train and bwd_hook is not None) else None
 
         return _PolicyTrainingAdapter(
-            pt_policy, tt_model, tt_model,
+            pt_policy, tt_model, run_model,
             forward_and_loss=_step,
             export_fn=lambda: tt_model.export_to_vqbet_policy(pt_policy),
             host_params=host_params, host_opt=host_opt,
@@ -524,15 +535,15 @@ def _build_adapter(
 
         tt_model = MultiTaskDiTTTML(MultiTaskDiTTTMLConfig.from_dit_policy(pt_policy))
         tt_model.load_from_dit_policy(pt_policy)
-        tt_model.train()
+        run_model = _finalize_model(tt_model)
         host_params = {
             n: p for n, p in pt_policy.observation_encoder.named_parameters() if p.requires_grad
         }
-        host_opt = torch.optim.AdamW(list(host_params.values()), lr=lr * 0.1, weight_decay=weight_decay) if host_params else None
+        host_opt = torch.optim.AdamW(list(host_params.values()), lr=lr * 0.1, weight_decay=weight_decay) if (host_params and lora_rank == 0) else None
 
         def _step(proc_batch, sw, is_train):
-            inp = extract_dit_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw, train_encoder=is_train)
-            pred = tt_model(inp["noisy_actions"], inp["timestep_emb"], inp["cond_vec"], inp["cos"], inp["sin"])
+            inp = extract_dit_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw, train_encoder=(is_train and host_opt is not None))
+            pred = run_model(inp["noisy_actions"], inp["timestep_emb"], inp["cond_vec"], inp["cos"], inp["sin"])
             loss = masked_mse_loss(pred, inp["target"], inp["loss_mask"], valid_count=inp["valid_count_per_shard"])
             bwd_hook = (
                 (lambda: backward_dit_encoder(inp["cond_vec"], inp["pt_cond_vec"], chips=chips, grad_composer=grad_composer))
@@ -542,7 +553,7 @@ def _build_adapter(
             return loss, {}, bwd_hook
 
         return _PolicyTrainingAdapter(
-            pt_policy, tt_model, tt_model,
+            pt_policy, tt_model, run_model,
             forward_and_loss=_step,
             export_fn=lambda: tt_model.export_to_dit_policy(pt_policy),
             host_params=host_params, host_opt=host_opt,
@@ -556,11 +567,20 @@ def _build_adapter(
 
 def train_unified(cfg: TrainPipelineConfig) -> Dict[str, Any]:
     """Run upstream-compatible ``TrainPipelineConfig`` end-to-end on Tenstorrent Blackhole."""
+    import lerobot.policies  # noqa: F401 - registers all policy configs for --policy.path
+    import lerobot.rewards  # noqa: F401 - registers all reward configs for --reward_model.path
     import ttml
     import ttnn
 
+    if cfg.policy is None and getattr(cfg, "reward_model", None) is None:
+        cfg._resolve_pretrained_from_cli()
     if cfg.policy is None:
         raise ValueError("TrainPipelineConfig requires --policy.type=<...> or --policy.path=<...>")
+    if cfg.use_policy_training_preset and not cfg.resume:
+        if cfg.optimizer is None:
+            cfg.optimizer = cfg.policy.get_optimizer_preset()
+        if cfg.scheduler is None:
+            cfg.scheduler = cfg.policy.get_scheduler_preset()
     ptype = cfg.policy.type
     if ptype not in SUPPORTED_TT_POLICIES:
         raise ValueError(f"Unsupported policy type {ptype!r}; supported: {SUPPORTED_TT_POLICIES}")
@@ -582,6 +602,9 @@ def train_unified(cfg: TrainPipelineConfig) -> Dict[str, Any]:
 
     policy_cfg = cfg.policy
     policy_cfg.device = "cpu"
+    # LoRA is injected natively on Blackhole via ttml.modules.LoraModel; keep host PyTorch base clean for weight transfer
+    if hasattr(policy_cfg, "use_peft"):
+        policy_cfg.use_peft = False
     if not policy_cfg.output_features:
         policy_cfg.output_features = {k: v for k, v in renamed_feats.items() if v.type is FeatureType.ACTION}
     if not policy_cfg.input_features:
@@ -684,22 +707,33 @@ def train_unified(cfg: TrainPipelineConfig) -> Dict[str, Any]:
         adapter = _build_adapter(
             cfg, pt_policy,
             chips=chips, use_fsdp=use_fsdp, dp_mapper=dp_mapper,
-            grad_composer=grad_composer, dev=dev, lr=lr, weight_decay=weight_decay,
+            loss_composer=loss_composer, grad_composer=grad_composer, dev=dev, lr=lr, weight_decay=weight_decay,
         )
         trainable = adapter.tt_model.trainable_parameters()
-        opt = ttml.optimizers.AdamW(
-            trainable,
-            ttml.optimizers.AdamWConfig.make(
-                lr=lr, beta1=0.9, beta2=0.999, epsilon=1e-8,
-                weight_decay=weight_decay, stochastic_rounding=True,
-            ),
+        opt, init_lrs, grad_clip, opt_type = build_tt_optimizer(cfg.optimizer, trainable, policy_cfg)
+        lr_scheduler = TTUpstreamLRScheduler(
+            cfg.scheduler,
+            init_lrs,
+            cfg.steps,
+            fallback_min_lr_ratio=min_lr / max(lr, 1e-12),
+            fallback_warmup_steps=warmup_steps,
+        )
+        host_base_lrs = (
+            [float(pg["lr"]) for pg in adapter.host_opt.param_groups]
+            if adapter.host_opt is not None
+            else None
         )
 
         start_step = 0
         if cfg.resume:
             resume_dir = cfg.checkpoint_path or out_root
             start_step = load_training_state(
-                resume_dir, trainable_params=trainable, optimizer=opt, rng=rng, ema=ema
+                resume_dir,
+                trainable_params=trainable,
+                optimizer=opt,
+                rng=rng,
+                ema=ema,
+                lr_scheduler=lr_scheduler,
             )
 
         train_iter = make_infinite_dataloader(
@@ -764,8 +798,8 @@ def train_unified(cfg: TrainPipelineConfig) -> Dict[str, Any]:
         t0 = time.perf_counter()
 
         for step in range(start_step, cfg.steps):
-            cur_lr = _cosine_lr(step, cfg.steps, lr, min_lr, warmup_steps)
-            opt.set_lr(cur_lr)
+            group_lrs = lr_scheduler.apply_to(opt, adapter.host_opt, host_base_lrs)
+            cur_lr = float(group_lrs[0])
             opt.zero_grad()
             if adapter.host_opt is not None:
                 adapter.host_opt.zero_grad()
@@ -802,6 +836,7 @@ def train_unified(cfg: TrainPipelineConfig) -> Dict[str, Any]:
                 if grad_clip > 0 and adapter.host_params:
                     torch.nn.utils.clip_grad_norm_(list(adapter.host_params.values()), grad_clip)
                 adapter.host_opt.step()
+            lr_scheduler.step()
             if ema is not None:
                 ema.update(step + 1, trainable, host_params=adapter.host_params, chips=chips, composer=loss_composer)
 
@@ -829,7 +864,10 @@ def train_unified(cfg: TrainPipelineConfig) -> Dict[str, Any]:
             # Periodic checkpoint
             if cfg.save_checkpoint and cfg.save_freq > 0 and (step + 1) % cfg.save_freq == 0 and (step + 1) < cfg.steps:
                 ckpt_step_dir = out_root / "checkpoints" / f"{step + 1:06d}"
-                save_training_state(ckpt_step_dir, step=step + 1, trainable_params=trainable, optimizer=opt, chips=chips, rng=rng, ema=ema)
+                save_training_state(
+                    ckpt_step_dir, step=step + 1, trainable_params=trainable, optimizer=opt,
+                    chips=chips, rng=rng, ema=ema, lr_scheduler=lr_scheduler,
+                )
                 _export(ckpt_step_dir / "pretrained_model")
 
             # Periodic in-training closed-loop sim eval + best_model tracking
@@ -858,7 +896,10 @@ def train_unified(cfg: TrainPipelineConfig) -> Dict[str, Any]:
         export_dir = out_root / "pretrained_model"
         if cfg.save_checkpoint:
             _export(export_dir)
-            save_training_state(out_root, step=cfg.steps, trainable_params=trainable, optimizer=opt, chips=chips, rng=rng, ema=ema)
+            save_training_state(
+                out_root, step=cfg.steps, trainable_params=trainable, optimizer=opt,
+                chips=chips, rng=rng, ema=ema, lr_scheduler=lr_scheduler,
+            )
             if cfg.save_checkpoint_to_hub or (getattr(policy_cfg, "push_to_hub", False) and getattr(policy_cfg, "repo_id", None)):
                 hub_repo = getattr(policy_cfg, "repo_id", None)
                 if hub_repo:
@@ -866,6 +907,8 @@ def train_unified(cfg: TrainPipelineConfig) -> Dict[str, Any]:
 
         summary = {
             "policy_type": ptype,
+            "optimizer_type": opt_type,
+            "scheduler_type": lr_scheduler.name,
             "dataset_repo_id": cfg.dataset.repo_id,
             "chips": chips,
             "fsdp": use_fsdp,
