@@ -649,47 +649,52 @@ def extract_act_inputs(
     dp_mapper=None,
     sample_weights: Optional[np.ndarray] = None,
     training: bool = True,
+    train_backbone: bool = False,
 ) -> Dict[str, Any]:
-    """Run frozen ResNet18 backbone + prepare Blackhole ``ttml`` inputs for one ACT forward/step."""
+    """Run ResNet backbone (frozen or trainable hybrid) + prepare Blackhole ``ttml`` inputs."""
     from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_STATE
 
     cfg = pt_policy.config
     m = pt_policy.model
 
-    def _upload(arr: np.ndarray, mapper=dp_mapper) -> ttml.autograd.Tensor:
+    def _upload(arr: np.ndarray, mapper=dp_mapper, requires_grad: bool = False) -> ttml.autograd.Tensor:
         t = ttml.autograd.Tensor.from_numpy(
             np.array(arr, dtype=np.float32, copy=True, order="C"),
             ttnn.Layout.TILE,
             ttnn.DataType.BFLOAT16,
             mapper,
         )
-        t.set_requires_grad(False)
+        t.set_requires_grad(requires_grad)
         return t
 
-    with torch.no_grad():
-        images = [batch[k] for k in cfg.image_features] if cfg.image_features else []
-        bsize = int(images[0].shape[0]) if images else int(batch[OBS_ENV_STATE].shape[0])
+    images = [batch[k] for k in cfg.image_features] if cfg.image_features else []
+    bsize = int(images[0].shape[0]) if images else int(batch[OBS_ENV_STATE].shape[0])
 
-        cam_feat_tt = None
-        cam_pos_tt = None
-        n_cam_tokens = 0
-        if images:
-            feat_list = []
-            pos_list = []
+    cam_feat_tt = None
+    cam_pos_tt = None
+    pt_fmaps: List[torch.Tensor] = []
+    n_cam_tokens = 0
+    if images:
+        feat_list = []
+        pos_list = []
+        grad_ctx = torch.enable_grad() if (training and train_backbone) else torch.no_grad()
+        with grad_ctx:
             for img in images:
                 fmap = m.backbone(img)["feature_map"]  # [B, C, H, W]
-                pos2d = m.encoder_cam_feat_pos_embed(fmap).to(dtype=torch.float32)  # [1, D, H, W]
-                # Flatten spatial (H, W) -> [B, H*W, C] and [1, H*W, D]
+                if training and train_backbone:
+                    pt_fmaps.append(fmap)
+                with torch.no_grad():
+                    pos2d = m.encoder_cam_feat_pos_embed(fmap).to(dtype=torch.float32)  # [1, D, H, W]
                 b_, c_, h_, w_ = fmap.shape
-                feat_list.append(fmap.float().permute(0, 2, 3, 1).reshape(b_, h_ * w_, c_))
+                feat_list.append(fmap.detach().float().permute(0, 2, 3, 1).reshape(b_, h_ * w_, c_))
                 pos_list.append(pos2d.permute(0, 2, 3, 1).reshape(1, h_ * w_, pos2d.shape[1]))
-            cam_feats_np = torch.cat(feat_list, dim=1).cpu().numpy()  # [B, N_cam*HW, C]
-            cam_pos_np = torch.cat(pos_list, dim=1).cpu().numpy()  # [1, N_cam*HW, D]
-            n_cam_tokens = int(cam_feats_np.shape[1])
-            cam_feat_tt = _upload(cam_feats_np[:, None, :, :], mapper=dp_mapper)
-            # Positional embedding is batch=1, replicated across all chips!
-            cam_pos_tt = _upload(cam_pos_np[:, None, :, :], mapper=None)
+        cam_feats_np = torch.cat(feat_list, dim=1).cpu().numpy()  # [B, N_cam*HW, C]
+        cam_pos_np = torch.cat(pos_list, dim=1).cpu().numpy()  # [1, N_cam*HW, D]
+        n_cam_tokens = int(cam_feats_np.shape[1])
+        cam_feat_tt = _upload(cam_feats_np[:, None, :, :], mapper=dp_mapper, requires_grad=(training and train_backbone))
+        cam_pos_tt = _upload(cam_pos_np[:, None, :, :], mapper=None)
 
+    with torch.no_grad():
         state_tt = None
         if cfg.robot_state_feature:
             state_np = batch[OBS_STATE].float().cpu().numpy()[:, None, None, :]  # [B, 1, 1, S_dim]
@@ -714,6 +719,7 @@ def extract_act_inputs(
             "env_state": env_state_tt,
             "cam_features": cam_feat_tt,
             "cam_pos_embed": cam_pos_tt,
+            "pt_fmaps": pt_fmaps,
             "decoder_zeros": decoder_zeros,
             "enc_mask": enc_mask,
             "dec_self_mask": dec_self_mask,
@@ -755,3 +761,31 @@ def extract_act_inputs(
             out["valid_count_per_shard"] = valid_per_shard
 
     return out
+
+
+def backward_act_backbone(
+    cam_feat_tt: Optional[ttml.autograd.Tensor],
+    pt_fmaps: List[torch.Tensor],
+    *,
+    chips: int = 1,
+    grad_composer: Any = None,
+) -> None:
+    """Propagate Blackhole ``d_cam_features`` back into host PyTorch ResNet backbone (1-chip & 4-chip DDP)."""
+    if cam_feat_tt is None or not pt_fmaps:
+        return
+    grad_ttnn = cam_feat_tt.get_grad()
+    if chips > 1 and grad_composer is not None:
+        d_cam = ttnn.to_torch(grad_ttnn, mesh_composer=grad_composer).float()[:, 0, :, :] / float(chips)
+    else:
+        d_cam = ttnn.to_torch(grad_ttnn).float()[:, 0, :, :]
+
+    grad_tensors: List[torch.Tensor] = []
+    offset = 0
+    for fmap in pt_fmaps:
+        b_, c_, h_, w_ = fmap.shape
+        n_tok = h_ * w_
+        g_slice = d_cam[:, offset : offset + n_tok, :].reshape(b_, h_, w_, c_).permute(0, 3, 1, 2).contiguous()
+        grad_tensors.append(g_slice.to(device=fmap.device, dtype=fmap.dtype))
+        offset += n_tok
+    torch.autograd.backward(pt_fmaps, grad_tensors)
+

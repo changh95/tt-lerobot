@@ -40,7 +40,13 @@ from lerobot.processor import rename_stats
 from lerobot.utils.constants import ACTION, OBS_ENV_STATE, OBS_STATE
 from lerobot.utils.feature_utils import dataset_to_policy_features
 
-from tt_lerobot.models.act_ttml import ACTTTML, ACTTTMLConfig, act_total_loss, extract_act_inputs
+from tt_lerobot.models.act_ttml import (
+    ACTTTML,
+    ACTTTMLConfig,
+    act_total_loss,
+    backward_act_backbone,
+    extract_act_inputs,
+)
 from tt_lerobot.ops.attention import make_attention_mask_tensor
 from tt_lerobot.train.train_utils import (
     MetricsLogger,
@@ -83,6 +89,9 @@ class ACTTrainConfig:
     vision_backbone: str = "resnet18"
     replace_final_stride_with_dilation: bool = False
     temporal_ensemble_coeff: Optional[float] = None
+    train_backbone: bool = False
+    lr_backbone: float = 5e-5
+    preload_images: bool = False
     # Hardware & data
     chips: int = 1
     cache_vision: bool = False
@@ -279,6 +288,74 @@ def _precompute_act_resnet_cache(
     return cache
 
 
+def _preload_act_normalized_dataset(
+    pt_policy: ACTPolicy,
+    preprocessor: Any,
+    dataset: LeRobotDataset,
+    max_samples: int,
+    seed: int,
+    num_workers: int = 4,
+) -> Dict[str, Any]:
+    """Preload normalized images (fp16), states, and actions into RAM for fast live ``--train_backbone``."""
+    cfg = pt_policy.config
+    total = len(dataset)
+    n = min(total, max_samples) if max_samples > 0 else total
+    if n < total:
+        rng = np.random.default_rng(seed)
+        ds_iter = torch.utils.data.Subset(dataset, rng.choice(total, size=n, replace=False).tolist())
+    else:
+        ds_iter = dataset
+
+    print(f"[act preload_images] Preloading {n} normalized samples (of {total}) into host RAM for live backbone training...")
+    t0 = time.perf_counter()
+    loader = DataLoader(ds_iter, batch_size=128, shuffle=False, num_workers=num_workers, drop_last=False)
+
+    img_lists: Dict[str, List[np.ndarray]] = {k: [] for k in (cfg.image_features or {})}
+    all_states: List[np.ndarray] = []
+    all_env_states: List[np.ndarray] = []
+    all_actions: List[np.ndarray] = []
+    all_pads: List[np.ndarray] = []
+    all_indices: List[np.ndarray] = []
+
+    with torch.no_grad():
+        for raw_batch in loader:
+            g_idx = raw_batch.get("index")
+            batch = preprocessor(raw_batch)
+            bsize = int(batch[ACTION].shape[0])
+            for k in img_lists:
+                img_lists[k].append(batch[k].float().cpu().numpy().astype(np.float16))
+            if cfg.robot_state_feature:
+                all_states.append(batch[OBS_STATE].float().cpu().numpy().astype(np.float32))
+            if cfg.env_state_feature:
+                all_env_states.append(batch[OBS_ENV_STATE].float().cpu().numpy().astype(np.float32))
+            all_actions.append(batch[ACTION].float().cpu().numpy().astype(np.float32))
+            pad_t = batch.get("action_is_pad")
+            all_pads.append(pad_t.bool().cpu().numpy() if pad_t is not None else np.zeros((bsize, cfg.chunk_size), dtype=bool))
+            all_indices.append(g_idx.cpu().numpy().astype(np.int64) if g_idx is not None else np.arange(bsize, dtype=np.int64))
+
+    preloaded: Dict[str, Any] = {
+        "images": {k: np.concatenate(v, axis=0) for k, v in img_lists.items()},
+        "actions": np.concatenate(all_actions, axis=0),
+        "action_is_pad": np.concatenate(all_pads, axis=0),
+        "index": np.concatenate(all_indices, axis=0),
+    }
+    if all_states:
+        preloaded["state"] = np.concatenate(all_states, axis=0)
+    if all_env_states:
+        preloaded["env_state"] = np.concatenate(all_env_states, axis=0)
+
+    ram_mb = (
+        sum(arr.nbytes for arr in preloaded["images"].values())
+        + sum(arr.nbytes for k, arr in preloaded.items() if k != "images")
+    ) / (1024.0 * 1024.0)
+    elapsed = time.perf_counter() - t0
+    print(
+        f"[act preload_images] Preloaded {len(preloaded['actions'])} samples in {elapsed:.1f}s "
+        f"({len(preloaded['actions'])/elapsed:.1f} samples/s, {ram_mb:.1f} MB RAM)"
+    )
+    return preloaded
+
+
 def _export_act_checkpoint(
     export_dir: Path,
     tt_model: ACTTTML,
@@ -299,6 +376,8 @@ def train_act_ttml(cfg: ACTTrainConfig) -> Dict[str, Any]:
         raise ValueError(f"Global batch_size ({cfg.batch_size}) must be divisible by chips ({cfg.chips})")
     if cfg.grad_accum_steps < 1:
         raise ValueError(f"grad_accum_steps must be >= 1, got {cfg.grad_accum_steps}")
+    if cfg.train_backbone and cfg.cache_vision:
+        raise ValueError("--train_backbone cannot be combined with --cache_vision; use --preload_images instead")
 
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
@@ -344,8 +423,10 @@ def train_act_ttml(cfg: ACTTrainConfig) -> Dict[str, Any]:
         config=asdict(cfg),
     )
 
-    # Precompute ResNet18 cache BEFORE opening device mesh so PyTorch DataLoader workers fork cleanly!
+    # Precompute ResNet cache OR preload normalized images BEFORE opening device mesh
+    # so PyTorch DataLoader workers fork cleanly!
     cache_arrays: Optional[Dict[str, np.ndarray]] = None
+    preloaded_data: Optional[Dict[str, Any]] = None
     if cfg.cache_vision:
         cache_path = Path(cfg.cache_file) if cfg.cache_file else None
         if cache_path is not None and cache_path.is_file():
@@ -365,6 +446,15 @@ def train_act_ttml(cfg: ACTTrainConfig) -> Dict[str, Any]:
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
                 np.savez(cache_path, **cache_arrays)
                 print(f"[act cache_vision] Saved cache to {cache_path}")
+    elif cfg.preload_images:
+        preloaded_data = _preload_act_normalized_dataset(
+            pt_policy,
+            preprocessor,
+            dataset,
+            max_samples=cfg.max_cached_samples,
+            seed=cfg.seed,
+            num_workers=cfg.num_workers,
+        )
 
     ttml.open_device_mesh(ttml.Mesh((1, cfg.chips), ("tp", "dp")))
     try:
@@ -374,9 +464,12 @@ def train_act_ttml(cfg: ACTTrainConfig) -> Dict[str, Any]:
         loss_composer = (
             ttml.core.distributed.concat_mesh_to_tensor_composer(dev, 0) if cfg.chips > 1 else None
         )
+        grad_composer = (
+            ttnn.ConcatMeshToTensor(dev, dim=0) if cfg.chips > 1 else None
+        )
 
         loader_iter = None
-        if cache_arrays is None:
+        if cache_arrays is None and preloaded_data is None:
             loader = DataLoader(dataset, batch_size=cfg.batch_size, shuffle=True, drop_last=True, num_workers=0)
 
             def _inf():
@@ -390,6 +483,19 @@ def train_act_ttml(cfg: ACTTrainConfig) -> Dict[str, Any]:
         tt_model = ACTTTML(tt_cfg)
         tt_model.load_from_act_policy(pt_policy)
         tt_model.train()
+
+        backbone_opt: Optional[torch.optim.Optimizer] = None
+        backbone_params: List[torch.nn.Parameter] = []
+        if cfg.train_backbone and pt_policy.config.image_features:
+            pt_policy.model.backbone.train()
+            backbone_params = [p for p in pt_policy.model.backbone.parameters() if p.requires_grad]
+            backbone_opt = torch.optim.AdamW(
+                backbone_params,
+                lr=cfg.lr_backbone,
+                weight_decay=cfg.weight_decay,
+            )
+            n_bb = sum(p.numel() for p in backbone_params)
+            print(f"[act-train] Hybrid trainable host backbone ({cfg.vision_backbone}): {n_bb:,} params, lr_backbone={cfg.lr_backbone:.2e}")
 
         trainable = tt_model.trainable_parameters()
         n_trainable = sum(int(np.prod(t.shape())) for t in trainable.values())
@@ -408,6 +514,12 @@ def train_act_ttml(cfg: ACTTrainConfig) -> Dict[str, Any]:
         start_step = 0
         if cfg.resume_from:
             start_step = load_training_state(cfg.resume_from, trainable_params=trainable, optimizer=opt, rng=rng)
+            bb_state_path = Path(cfg.resume_from) / "backbone_state.pt"
+            if backbone_opt is not None and bb_state_path.is_file():
+                bb_st = torch.load(bb_state_path, weights_only=False)
+                pt_policy.model.backbone.load_state_dict(bb_st["backbone"])
+                backbone_opt.load_state_dict(bb_st["optimizer"])
+                print(f"[act-train] Restored trainable backbone + optimizer from {bb_state_path}")
 
         # Static constant tensors for cached fast path (reused across every step — zero host rebuild!)
         static_cam_pos = None
@@ -450,6 +562,12 @@ def train_act_ttml(cfg: ACTTrainConfig) -> Dict[str, Any]:
             t_wall0 = time.perf_counter()
             cur_lr = _cosine_lr(step, cfg.steps, cfg.lr, cfg.min_lr, cfg.warmup_steps)
             opt.set_lr(cur_lr)
+            if backbone_opt is not None:
+                bb_min_lr = cfg.lr_backbone * (cfg.min_lr / max(cfg.lr, 1e-12))
+                cur_bb_lr = _cosine_lr(step, cfg.steps, cfg.lr_backbone, bb_min_lr, cfg.warmup_steps)
+                for pg in backbone_opt.param_groups:
+                    pg["lr"] = cur_bb_lr
+                backbone_opt.zero_grad(set_to_none=True)
 
             opt.zero_grad()
             step_loss_sum = 0.0
@@ -502,6 +620,34 @@ def train_act_ttml(cfg: ACTTrainConfig) -> Dict[str, Any]:
                         "loss_mask": _upload_arr(loss_mask_np),
                         "valid_count_per_shard": valid_per_shard,
                     }
+                elif preloaded_data is not None:
+                    b_idx = rng.integers(0, len(preloaded_data["actions"]), size=cfg.batch_size)
+                    if rabc_weighter is not None:
+                        g_ids = torch.from_numpy(preloaded_data["index"][b_idx].copy())
+                        w_t, r_stats = rabc_weighter.compute_batch_weights({"index": g_ids})
+                        sample_weights_np = w_t.cpu().numpy()
+                        rabc_weight_sum += float(r_stats["mean_weight"]) * cfg.batch_size
+                        rabc_total_n += cfg.batch_size
+                    proc_batch: Dict[str, torch.Tensor] = {
+                        ACTION: torch.from_numpy(preloaded_data["actions"][b_idx].copy()),
+                        "action_is_pad": torch.from_numpy(preloaded_data["action_is_pad"][b_idx].copy()),
+                    }
+                    for k, arr in preloaded_data["images"].items():
+                        proc_batch[k] = torch.from_numpy(arr[b_idx].astype(np.float32, copy=True))
+                    if "state" in preloaded_data:
+                        proc_batch[OBS_STATE] = torch.from_numpy(preloaded_data["state"][b_idx].copy())
+                    if "env_state" in preloaded_data:
+                        proc_batch[OBS_ENV_STATE] = torch.from_numpy(preloaded_data["env_state"][b_idx].copy())
+                    eps_np = rng.standard_normal((cfg.batch_size, tt_cfg.latent_dim)).astype(np.float32)
+                    inputs = extract_act_inputs(
+                        pt_policy,
+                        proc_batch,
+                        latent_eps=eps_np,
+                        dp_mapper=dp_mapper,
+                        sample_weights=sample_weights_np,
+                        training=True,
+                        train_backbone=cfg.train_backbone,
+                    )
                 else:
                     raw_batch = next(loader_iter)
                     if rabc_weighter is not None:
@@ -518,6 +664,7 @@ def train_act_ttml(cfg: ACTTrainConfig) -> Dict[str, Any]:
                         dp_mapper=dp_mapper,
                         sample_weights=sample_weights_np,
                         training=True,
+                        train_backbone=cfg.train_backbone,
                     )
 
                 t_dev0 = time.perf_counter()
@@ -551,6 +698,13 @@ def train_act_ttml(cfg: ACTTrainConfig) -> Dict[str, Any]:
                     else ttml.ops.binary.mul(total_loss, 1.0 / float(cfg.grad_accum_steps))
                 )
                 loss_for_bwd.backward(False)
+                if backbone_opt is not None and inputs.get("pt_fmaps"):
+                    backward_act_backbone(
+                        inputs["cam_features"],
+                        inputs["pt_fmaps"],
+                        chips=cfg.chips,
+                        grad_composer=grad_composer,
+                    )
                 ttml.autograd.AutoContext.get_instance().reset_graph()
                 dev_dt_accum += time.perf_counter() - t_dev0
 
@@ -569,6 +723,10 @@ def train_act_ttml(cfg: ACTTrainConfig) -> Dict[str, Any]:
             if cfg.grad_clip_norm > 0:
                 ttml.core.clip_grad_norm(trainable, cfg.grad_clip_norm)
             opt.step()
+            if backbone_opt is not None:
+                if cfg.grad_clip_norm > 0:
+                    torch.nn.utils.clip_grad_norm_(backbone_params, cfg.grad_clip_norm)
+                backbone_opt.step()
             dev_dt = dev_dt_accum + (time.perf_counter() - t_opt0)
             wall_dt = time.perf_counter() - t_wall0
 
@@ -615,6 +773,11 @@ def train_act_ttml(cfg: ACTTrainConfig) -> Dict[str, Any]:
                 )
                 if cfg.save_checkpoint:
                     _export_act_checkpoint(ckpt_step_dir / "pretrained_model", tt_model, pt_policy, preprocessor, postprocessor)
+                if backbone_opt is not None:
+                    torch.save(
+                        {"backbone": pt_policy.model.backbone.state_dict(), "optimizer": backbone_opt.state_dict()},
+                        ckpt_step_dir / "backbone_state.pt",
+                    )
                 print(f"[act-train] Saved periodic checkpoint at step {step + 1} to {ckpt_step_dir}")
 
         total_wall = time.perf_counter() - t_train_start
@@ -643,6 +806,11 @@ def train_act_ttml(cfg: ACTTrainConfig) -> Dict[str, Any]:
                 rng=rng,
                 extra_meta={"model": "act", "final_loss": loss_history[-1] if loss_history else None},
             )
+            if backbone_opt is not None:
+                torch.save(
+                    {"backbone": pt_policy.model.backbone.state_dict(), "optimizer": backbone_opt.state_dict()},
+                    out_root / "backbone_state.pt",
+                )
             print(f"[act-train] Saved native LeRobot ACTPolicy checkpoint & resumable state to {out_root}")
 
         export_verified = False
@@ -720,6 +888,9 @@ def main() -> None:
     parser.add_argument("--vision_backbone", default="resnet18")
     parser.add_argument("--replace_final_stride_with_dilation", action="store_true")
     parser.add_argument("--temporal_ensemble_coeff", type=float, default=None)
+    parser.add_argument("--train_backbone", action="store_true", help="Jointly fine-tune ResNet backbone via hybrid host+Blackhole autograd")
+    parser.add_argument("--lr_backbone", type=float, default=5e-5)
+    parser.add_argument("--preload_images", action="store_true", help="Preload normalized images into RAM for fast live --train_backbone")
     parser.add_argument("--chips", type=int, choices=[1, 4], default=1)
     parser.add_argument("--cache_vision", action="store_true")
     parser.add_argument("--cache_file", type=str, default=None)
@@ -773,6 +944,9 @@ def main() -> None:
         vision_backbone=args.vision_backbone,
         replace_final_stride_with_dilation=args.replace_final_stride_with_dilation,
         temporal_ensemble_coeff=args.temporal_ensemble_coeff,
+        train_backbone=args.train_backbone,
+        lr_backbone=args.lr_backbone,
+        preload_images=args.preload_images,
         chips=args.chips,
         cache_vision=args.cache_vision,
         cache_file=args.cache_file,

@@ -17,7 +17,13 @@ from lerobot.configs.types import FeatureType, PolicyFeature
 from lerobot.policies.act.configuration_act import ACTConfig
 from lerobot.policies.act.modeling_act import ACTPolicy
 
-from tt_lerobot.models.act_ttml import ACTTTML, ACTTTMLConfig, act_total_loss, extract_act_inputs
+from tt_lerobot.models.act_ttml import (
+    ACTTTML,
+    ACTTTMLConfig,
+    act_total_loss,
+    backward_act_backbone,
+    extract_act_inputs,
+)
 
 
 def _pcc(a: np.ndarray, b: np.ndarray) -> float:
@@ -196,3 +202,94 @@ def test_act_full_forward_backward_parity_and_export():
     exp_pcc = _pcc(pt_eval, exp_eval)
     print(f"  exported PyTorch PCC = {exp_pcc:.6f}")
     assert exp_pcc > 0.9999
+
+
+@pytest.mark.tt
+def test_act_hybrid_backbone_gradient_parity():
+    """Verify exact gradient flow from Blackhole ACTTTML back into host PyTorch ResNet18 backbone."""
+    torch.manual_seed(7)
+    np.random.seed(7)
+
+    cfg = ACTConfig(
+        input_features={
+            "observation.state": PolicyFeature(type=FeatureType.STATE, shape=(2,)),
+            "observation.image": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 96, 96)),
+        },
+        output_features={"action": PolicyFeature(type=FeatureType.ACTION, shape=(2,))},
+        chunk_size=16,
+        n_action_steps=8,
+        dim_model=256,
+        n_heads=8,
+        dim_feedforward=1024,
+        n_encoder_layers=2,
+        n_decoder_layers=1,
+        n_vae_encoder_layers=2,
+        latent_dim=32,
+        use_vae=True,
+        dropout=0.0,
+        kl_weight=1.0,
+        pretrained_backbone_weights=None,
+        device="cpu",
+    )
+    pt_ref = ACTPolicy(cfg).float().train()
+    pt_hyb = ACTPolicy(cfg).float().train()
+    pt_hyb.load_state_dict(pt_ref.state_dict())
+
+    bsize = 4
+    batch = {
+        "observation.state": torch.randn(bsize, 2),
+        "observation.image": torch.randn(bsize, 3, 96, 96),
+        "action": torch.randn(bsize, cfg.chunk_size, 2),
+        "action_is_pad": torch.zeros(bsize, cfg.chunk_size, dtype=torch.bool),
+    }
+    eps_np = np.random.standard_normal((bsize, cfg.latent_dim)).astype(np.float32)
+    eps_pt = torch.from_numpy(eps_np)
+
+    orig_randn_like = torch.randn_like
+    torch.randn_like = lambda t, *a, **kw: eps_pt.to(dtype=t.dtype, device=t.device) if t.shape == eps_pt.shape else orig_randn_like(t, *a, **kw)
+    try:
+        pt_loss, _ = pt_ref.forward(dict(batch))
+        pt_loss.backward()
+    finally:
+        torch.randn_like = orig_randn_like
+
+    tt_model = ACTTTML(ACTTTMLConfig.from_act_policy(pt_hyb))
+    tt_model.load_from_act_policy(pt_hyb)
+    tt_model.train()
+
+    inputs = extract_act_inputs(pt_hyb, batch, latent_eps=eps_np, training=True, train_backbone=True)
+    actions_hat, mu, log_sigma_x2 = tt_model(
+        state=inputs["state"],
+        env_state=inputs["env_state"],
+        cam_features=inputs["cam_features"],
+        cam_pos_embed=inputs["cam_pos_embed"],
+        decoder_zeros=inputs["decoder_zeros"],
+        enc_mask=inputs["enc_mask"],
+        dec_self_mask=inputs["dec_self_mask"],
+        dec_cross_mask=inputs["dec_cross_mask"],
+        actions=inputs["actions"],
+        vae_mask=inputs["vae_mask"],
+        latent_eps=inputs["latent_eps"],
+        zero_latent=inputs["zero_latent"],
+    )
+    tt_total, _, _ = act_total_loss(
+        actions_hat,
+        inputs["actions"],
+        inputs["loss_mask"],
+        inputs["valid_count_per_shard"],
+        mu,
+        log_sigma_x2,
+        latent_dim=cfg.latent_dim,
+        kl_weight=cfg.kl_weight,
+    )
+    tt_total.backward(False)
+    backward_act_backbone(inputs["cam_features"], inputs["pt_fmaps"], chips=1)
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+
+    for pname in ("layer4.1.conv2.weight", "layer2.0.conv1.weight", "conv1.weight"):
+        ref_g = dict(pt_ref.model.backbone.named_parameters())[pname].grad.detach().numpy()
+        hyb_g = dict(pt_hyb.model.backbone.named_parameters())[pname].grad.detach().numpy()
+        score = _pcc(ref_g, hyb_g)
+        print(f"  hybrid backbone grad PCC [{pname:22s}] = {score:.6f}")
+        assert score > 0.998, f"Hybrid backbone grad PCC too low for {pname}: {score:.6f}"
+
