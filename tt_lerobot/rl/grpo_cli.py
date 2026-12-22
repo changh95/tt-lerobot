@@ -19,7 +19,7 @@ from typing import Callable, List, Optional
 
 import numpy as np
 
-from tt_lerobot.rl.grpo_vla import VLAGRPOConfig, run_act_pusht_grpo_posttraining
+from tt_lerobot.rl.grpo_vla import VLAGRPOConfig, run_flow_or_diffusion_grpo_posttraining
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TT_ENV_SCRIPT = REPO_ROOT / "scripts" / "tt_env.sh"
@@ -200,7 +200,7 @@ def main() -> None:
         reward_fn = rbm_client.score_rollout
 
     try:
-        res = run_act_pusht_grpo_posttraining(
+        res = run_flow_or_diffusion_grpo_posttraining(
             args.checkpoint_path,
             cfg,
             reward_fn=reward_fn,

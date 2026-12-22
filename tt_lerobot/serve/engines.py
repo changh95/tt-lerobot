@@ -746,6 +746,10 @@ def attach_tt_inference(
         policy.noise_predictor.forward = eng.dit_forward
         policy._tt_inference_engine = eng
         return eng
+    if policy_type == "gaussian_actor":
+        from tt_lerobot.rl.sac_ttml import attach_tt_gaussian_actor
+
+        return attach_tt_gaussian_actor(policy)
     if policy_type == "pi0":
         eng = TTPI0InferenceEngine(policy, use_tt_vision=use_tt_vision)
         policy.model.sample_actions = eng.sample_actions

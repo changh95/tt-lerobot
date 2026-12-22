@@ -375,3 +375,301 @@ def run_act_pusht_grpo_posttraining(
             for ve in suite.values():
                 ve.close()
         ttml.close_device_mesh()
+
+
+def run_flow_or_diffusion_grpo_posttraining(
+    checkpoint_path: str | Path,
+    cfg: VLAGRPOConfig,
+    *,
+    reward_fn: Optional[Callable[[List[np.ndarray], float], float]] = None,
+    output_dir: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Multi-policy Blackhole Flow-GRPO / Denoising-GRPO for ``diffusion``, ``smolvla``, ``pi0``, and ``pi05``.
+
+    Rolls out ``G`` stochastic trajectories per initial PushT seed on Blackhole, scores each
+    episode (sim reward or Blackhole ``Robometer-4B``), computes group-relative advantages
+    ``A_g``, and updates the Blackhole denoiser/VLA Action Expert via advantage-weighted
+    clipped velocity/noise likelihood ratio + KL anchor to the frozen SFT reference velocity.
+    """
+    import ttml
+    import ttnn
+    from lerobot.configs.policies import PreTrainedConfig
+    from lerobot.envs.factory import make_env, make_env_config
+    from lerobot.envs.utils import preprocess_observation
+    from lerobot.policies.factory import get_policy_class, make_pre_post_processors
+    from lerobot.scripts.lerobot_eval import prepare_canonical_observation
+    from lerobot.utils.constants import ACTION
+
+    from tt_lerobot.serve.engines import attach_tt_inference
+
+    os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+    rng = np.random.default_rng(cfg.seed)
+    torch.manual_seed(cfg.seed)
+
+    ckpt_str = str(checkpoint_path)
+    p_cfg = PreTrainedConfig.from_pretrained(ckpt_str)
+    p_cfg.device = "cpu"
+    ptype = str(p_cfg.type)
+    if ptype == "act":
+        return run_act_pusht_grpo_posttraining(checkpoint_path, cfg, reward_fn=reward_fn, output_dir=output_dir)
+    if ptype not in ("diffusion", "smolvla", "pi0", "pi05"):
+        raise ValueError(f"Unsupported policy type {ptype!r} for Blackhole GRPO")
+
+    pt_policy = get_policy_class(ptype).from_pretrained(ckpt_str, config=p_cfg).to("cpu").float().eval()
+    preprocessor, postprocessor = make_pre_post_processors(
+        policy_cfg=pt_policy.config,
+        pretrained_path=ckpt_str,
+        preprocessor_overrides={"device_processor": {"device": "cpu"}},
+    )
+
+    env_cfg = make_env_config("pusht", episode_length=cfg.max_episode_steps)
+    envs = make_env(env_cfg, n_envs=1, use_async_envs=False)
+    vec_env = next(iter(next(iter(envs.values())).values()))
+
+    ttml.open_device_mesh(ttml.Mesh((1, 1), ("tp", "dp")))
+    try:
+        # Build trainable Blackhole model + frozen SFT reference model for exact KL anchor
+        if ptype == "diffusion":
+            from tt_lerobot.models.diffusion_ttml import DiffusionTTMLConfig, DiffusionUnet1dTTML, extract_diffusion_inputs
+
+            tt_cfg = DiffusionTTMLConfig.from_diffusion_policy(pt_policy)
+            tt_model = DiffusionUnet1dTTML(tt_cfg)
+            ref_model = DiffusionUnet1dTTML(tt_cfg)
+            tt_model.load_from_diffusion_policy(pt_policy)
+            ref_model.load_from_diffusion_policy(pt_policy)
+            export_fn = lambda: tt_model.export_to_diffusion_policy(pt_policy)
+            chunk_len = int(pt_policy.config.horizon)
+            act_dim = int(pt_policy.config.action_feature.shape[0])
+        elif ptype == "smolvla":
+            from tt_lerobot.models.smolvla_ttml import SmolVLAFlowMatchingTTML, SmolVLATTMLConfig, extract_frozen_prefix_inputs
+
+            tt_cfg = SmolVLATTMLConfig.from_smolvla_policy(pt_policy)
+            tt_model = SmolVLAFlowMatchingTTML(tt_cfg)
+            ref_model = SmolVLAFlowMatchingTTML(tt_cfg)
+            tt_model.load_from_smolvla_policy(pt_policy)
+            ref_model.load_from_smolvla_policy(pt_policy)
+            export_fn = lambda: tt_model.export_to_smolvla_policy(pt_policy)
+            chunk_len = int(pt_policy.config.chunk_size)
+            act_dim = int(pt_policy.config.max_action_dim)
+        elif ptype == "pi0":
+            from tt_lerobot.models.pi0_ttml import PI0FlowMatchingTTML, PI0TTMLConfig, extract_pi0_inputs
+
+            tt_cfg = PI0TTMLConfig.from_pi0_policy(pt_policy, train_expert_only=True, include_vlm_layers=True)
+            tt_model = PI0FlowMatchingTTML(tt_cfg)
+            ref_model = PI0FlowMatchingTTML(tt_cfg)
+            tt_model.load_from_pi0_policy(pt_policy)
+            ref_model.load_from_pi0_policy(pt_policy)
+            export_fn = lambda: tt_model.export_to_pi0_policy(pt_policy)
+            chunk_len = int(pt_policy.config.chunk_size)
+            act_dim = int(pt_policy.config.max_action_dim)
+        else:
+            from tt_lerobot.models.pi05_ttml import PI05FlowMatchingTTML, PI05TTMLConfig, extract_pi05_inputs
+
+            tt_cfg = PI05TTMLConfig.from_pi05_policy(pt_policy, train_expert_only=True, include_vlm_layers=True)
+            tt_model = PI05FlowMatchingTTML(tt_cfg)
+            ref_model = PI05FlowMatchingTTML(tt_cfg)
+            tt_model.load_from_pi05_policy(pt_policy)
+            ref_model.load_from_pi05_policy(pt_policy)
+            export_fn = lambda: tt_model.export_to_pi05_policy(pt_policy)
+            chunk_len = int(pt_policy.config.chunk_size)
+            act_dim = int(pt_policy.config.max_action_dim)
+
+        tt_model.train()
+        ref_model.eval()
+        for p in ref_model.parameters().values():
+            p.set_requires_grad(False)
+
+        trainable = tt_model.trainable_parameters()
+        opt = ttml.optimizers.AdamW(
+            trainable,
+            ttml.optimizers.AdamWConfig.make(
+                lr=cfg.lr, beta1=0.9, beta2=0.999, epsilon=1e-8, weight_decay=0.0, stochastic_rounding=True
+            ),
+        )
+
+        # Attach Blackhole inference engine (updated from tt_model after each iteration!)
+        attach_tt_inference(pt_policy, engine="ttml", use_tt_vision=False)
+
+        def _forward_velocity(model, proc_batch_with_act, *, fixed_noise=None, fixed_t=None):
+            if ptype == "diffusion":
+                inp = extract_diffusion_inputs(pt_policy, proc_batch_with_act, eps=fixed_noise, timesteps=fixed_t, train_encoder=False)
+                pred = model(inp["noisy_actions"], inp["timestep_sin_emb"], inp["global_cond"])
+                return pred, inp["target"], inp["eps"], inp["timesteps"]
+            if ptype == "smolvla":
+                inp = extract_frozen_prefix_inputs(pt_policy, proc_batch_with_act, noise=fixed_noise, time=fixed_t)
+                pred = model(
+                    frozen_prefix_embs=inp["frozen_prefix_embs"], state=inp["state"],
+                    noisy_actions=inp["noisy_actions"], time_emb=inp["time_emb"],
+                    mask_joint=inp["mask_joint"], mask_prefix=inp["mask_prefix"], mask_cross=inp["mask_cross"],
+                    cos_joint=inp["cos_joint"], sin_joint=inp["sin_joint"],
+                    cos_prefix=inp["cos_prefix"], sin_prefix=inp["sin_prefix"],
+                    cos_exp_local=inp["cos_exp_local"], sin_exp_local=inp["sin_exp_local"],
+                    prefix_pad_tail=inp["prefix_pad_tail"],
+                )
+                return pred, inp["target_velocity"], inp["noise"], inp["time"]
+            if ptype == "pi0":
+                inp = extract_pi0_inputs(pt_policy, proc_batch_with_act, noise=fixed_noise, time=fixed_t)
+                pred = model(
+                    state=inp["state"], noisy_actions=inp["noisy_actions"],
+                    time_emb_expanded=inp["time_emb_expanded"],
+                    mask_suffix=inp["mask_suffix"], cos_exp=inp["cos_exp"], sin_exp=inp["sin_exp"],
+                    prefix_embs=inp["prefix_embs"], mask_prefix=inp["mask_prefix"],
+                    cos_prefix=inp["cos_prefix"], sin_prefix=inp["sin_prefix"],
+                )
+                return pred, inp["target_velocity"], fixed_noise, fixed_t
+            inp = extract_pi05_inputs(pt_policy, proc_batch_with_act, noise=fixed_noise, time=fixed_t)
+            pred = model(
+                noisy_actions=inp["noisy_actions"], time_emb_sin=inp["time_emb_sin"],
+                mask_action=inp["mask_action"], cos_exp=inp["cos_exp"], sin_exp=inp["sin_exp"],
+                prefix_embs=inp["prefix_embs"], mask_prefix=inp["mask_prefix"],
+                cos_prefix=inp["cos_prefix"], sin_prefix=inp["sin_prefix"],
+            )
+            return pred, inp["target_velocity"], inp["noise"], inp["time"]
+
+        prep_obs = (
+            prepare_canonical_observation
+            if vec_env.metadata.get("canonical_observations", False)
+            else preprocess_observation
+        )
+        iter_logs: List[Dict[str, Any]] = []
+        t_start = time.perf_counter()
+
+        for it in range(cfg.num_iterations):
+            group_seed = int(cfg.seed + it * 100)
+            group_rewards: List[float] = []
+            # Each transition stores: (proc_obs_with_executed_chunk, v_old_np, v_ref_np, target_u_np, noise_t, time_t, group_idx)
+            transitions: List[Tuple[Dict[str, torch.Tensor], np.ndarray, np.ndarray, np.ndarray, Any, Any, int]] = []
+
+            for g in range(cfg.group_size):
+                pt_policy.reset()
+                raw_obs, _ = vec_env.reset(seed=[group_seed])
+                frames: List[np.ndarray] = []
+                max_r = 0.0
+                steps = 0
+                obs_hist: List[Dict[str, torch.Tensor]] = []
+                while steps < cfg.max_episode_steps:
+                    obs_t = prep_obs(raw_obs)
+                    if "pixels" in raw_obs:
+                        frames.append(np.asarray(raw_obs["pixels"][0]))
+                    elif "observation.image" in raw_obs:
+                        frames.append(np.asarray(raw_obs["observation.image"][0]))
+                    if ptype in ("smolvla", "pi0", "pi05") and "task" not in obs_t:
+                        obs_t["task"] = ["Push the T-shaped block onto the target outline"]
+                    proc_obs = preprocessor(obs_t)
+                    obs_hist.append(proc_obs)
+
+                    with torch.no_grad():
+                        if ptype == "diffusion":
+                            from lerobot.utils.constants import OBS_IMAGES
+
+                            n_obs = int(pt_policy.config.n_obs_steps)
+                            win = obs_hist[-n_obs:]
+                            while len(win) < n_obs:
+                                win = [win[0]] + win
+                            seq_obs = {k: torch.stack([w[k] for w in win], dim=1) for k in win[0] if torch.is_tensor(win[0][k])}
+                            if pt_policy.config.image_features and OBS_IMAGES not in seq_obs:
+                                seq_obs[OBS_IMAGES] = torch.stack([seq_obs[k] for k in pt_policy.config.image_features], dim=-4)
+                            chunk_t = pt_policy.diffusion.generate_actions(seq_obs)
+                            rec_obs = dict(seq_obs)
+                        else:
+                            chunk_t = pt_policy.predict_action_chunk(dict(proc_obs))
+                            rec_obs = dict(proc_obs)
+
+                    chunk_np = chunk_t.float().cpu().numpy()  # [1, T_out, A]
+                    if chunk_np.shape[1] < chunk_len:
+                        pad = np.repeat(chunk_np[:, -1:, :], chunk_len - chunk_np.shape[1], axis=1)
+                        chunk_np = np.concatenate([chunk_np, pad], axis=1)
+                    else:
+                        chunk_np = chunk_np[:, :chunk_len, :]
+
+                    eps = rng.normal(0.0, cfg.action_std, size=chunk_np.shape).astype(np.float32)
+                    exec_chunk = chunk_np + eps  # [1, chunk_len, A_env]
+                    rec_obs[ACTION] = torch.from_numpy(exec_chunk.copy())
+
+                    # Snapshot v_old & v_ref at a sampled flow/diffusion timestep for exact Flow-GRPO ratio
+                    with ttml.common.utils.no_grad():
+                        v_old_tt, tgt_tt, n_s, t_s = _forward_velocity(tt_model, rec_obs)
+                        v_ref_tt, _, _, _ = _forward_velocity(ref_model, rec_obs, fixed_noise=n_s, fixed_t=t_s)
+                    v_old_np = v_old_tt.to_numpy(ttnn.DataType.FLOAT32)[0, 0]
+                    v_ref_np = v_ref_tt.to_numpy(ttnn.DataType.FLOAT32)[0, 0]
+                    tgt_np = tgt_tt.to_numpy(ttnn.DataType.FLOAT32)[0, 0]
+                    transitions.append((rec_obs, v_old_np, v_ref_np, tgt_np, n_s, t_s, g))
+
+                    for k in range(min(cfg.n_action_steps, exec_chunk.shape[1])):
+                        if steps >= cfg.max_episode_steps:
+                            break
+                        a_env = postprocessor(torch.from_numpy(exec_chunk[:, k, :])).cpu().numpy()
+                        raw_obs, rew, term, trunc, _ = vec_env.step(a_env)
+                        max_r = max(max_r, float(rew[0]))
+                        steps += 1
+                        if bool(term[0]) or bool(trunc[0]):
+                            steps = cfg.max_episode_steps
+                            break
+
+                ep_r = float(reward_fn(frames, max_r)) if reward_fn is not None else max_r
+                group_rewards.append(ep_r)
+
+            group_adv = compute_group_advantages(np.asarray(group_rewards, dtype=np.float32))
+            pg_losses, kl_losses = [], []
+            n_trans = len(transitions)
+
+            for _ep in range(cfg.update_epochs):
+                perm = rng.permutation(n_trans)
+                for idx in perm:
+                    rec_obs, v_old_np, v_ref_np, tgt_np, n_s, t_s, g_i = transitions[int(idx)]
+                    opt.zero_grad()
+                    v_theta, _, _, _ = _forward_velocity(tt_model, rec_obs, fixed_noise=n_s, fixed_t=t_s)
+                    loss, pg_v, kl_v = grpo_action_chunk_loss_ttml(
+                        v_theta,
+                        ttml.autograd.Tensor.from_numpy(tgt_np[None, None, :, :], ttnn.Layout.TILE, ttnn.DataType.BFLOAT16),
+                        ttml.autograd.Tensor.from_numpy(v_old_np[None, None, :, :], ttnn.Layout.TILE, ttnn.DataType.BFLOAT16),
+                        ttml.autograd.Tensor.from_numpy(v_ref_np[None, None, :, :], ttnn.Layout.TILE, ttnn.DataType.BFLOAT16),
+                        ttml.autograd.Tensor.from_numpy(np.array([[[[float(group_adv[g_i])]]]], dtype=np.float32), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16),
+                        action_std=cfg.action_std,
+                        clip_eps=cfg.clip_eps,
+                        kl_beta=cfg.kl_beta,
+                    )
+                    loss.backward(False)
+                    ttml.autograd.AutoContext.get_instance().reset_graph()
+                    if cfg.grad_clip_norm > 0:
+                        ttml.core.clip_grad_norm(trainable, cfg.grad_clip_norm)
+                    opt.step()
+                    pg_losses.append(pg_v)
+                    kl_losses.append(kl_v)
+
+            # Sync updated weights back into inference policy for next iteration
+            export_fn()
+            attach_tt_inference(pt_policy, engine="ttml", use_tt_vision=False)
+
+            iter_info = {
+                "iter": it + 1,
+                "policy_type": ptype,
+                "mean_reward": float(np.mean(group_rewards)),
+                "max_reward": float(np.max(group_rewards)),
+                "group_rewards": [round(r, 4) for r in group_rewards],
+                "pg_loss": float(np.mean(pg_losses)) if pg_losses else 0.0,
+                "kl_loss": float(np.mean(kl_losses)) if kl_losses else 0.0,
+                "n_transitions": n_trans,
+            }
+            iter_logs.append(iter_info)
+            print(f"[flow-grpo/{ptype} iter {it+1}/{cfg.num_iterations}] {iter_info}")
+
+        if output_dir is not None:
+            out_p = Path(output_dir) / "pretrained_model"
+            out_p.mkdir(parents=True, exist_ok=True)
+            export_fn()
+            pt_policy.save_pretrained(out_p)
+            preprocessor.save_pretrained(out_p)
+            postprocessor.save_pretrained(out_p)
+
+        return {
+            "policy_type": ptype,
+            "iterations": iter_logs,
+            "total_wall_s": time.perf_counter() - t_start,
+            "output_dir": str(output_dir) if output_dir else None,
+        }
+    finally:
+        for suite in envs.values():
+            for ve in suite.values():
+                ve.close()
+        ttml.close_device_mesh()
