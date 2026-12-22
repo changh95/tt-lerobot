@@ -4,18 +4,29 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tt-lerobot"
-version = "0.1.0"
-description = "Tenstorrent Blackhole training and serving backend for Hugging Face LeRobot (tt-train / ttnn)"
+version = "0.2.0"
+description = "Tenstorrent Blackhole training, serving, planning, reward-scoring, and eval backend for Hugging Face LeRobot (tt-train / ttnn)"
 requires-python = ">=3.12"
 license = "Apache-2.0"
-dependencies = []
+dependencies = [
+    "numpy>=2.0",
+    "safetensors>=0.4",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+serve = ["eclipse-zenoh>=1.0", "msgpack>=1.0", "fastapi>=0.110", "uvicorn>=0.27"]
+eval = ["gym-pusht>=0.1.5", "imageio>=2.34", "imageio-ffmpeg>=0.5"]
+dev = ["pytest>=8.0"]
 
 [project.scripts]
 tt-lerobot-train = "tt_lerobot.train.smolvla_trainer:main"
 tt-lerobot-train-smolvla = "tt_lerobot.train.smolvla_trainer:main"
 tt-lerobot-train-pi05 = "tt_lerobot.train.pi05_trainer:main"
 tt-lerobot-train-act = "tt_lerobot.train.act_trainer:main"
+tt-lerobot-train-diffusion = "tt_lerobot.train.diffusion_trainer:main"
 tt-lerobot-policy-server = "tt_lerobot.serve.policy_server:main"
+tt-lerobot-cluster = "tt_lerobot.serve.cluster:main"
 tt-lerobot-vlm-server = "tt_lerobot.vlm.openai_server:main"
 tt-lerobot-score = "tt_lerobot.rewards.score_cli:main"
 tt-lerobot-eval = "tt_lerobot.eval.eval_cli:main"

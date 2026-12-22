@@ -1,0 +1,126 @@
+"""Pure-CPU unit tests (zero Blackhole hardware required).
+
+Run in CI or on CPU-only hosts:
+  pytest -m "not tt" -v
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from tt_lerobot.serve.cluster import ClusterWorkerSpec, TTClusterOrchestrator, load_cluster_config
+from tt_lerobot.serve.tt_pi05_adapter import TTPI05MegakernelAdapter, resolve_effective_engine
+from tt_lerobot.train.train_utils import MetricsLogger, apply_sample_weights_to_loss_mask
+
+
+def test_cluster_yaml_loads_and_validates_duplicate_chips(tmp_path: Path):
+    cfg_path = Path(__file__).resolve().parents[1] / "examples" / "remote_inference" / "quietbox2_4chip_cluster.yaml"
+    workers = load_cluster_config(cfg_path)
+    assert len(workers) == 4
+    assert {w.chip for w in workers} == {0, 1, 2, 3}
+
+    # Duplicate chip assignment must be rejected immediately
+    dup = [
+        ClusterWorkerSpec(name="a", chip=0, kind="policy_server", port=7000, config_path="x.yaml"),
+        ClusterWorkerSpec(name="b", chip=0, kind="vlm_server", port=8000),
+    ]
+    with pytest.raises(ValueError, match="Duplicate Blackhole chip"):
+        TTClusterOrchestrator(dup, log_dir=tmp_path)
+
+
+def test_metrics_logger_writes_valid_jsonl(tmp_path: Path):
+    p = tmp_path / "sub" / "metrics.jsonl"
+    ml = MetricsLogger(jsonl_path=p)
+    ml.log(1, {"loss": 0.5, "lr": 1e-4})
+    ml.log(2, {"loss": 0.4, "lr": 9e-5})
+    ml.close()
+    rows = [json.loads(line) for line in p.read_text().splitlines() if line.strip()]
+    assert len(rows) == 2
+    assert rows[0]["step"] == 1 and rows[1]["loss"] == 0.4
+
+
+def test_rabc_weighting_dp_invariance():
+    rng = np.random.default_rng(0)
+    mask = np.ones((8, 1, 16, 6), dtype=np.float32)
+    mask[0, 0, -4:, :] = 0.0
+    w = np.array([0.0, 0.5, 1.0, 1.5, 1.0, 0.0, 2.0, 2.0], dtype=np.float32)
+    sq = rng.uniform(0.0, 2.0, size=mask.shape).astype(np.float32)
+    expected = float((((sq * mask).sum((1, 2, 3)) / mask.sum((1, 2, 3))) * w).mean())
+    for dp in (1, 2, 4):
+        wm, vc = apply_sample_weights_to_loss_mask(mask, w, dp_size=dp)
+        bs = 8 // dp
+        got = float(np.mean([(sq[i * bs : (i + 1) * bs] * wm[i * bs : (i + 1) * bs]).sum() / vc for i in range(dp)]))
+        assert abs(got - expected) < 1e-5
+
+
+def test_megakernel_adapter_rtc_fallback_routing():
+    """Verify TTPI05MegakernelAdapter routes chunk -> megakernel and rtc_trained -> fallback cleanly."""
+    calls: list[str] = []
+
+    class _FakeMK:
+        supports_rtc_trained = False
+
+        def sample_actions(self, images, img_masks, tokens, masks, noise=None, **kw):
+            calls.append("megakernel")
+            return torch.ones((1, 50, 32), dtype=torch.float32) * 2.0
+
+    class _FakeFallback:
+        def sample_actions(self, images, img_masks, tokens, masks, noise=None, **kw):
+            calls.append("fallback_rtc")
+            return torch.ones((1, 50, 32), dtype=torch.float32) * 5.0
+
+    rtc_on = {"enabled": False}
+    fake_policy = SimpleNamespace(
+        config=SimpleNamespace(
+            chunk_size=50,
+            max_action_dim=32,
+            num_inference_steps=10,
+            rtc_training_max_delay=8,
+            pretrained_path=None,
+        ),
+        model=SimpleNamespace(
+            _rtc_enabled=lambda: rtc_on["enabled"],
+            rtc_processor=SimpleNamespace(rtc_config=SimpleNamespace(mode="trained")),
+            sample_noise=lambda shape, dev: torch.zeros(shape, device=dev),
+        ),
+    )
+
+    adapter = TTPI05MegakernelAdapter(fake_policy, backend=_FakeMK(), fallback_engine=_FakeFallback())
+    imgs = [torch.zeros(1, 3, 224, 224)]
+    imasks = [torch.ones(1, dtype=torch.bool)]
+    toks = torch.ones(1, 16, dtype=torch.long)
+    tmask = torch.ones(1, 16, dtype=torch.bool)
+
+    out_chunk = adapter.sample_actions(imgs, imasks, toks, tmask)
+    assert calls == ["megakernel"] and float(out_chunk.mean()) == pytest.approx(2.0)
+
+    rtc_on["enabled"] = True
+    out_rtc = adapter.sample_actions(imgs, imasks, toks, tmask, inference_delay=2)
+    assert calls == ["megakernel", "fallback_rtc"] and float(out_rtc.mean()) == pytest.approx(5.0)
+
+
+def test_resolve_effective_engine_auto_and_rtc_failfast():
+    # auto picks megakernel for pi05 chunk-only (when tt-pi-0.5 is present), ttml for rtc_trained / others
+    assert resolve_effective_engine("smolvla", "auto") == "ttml"
+    assert resolve_effective_engine("act", "auto") == "ttml"
+    assert resolve_effective_engine("pi05", "auto", rtc_trained=True) == "ttml"
+    assert resolve_effective_engine("pi05", "auto", rtc_trained=False, backend_spec="dummy:Class") == "megakernel"
+
+    # Explicit megakernel + rtc_trained without fallback or custom backend fails fast with actionable message
+    with pytest.raises(ValueError, match="TT_LEROBOT_ENGINE='ttml'"):
+        resolve_effective_engine("pi05", "megakernel", rtc_trained=True)
+
+    # Explicit megakernel for non-pi05 policy fails fast
+    with pytest.raises(ValueError, match="only supports policy type 'pi05'"):
+        resolve_effective_engine("smolvla", "megakernel")
+
+    # Explicit megakernel + rtc_trained WITH fallback succeeds
+    assert resolve_effective_engine("pi05", "megakernel", rtc_trained=True, has_fallback=True) == "megakernel"
+

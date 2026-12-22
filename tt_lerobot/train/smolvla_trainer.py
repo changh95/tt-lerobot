@@ -53,8 +53,10 @@ from tt_lerobot.ops.rope import build_hf_rope_cos_sin
 from tt_lerobot.train.train_utils import (
     MetricsLogger,
     apply_sample_weights_to_loss_mask,
+    build_lerobot_dataset,
     build_rabc_weighter,
     load_training_state,
+    make_infinite_dataloader,
     save_training_state,
 )
 
@@ -77,6 +79,7 @@ class SmolVLATrainConfig:
     lora_rank: int = 0  # 0 = train_expert_only; >0 = VLM LoRA + Expert
     lora_alpha: float = 16.0
     chips: int = 1  # 1 or 4 (P300_X2 1x4 ring DDP)
+    streaming: bool = False  # Zero-download StreamingLeRobotDataset
     cache_vision: bool = False
     cache_file: Optional[str] = None
     max_cached_samples: int = 256
@@ -384,15 +387,20 @@ def train_smolvla_ttml(cfg: SmolVLATrainConfig) -> Dict[str, Any]:
     chunk_size = pt_policy.config.chunk_size
     delta_timestamps = {ACTION: [i / fps for i in range(chunk_size)]}
 
-    dataset = LeRobotDataset(
+    if cfg.streaming and cfg.cache_vision:
+        raise ValueError("--streaming cannot be combined with --cache_vision")
+    dataset = build_lerobot_dataset(
         cfg.dataset_repo_id,
         root=cfg.dataset_root,
         episodes=cfg.episodes,
         delta_timestamps=delta_timestamps,
+        streaming=cfg.streaming,
+        seed=cfg.seed,
     )
     eff_bs = cfg.batch_size * cfg.grad_accum_steps
+    frames_lbl = "streaming" if cfg.streaming else str(len(dataset))
     print(
-        f"[train] dataset={cfg.dataset_repo_id} frames={len(dataset)} episodes={cfg.episodes or 'all'} "
+        f"[train] dataset={cfg.dataset_repo_id} frames={frames_lbl} episodes={cfg.episodes or 'all'} "
         f"chips={cfg.chips} micro_bs={cfg.batch_size} grad_accum={cfg.grad_accum_steps} eff_bs={eff_bs} "
         f"lora_rank={cfg.lora_rank}"
     )
@@ -465,20 +473,12 @@ def train_smolvla_ttml(cfg: SmolVLATrainConfig) -> Dict[str, Any]:
                 vwe = pt_policy.model.vlm_with_expert
                 orig_embed_image = vwe.embed_image
                 vwe.embed_image = lambda _img, _tv=online_tt_vision: _tv(_img)
-            loader = DataLoader(
+            loader_iter = make_infinite_dataloader(
                 dataset,
-                batch_size=cfg.batch_size,
-                shuffle=True,
-                drop_last=True,
+                cfg.batch_size,
+                streaming=cfg.streaming,
                 num_workers=cfg.num_workers,
             )
-
-            def _infinite_loader():
-                while True:
-                    for b in loader:
-                        yield b
-
-            loader_iter = _infinite_loader()
 
         tt_cfg = SmolVLATTMLConfig.from_smolvla_policy(pt_policy)
         tt_model = SmolVLAFlowMatchingTTML(tt_cfg)
@@ -699,7 +699,7 @@ def train_smolvla_ttml(cfg: SmolVLATrainConfig) -> Dict[str, Any]:
         if cfg.save_checkpoint and cfg.verify_export:
             reloaded = SmolVLAPolicy.from_pretrained(export_dir)
             reloaded.eval()
-            sample0 = dataset[0]
+            sample0 = next(iter(dataset)) if cfg.streaming else dataset[0]
             raw0 = torch.utils.data.default_collate([sample0])
             proc0 = preprocessor(raw0)
             with torch.no_grad():
@@ -762,6 +762,7 @@ def main() -> None:
     parser.add_argument("--lora_rank", type=int, default=0)
     parser.add_argument("--lora_alpha", type=float, default=16.0)
     parser.add_argument("--chips", type=int, choices=[1, 4], default=1)
+    parser.add_argument("--streaming", action="store_true", help="Stream dataset via StreamingLeRobotDataset")
     parser.add_argument("--cache_vision", action="store_true")
     parser.add_argument("--cache_file", type=str, default=None)
     parser.add_argument("--max_cached_samples", type=int, default=256)
@@ -803,6 +804,7 @@ def main() -> None:
         lora_rank=args.lora_rank,
         lora_alpha=args.lora_alpha,
         chips=args.chips,
+        streaming=args.streaming,
         cache_vision=args.cache_vision,
         cache_file=args.cache_file,
         max_cached_samples=args.max_cached_samples,

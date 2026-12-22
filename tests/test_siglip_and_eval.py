@@ -33,6 +33,8 @@ import numpy as np
 import pytest
 import torch
 
+pytestmark = pytest.mark.tt
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SMOLVLA_PUSHT_CKPT = REPO_ROOT / "outputs" / "smolvla_pusht_4chip" / "pretrained_model"
 PI05_RTC_CKPT = REPO_ROOT / "outputs" / "pi05_so101_4chip_lora_rtc" / "pretrained_model"

@@ -51,8 +51,10 @@ from tt_lerobot.ops.attention import make_attention_mask_tensor
 from tt_lerobot.train.train_utils import (
     MetricsLogger,
     apply_sample_weights_to_loss_mask,
+    build_lerobot_dataset,
     build_rabc_weighter,
     load_training_state,
+    make_infinite_dataloader,
     save_training_state,
 )
 
@@ -94,6 +96,7 @@ class ACTTrainConfig:
     preload_images: bool = False
     # Hardware & data
     chips: int = 1
+    streaming: bool = False
     cache_vision: bool = False
     cache_file: Optional[str] = None
     max_cached_samples: int = 0  # 0 = cache ENTIRE dataset!
@@ -389,15 +392,20 @@ def train_act_ttml(cfg: ACTTrainConfig) -> Dict[str, Any]:
     chunk_size = pt_policy.config.chunk_size
     delta_timestamps = {ACTION: [i / fps for i in range(chunk_size)]}
 
-    dataset = LeRobotDataset(
+    if cfg.streaming and (cfg.cache_vision or cfg.preload_images):
+        raise ValueError("--streaming cannot be combined with --cache_vision or --preload_images")
+    dataset = build_lerobot_dataset(
         cfg.dataset_repo_id,
         root=cfg.dataset_root,
         episodes=cfg.episodes,
         delta_timestamps=delta_timestamps,
+        streaming=cfg.streaming,
+        seed=cfg.seed,
     )
     eff_bs = cfg.batch_size * cfg.grad_accum_steps
+    frames_lbl = "streaming" if cfg.streaming else str(len(dataset))
     print(
-        f"[act-train] dataset={cfg.dataset_repo_id} frames={len(dataset)} episodes={cfg.episodes or 'all'} "
+        f"[act-train] dataset={cfg.dataset_repo_id} frames={frames_lbl} episodes={cfg.episodes or 'all'} "
         f"chips={cfg.chips} micro_bs={cfg.batch_size} grad_accum={cfg.grad_accum_steps} eff_bs={eff_bs} "
         f"chunk={chunk_size} n_act={pt_policy.config.n_action_steps} dilation={cfg.replace_final_stride_with_dilation}"
     )
@@ -470,14 +478,12 @@ def train_act_ttml(cfg: ACTTrainConfig) -> Dict[str, Any]:
 
         loader_iter = None
         if cache_arrays is None and preloaded_data is None:
-            loader = DataLoader(dataset, batch_size=cfg.batch_size, shuffle=True, drop_last=True, num_workers=0)
-
-            def _inf():
-                while True:
-                    for b in loader:
-                        yield b
-
-            loader_iter = _inf()
+            loader_iter = make_infinite_dataloader(
+                dataset,
+                cfg.batch_size,
+                streaming=cfg.streaming,
+                num_workers=0,
+            )
 
         tt_cfg = ACTTTMLConfig.from_act_policy(pt_policy)
         tt_model = ACTTTML(tt_cfg)
@@ -817,7 +823,8 @@ def train_act_ttml(cfg: ACTTrainConfig) -> Dict[str, Any]:
         if cfg.save_checkpoint and cfg.verify_export:
             reloaded = ACTPolicy.from_pretrained(export_dir)
             reloaded.eval()
-            raw0 = torch.utils.data.default_collate([dataset[0]])
+            sample0 = next(iter(dataset)) if cfg.streaming else dataset[0]
+            raw0 = torch.utils.data.default_collate([sample0])
             proc0 = preprocessor(raw0)
             with torch.no_grad():
                 act_pred = reloaded.select_action(proc0)
@@ -892,6 +899,7 @@ def main() -> None:
     parser.add_argument("--lr_backbone", type=float, default=5e-5)
     parser.add_argument("--preload_images", action="store_true", help="Preload normalized images into RAM for fast live --train_backbone")
     parser.add_argument("--chips", type=int, choices=[1, 4], default=1)
+    parser.add_argument("--streaming", action="store_true", help="Stream dataset via StreamingLeRobotDataset")
     parser.add_argument("--cache_vision", action="store_true")
     parser.add_argument("--cache_file", type=str, default=None)
     parser.add_argument("--max_cached_samples", type=int, default=0)
@@ -948,6 +956,7 @@ def main() -> None:
         lr_backbone=args.lr_backbone,
         preload_images=args.preload_images,
         chips=args.chips,
+        streaming=args.streaming,
         cache_vision=args.cache_vision,
         cache_file=args.cache_file,
         max_cached_samples=args.max_cached_samples,

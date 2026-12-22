@@ -18,8 +18,6 @@ from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 import torch
-import ttml
-import ttnn
 from safetensors.numpy import load_file as st_load_numpy
 from safetensors.numpy import save_file as st_save_numpy
 
@@ -115,8 +113,10 @@ def apply_sample_weights_to_loss_mask(
 # ---------------------------------------------------------------------------
 
 
-def _read_replicated_param(tensor: ttml.autograd.Tensor, chips: int, composer: Any = None) -> np.ndarray:
+def _read_replicated_param(tensor: Any, chips: int, composer: Any = None) -> np.ndarray:
     """Read shard 0 of a replicated ``ttml.autograd.Tensor`` as contiguous float32 numpy array."""
+    import ttnn
+
     if chips > 1 and composer is not None:
         full = tensor.to_numpy(ttnn.DataType.FLOAT32, composer=composer)
         chunk = full.shape[0] // chips
@@ -124,8 +124,11 @@ def _read_replicated_param(tensor: ttml.autograd.Tensor, chips: int, composer: A
     return np.array(tensor.to_numpy(ttnn.DataType.FLOAT32), dtype=np.float32, copy=True, order="C")
 
 
-def _write_replicated_param(tensor: ttml.autograd.Tensor, arr: np.ndarray) -> None:
+def _write_replicated_param(tensor: Any, arr: np.ndarray) -> None:
     """Upload a contiguous numpy array to a replicated ``ttml.autograd.Tensor`` (1 or 4 chips)."""
+    import ttml
+    import ttnn
+
     uploaded = ttml.autograd.Tensor.from_numpy(
         np.array(arr, dtype=np.float32, copy=True, order="C"),
         ttnn.Layout.TILE,
@@ -138,13 +141,15 @@ def save_training_state(
     ckpt_dir: str | Path,
     *,
     step: int,
-    trainable_params: Dict[str, ttml.autograd.Tensor],
+    trainable_params: Dict[str, Any],
     optimizer: Any,
     chips: int,
     rng: np.random.Generator,
     extra_meta: Optional[Dict[str, Any]] = None,
 ) -> Path:
     """Save trainable weights, ``ttml`` AdamW moments/step counter, and RNG state for exact resume."""
+    import ttml
+
     out = Path(ckpt_dir)
     out.mkdir(parents=True, exist_ok=True)
     dev = ttml.autograd.AutoContext.get_instance().get_device()
@@ -178,7 +183,7 @@ def save_training_state(
 def load_training_state(
     ckpt_dir: str | Path,
     *,
-    trainable_params: Dict[str, ttml.autograd.Tensor],
+    trainable_params: Dict[str, Any],
     optimizer: Any,
     rng: np.random.Generator,
 ) -> int:
@@ -316,3 +321,68 @@ class MetricsLogger:
             except Exception:
                 pass
             self._wandb = None
+
+
+# ---------------------------------------------------------------------------
+# 4. Unified LeRobotDataset / StreamingLeRobotDataset loader (Track 2C)
+# ---------------------------------------------------------------------------
+
+
+def build_lerobot_dataset(
+    repo_id: str,
+    *,
+    root: Optional[str] = None,
+    episodes: Optional[list[int]] = None,
+    delta_timestamps: Optional[Dict[str, list[float]]] = None,
+    streaming: bool = False,
+    buffer_size: int = 1000,
+    seed: int = 42,
+) -> Any:
+    """Instantiate either ``LeRobotDataset`` (local/cached) or ``StreamingLeRobotDataset`` (zero-download)."""
+    if streaming:
+        from lerobot.datasets.streaming_dataset import StreamingLeRobotDataset
+
+        return StreamingLeRobotDataset(
+            repo_id,
+            root=root,
+            episodes=episodes,
+            delta_timestamps=delta_timestamps,
+            shuffle=True,
+            buffer_size=buffer_size,
+            seed=seed,
+        )
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+    return LeRobotDataset(
+        repo_id,
+        root=root,
+        episodes=episodes,
+        delta_timestamps=delta_timestamps,
+    )
+
+
+def make_infinite_dataloader(
+    dataset: Any,
+    batch_size: int,
+    *,
+    streaming: bool = False,
+    num_workers: int = 0,
+):
+    """Create an infinite batch generator compatible with both map-style and streaming IterableDatasets."""
+    from torch.utils.data import DataLoader
+
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=not streaming,
+        drop_last=True,
+        num_workers=0 if streaming else num_workers,
+    )
+
+    def _gen():
+        while True:
+            for batch in loader:
+                yield batch
+
+    return _gen()
+
