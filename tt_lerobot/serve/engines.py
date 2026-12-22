@@ -12,7 +12,7 @@ Because the policy instance remains a genuine ``PreTrainedPolicy`` with its unmo
 from __future__ import annotations
 
 import math
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -553,6 +553,82 @@ class TTDiffusionInferenceEngine:
         return torch.from_numpy(np.array(out_np, dtype=np.float32, copy=True)).to(device=x.device, dtype=x.dtype)
 
 
+class TTVQBeTInferenceEngine:
+    """Blackhole ``ttml`` causal GPT engine for unmodified ``VQBeTPolicy``."""
+
+    def __init__(self, pt_policy) -> None:
+        from tt_lerobot.models.vqbet_ttml import VQBeTTTML, VQBeTTTMLConfig
+
+        self.pt_policy = pt_policy
+        self.tt_cfg = VQBeTTTMLConfig.from_vqbet_policy(pt_policy)
+        self.tt_model = VQBeTTTML(self.tt_cfg)
+        self.tt_model.load_from_vqbet_policy(pt_policy)
+        self.tt_model.eval()
+        self._mask_cache: Dict[Tuple[int, int], ttml.autograd.Tensor] = {}
+
+    @torch.no_grad()
+    def gpt_forward(self, input_tokens: torch.Tensor, targets: Optional[torch.Tensor] = None) -> torch.Tensor:
+        bsize, seq_len, _ = input_tokens.shape
+        key = (int(bsize), int(seq_len))
+        if key not in self._mask_cache:
+            causal = np.broadcast_to(np.tril(np.ones((seq_len, seq_len), dtype=bool))[None, :, :], (bsize, seq_len, seq_len)).copy()
+            self._mask_cache[key] = make_attention_mask_tensor(causal)
+        inp_np = input_tokens.detach().float().cpu().numpy().astype(np.float32)
+        with ttml.common.utils.no_grad():
+            out_tt = self.tt_model(_upload_bf16(inp_np[:, None, :, :]), self._mask_cache[key])
+        out_np = out_tt.to_numpy(ttnn.DataType.FLOAT32)[:, 0, :, :]
+        return torch.from_numpy(np.array(out_np, dtype=np.float32, copy=True)).to(device=input_tokens.device, dtype=input_tokens.dtype)
+
+
+class TTMultiTaskDiTInferenceEngine:
+    """Blackhole ``ttml`` DiffusionTransformer engine for unmodified ``MultiTaskDiTPolicy`` (Diffusion & Flow Matching)."""
+
+    def __init__(self, pt_policy) -> None:
+        from tt_lerobot.models.dit_ttml import MultiTaskDiTTTML, MultiTaskDiTTTMLConfig
+
+        self.pt_policy = pt_policy
+        self.tt_cfg = MultiTaskDiTTTMLConfig.from_dit_policy(pt_policy)
+        self.tt_model = MultiTaskDiTTTML(self.tt_cfg)
+        self.tt_model.load_from_dit_policy(pt_policy)
+        self.tt_model.eval()
+        self._rope_cache: Dict[Tuple[int, int], Tuple[ttml.autograd.Tensor, ttml.autograd.Tensor]] = {}
+
+    @torch.no_grad()
+    def dit_forward(
+        self,
+        x: torch.Tensor,
+        timestep: torch.Tensor,
+        conditioning_vec: torch.Tensor,
+    ) -> torch.Tensor:
+        from tt_lerobot.models.dit_ttml import _dit_sinusoidal_pos_emb
+
+        bsize, seq_len, _ = x.shape
+        t_np = timestep.detach().float().cpu().numpy().reshape(-1)
+        t_sin = _dit_sinusoidal_pos_emb(t_np, self.tt_cfg.timestep_embed_dim)
+        x_np = x.detach().float().cpu().numpy().astype(np.float32)
+        c_np = conditioning_vec.detach().float().cpu().numpy().astype(np.float32)
+
+        cos, sin = None, None
+        if self.tt_cfg.use_rope:
+            key = (int(bsize), int(seq_len))
+            if key not in self._rope_cache:
+                head_dim = self.tt_cfg.hidden_size // self.tt_cfg.num_heads
+                pos = np.broadcast_to(np.arange(seq_len, dtype=np.int64)[None, :], (bsize, seq_len)).copy()
+                self._rope_cache[key] = build_hf_rope_cos_sin(pos, head_dim, self.tt_cfg.rope_base)
+            cos, sin = self._rope_cache[key]
+
+        with ttml.common.utils.no_grad():
+            out_tt = self.tt_model(
+                _upload_bf16(x_np[:, None, :, :]),
+                _upload_bf16(t_sin),
+                _upload_bf16(c_np[:, None, None, :]),
+                cos,
+                sin,
+            )
+        out_np = out_tt.to_numpy(ttnn.DataType.FLOAT32)[:, 0, :, :]
+        return torch.from_numpy(np.array(out_np, dtype=np.float32, copy=True)).to(device=x.device, dtype=x.dtype)
+
+
 def attach_tt_inference(
     policy,
     *,
@@ -584,6 +660,16 @@ def attach_tt_inference(
     if policy_type == "diffusion":
         eng = TTDiffusionInferenceEngine(policy)
         policy.diffusion.unet.forward = eng.unet_forward
+        policy._tt_inference_engine = eng
+        return eng
+    if policy_type == "vqbet":
+        eng = TTVQBeTInferenceEngine(policy)
+        policy.vqbet.policy.forward = eng.gpt_forward
+        policy._tt_inference_engine = eng
+        return eng
+    if policy_type == "multi_task_dit":
+        eng = TTMultiTaskDiTInferenceEngine(policy)
+        policy.noise_predictor.forward = eng.dit_forward
         policy._tt_inference_engine = eng
         return eng
     if policy_type == "pi0":

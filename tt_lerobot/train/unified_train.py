@@ -161,7 +161,7 @@ def _compute_delta_timestamps(policy_cfg: Any, ds_meta: LeRobotDatasetMetadata, 
 
     if ptype == "vqbet":
         n_obs = int(policy_cfg.n_obs_steps)
-        n_act = int(policy_cfg.n_action_pred_token) + int(policy_cfg.action_chunk_size) - 1
+        n_act = n_obs + int(policy_cfg.n_action_pred_token) + int(policy_cfg.action_chunk_size) - 2
         obs_ts = [i / fps for i in range(1 - n_obs, 1)]
         for feat_key in (policy_cfg.input_features or {}):
             src_key = inv_rename.get(feat_key, feat_key)

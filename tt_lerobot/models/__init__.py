@@ -10,14 +10,20 @@ __all__ = [
     "ACTTTMLConfig",
     "DiffusionTTMLConfig",
     "DiffusionUnet1dTTML",
+    "MultiTaskDiTTTML",
+    "MultiTaskDiTTTMLConfig",
     "PI05FlowMatchingTTML",
     "PI05TTMLConfig",
     "SmolVLAFlowMatchingTTML",
     "SmolVLATTMLConfig",
+    "VQBeTTTML",
+    "VQBeTTTMLConfig",
     "extract_act_inputs",
     "extract_diffusion_inputs",
+    "extract_dit_inputs",
     "extract_frozen_prefix_inputs",
     "extract_pi05_inputs",
+    "extract_vqbet_inputs",
 ]
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
@@ -27,12 +33,18 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "DiffusionTTMLConfig": ("tt_lerobot.models.diffusion_ttml", "DiffusionTTMLConfig"),
     "DiffusionUnet1dTTML": ("tt_lerobot.models.diffusion_ttml", "DiffusionUnet1dTTML"),
     "extract_diffusion_inputs": ("tt_lerobot.models.diffusion_ttml", "extract_diffusion_inputs"),
+    "MultiTaskDiTTTML": ("tt_lerobot.models.dit_ttml", "MultiTaskDiTTTML"),
+    "MultiTaskDiTTTMLConfig": ("tt_lerobot.models.dit_ttml", "MultiTaskDiTTTMLConfig"),
+    "extract_dit_inputs": ("tt_lerobot.models.dit_ttml", "extract_dit_inputs"),
     "PI05FlowMatchingTTML": ("tt_lerobot.models.pi05_ttml", "PI05FlowMatchingTTML"),
     "PI05TTMLConfig": ("tt_lerobot.models.pi05_ttml", "PI05TTMLConfig"),
     "extract_pi05_inputs": ("tt_lerobot.models.pi05_ttml", "extract_pi05_inputs"),
     "SmolVLAFlowMatchingTTML": ("tt_lerobot.models.smolvla_ttml", "SmolVLAFlowMatchingTTML"),
     "SmolVLATTMLConfig": ("tt_lerobot.models.smolvla_ttml", "SmolVLATTMLConfig"),
     "extract_frozen_prefix_inputs": ("tt_lerobot.models.smolvla_ttml", "extract_frozen_prefix_inputs"),
+    "VQBeTTTML": ("tt_lerobot.models.vqbet_ttml", "VQBeTTTML"),
+    "VQBeTTTMLConfig": ("tt_lerobot.models.vqbet_ttml", "VQBeTTTMLConfig"),
+    "extract_vqbet_inputs": ("tt_lerobot.models.vqbet_ttml", "extract_vqbet_inputs"),
 }
 
 
