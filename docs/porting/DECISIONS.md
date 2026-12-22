@@ -102,3 +102,11 @@ Modeled on the porting discipline of [`changh95/tt_rsl_rl`](https://github.com/c
 - **Status**: Accepted (Verified 9/9 CPU unit tests in `3.8 s` with zero UMD init, 2026-12-22)
 - **Decision**: Keep all `ttml`/`ttnn` imports lazy inside functions or `__getattr__` package loaders (`models/__init__.py`, `train/__init__.py`, `serve/__init__.py`, `eval_cli.py`, `rollout_cli.py`, `info_cli.py`).
 - **Consequences**: `tt-lerobot-info` and `pytest -m "not tt"` run safely on CPU-only GitHub Actions runners and on busy Blackhole hosts without touching `/dev/tenstorrent/*`.
+
+---
+
+## ADR-0012 — On-Device Blackhole `RTC mode="guided"` via Frozen-Weight VJP
+- **Status**: Accepted (Verified `0.999961` PCC on SmolVLA, `0.998167` PCC on 3.3B `π0.5`, 2026-12-22)
+- **Context**: Real-Time Chunking `mode="guided"` requires the Vector-Jacobian Product $\nabla_{x_t}\langle v_t(x_t), \text{err}\rangle$ at every Euler denoising step.
+- **Decision**: Freeze all model weights (`requires_grad=False`) inside `TTSmolVLAInferenceEngine`, `TTPI0InferenceEngine`, and `TTPI05InferenceEngine`, set `x_t.set_requires_grad(True)` before the KV-cached Action Expert forward pass on Blackhole `ttml`, and compute the exact VJP via `mean(v_t * err).backward(False)` -> `x_t.get_grad() * numel`.
+- **Consequences**: Zero weight-gradient DRAM overhead, full on-device Blackhole guidance, and avoids upstream `lerobot==0.7.1`'s `RTCProcessor.denoise_step` bug where `requires_grad_(True)` is called too late.

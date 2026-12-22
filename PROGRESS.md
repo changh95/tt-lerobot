@@ -2,6 +2,25 @@
 
 ---
 
+## 2026-12-22 — Training / Serving / Reward / RL Parity Sprint (`tsr-parity-v1`, TSR-1 → TSR-4)
+
+### Completed
+- **TSR-1 (`b687ed8`) — All 6 Optimizers, All 7 LR Schedulers, Universal 4-Chip FSDP & LoRA**:
+  - `tt_lerobot/train/optim_factory.py`: native Blackhole `ttml.optimizers.AdamW` / `SGD` + C++ `param_groups` covering all 6 upstream optimizers (`adamw`, `adam`, `praxis_adamw`, `sgd`, `xvla-adamw`, `multi_adam`) and `TTUpstreamLRScheduler` matching all 7 upstream schedulers bit-identically (`< 1e-9` CPU unit test).
+  - `tt_lerobot/models/model_utils.py`: topology-agnostic FSDP unshard + LoRA merge (`read_param_any_topology`, `get_linear_merged`), `apply_fsdp_to_model`, and `inject_lora_to_model` wired across all 7 `tt-lerobot-train` policies.
+  - Verified `tests/test_tsr1_train_parity.py` **3/3 PASS**: SGD (`momentum=0.9`) + `warmup_stable_decay` + `--resume=true` PASS; universal LoRA on ACT + merged reload PASS; 4-chip FSDP on ACT (60 sharded submodules) + unsharded export PASS.
+- **TSR-2 (`20b0936`) — On-Device Blackhole `RTC mode="guided"` (VJP Pseudoinverse Guidance)**:
+  - `tt_lerobot/serve/rtc_guided.py`: exact Blackhole `ttml` VJP through frozen-weight KV-cached Action Experts (`SmolVLA`, `PI0`, `PI05`), routing `engine="auto"` cleanly to `ttml` whenever RTC (`trained` or `guided`) is active.
+  - Verified `tests/test_tsr2_rtc_guided_parity.py` **2/2 PASS**: SmolVLA **`0.999961` PCC** (`267 ms`, `2.34×` prefix MSE reduction), 3.3B `π0.5` **`0.998167` PCC** (`527 ms`). Also surfaced upstream `lerobot==0.7.1`'s `RTCProcessor.denoise_step` line-order bug (`requires_grad_(True)` called after `original_denoise_step_partial(x_t)`).
+- **TSR-3 (`0e38b59`) — Blackhole `SARM` & `RewardClassifier` (4/4 Reward Models + `--reward_model` Training)**:
+  - `tt_lerobot/rewards/sarm_ttml.py` (`SARMTTML`, `attach_tt_sarm`) & `tt_lerobot/rewards/classifier_ttml.py` (`RewardClassifierTTML`, `attach_tt_classifier`), wired into `tt-lerobot-train --reward_model.*` and `tt-lerobot-score --model_type sarm`.
+  - Verified `tests/test_tsr3_reward_training.py` **3/3 PASS**: 4-stage `SARM` (`loss rel 0.19%`, `stage_head = 0.999987`, `sub_head = 0.999942`, `inf_progress_pcc = 0.999999`, 4-step loss `1.539 → 0.766`); binary & 4-class `RewardClassifier` (`grad PCC 0.99990–0.99999`, `inf_pcc = 0.99999`).
+- **TSR-4 (`1a943c2`) — Blackhole `SAC` (`GaussianActorPolicy`) & Multi-Policy Flow-GRPO**:
+  - `tt_lerobot/rl/sac_ttml.py` (`TTSACTrainer`, `TTGaussianActor`, `TTCriticEnsemble`, `attach_tt_gaussian_actor`) + `run_flow_or_diffusion_grpo_posttraining` across `act`, `diffusion`, `smolvla`, `pi0`, `pi05`.
+  - Verified `tests/test_tsr4_rl_sac_and_flow_grpo.py` **3/3 PASS**: Blackhole SAC (`critic_loss_rel = 0.032%`, `critic_grad = 0.9954`, `actor_grad = 0.99998`, 8-step TD loss `14.0 → 1.461`, `inf_mean_pcc = 0.999979`); PushT Flow-GRPO PASS on both `DiffusionPolicy` (`20.1 s`) and `SmolVLAPolicy` (`16.0 s`).
+
+---
+
 ## 2026-12-22 — Feature-Complete v1 (`feature-complete-v1`, FC-1 → FC-4): 1:1 Upstream LeRobot v0.7.1 Interface & Policy Parity
 
 ### Completed
