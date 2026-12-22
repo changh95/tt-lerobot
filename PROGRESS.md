@@ -32,6 +32,26 @@
   4. `Robometer-4B` & Zero-Shot `TOPReward`: Native Blackhole `ttnn` prefill (`14.9×` & `10.0×` single-chip speedup) + 4-chip episode-parallel `tt-lerobot-score` (`47.78 frames/s`).
   5. Inference & Eval Deepening: On-device Blackhole `ttnn` SigLIP (`14.3×` SmolVLA, `25.8×` `π0.5` SO400M), `tt-pi-0.5` megakernel adapter, and closed-loop `tt-lerobot-eval` (`gym_pusht/PushT-v0`).
 
+## 2026-12-22 — Milestone 5 Complete (`milestone-5-act-pusht`: Native Blackhole `ACTPolicy` + 4-Chip PushT Training & Closed-Loop Sim Success)
+
+### Completed
+- **Native Blackhole `ACTPolicy` Implementation (`tt_lerobot/models/act_ttml.py`)**:
+  - Full 1:1 `ttml` mirror of unmodified upstream `lerobot.policies.act.modeling_act.ACT`: CVAE Encoder (`4L`, `[CLS, state, actions]`, `action_is_pad` mask, reparameterization trick, exact KL divergence loss), Transformer Encoder (`4L`, learnable 1D + 2D sinusoidal positional embeddings added to Q/K), Transformer Decoder (`1L` DETR object queries with self- & cross-attention + final LayerNorm + `action_head`), and `masked_l1_loss + kl_weight * mean_kld`.
+  - Full 1:1 bidirectional weight load/export (`load_from_act_policy` / `export_to_act_policy`) across 1-chip and 4-chip replicated meshes.
+  - Added `TTACTInferenceEngine` to `tt_lerobot/serve/engines.py` (`attach_tt_inference(policy)`), automatically accelerating `ACTPolicy` in `tt-lerobot-eval` and `tt-lerobot-policy-server`.
+- **Gate A — Full Forward/Backward/Export Parity (`tests/test_act_parity.py`) — PASS in 24.3 s on Chip 0**:
+  - Forward loss vs unmodified PyTorch FP32 `ACTPolicy`: `l1` `0.96852` vs `0.96875` (**`0.023%` rel diff**), `kld` `8.692` vs `8.750` (`0.67%`), `total` `87.89` vs `88.50` (`0.70%`).
+  - Backward gradient PCC across all 9 depth-sampled layers (Action Head → Decoder → Encoder → Image 1×1 Conv → Latent → CVAE Encoder): **`0.999066 – 0.999982`**.
+  - Eval inference PCC: **`0.999880`**; exported PyTorch reload PCC: **`0.999996`**.
+- **End-to-End ACT Trainer & CLI (`tt-lerobot-train-act`, `tt_lerobot/train/act_trainer.py`)**:
+  - Supports 1-chip & 4-chip `1×4` DDP, `--cache_vision` (all 25,650 PushT frames cached in `37.0 s` / `233 MB` RAM for `resnet18`), `--vision_backbone resnet50 --replace_final_stride_with_dilation` (`6×6 = 36` spatial tokens), RABC, `grad_accum_steps`, `save_freq`, exact AdamW `resume_from`, and JSONL/Trackio/WandB logging.
+- **Verified Hardware Benchmarks & Closed-Loop `PushT-v0` Success (`tt-lerobot-eval` on Blackhole Chip 0)**:
+  - **1-Chip `ResNet18` (`BS=16`)**: `13.86 ms/step` = **`1,154.5 samples/s` device** (`823.5 samples/s` wall).
+  - **4-Chip DDP `ResNet18` (`BS=64`, 5,000 steps in `152.4 s`)**: `26.87 ms/step` = **`2,381.6 samples/s` device** (`2,120.8 samples/s` wall, `2.58×` wall scaling, `max_shard_diff = 0.0`, `l1: 0.887 → 0.143`).
+  - **4-Chip DDP Dilated `ResNet50` (`6×6` grid, `BS=64`, 8,000 steps = 512,000 samples across all 25,650 PushT frames)**: `30.16 ms/step` = **`2,122.0 samples/s` device** (`1,201.4 samples/s` wall, `l1: 0.927 → 0.101`, `max_shard_diff = 0.0`, unmodified `ACTPolicy.from_pretrained` verified).
+  - **Closed-Loop Blackhole `gym_pusht/PushT-v0` Eval (20 full 300-step episodes in `18.39 s` = `0.92 s/ep`)**:
+    - **`pc_success = 15.0%`** (`3/20` exact `>= 95%` IoU completions, episodes `0, 13, 16` hitting `1.000` reward, Episode 0 completed in 220 steps), **`6/20` (`30%`) episodes >= `0.90` reward**, **`avg_max_reward = 0.580`** (up to **`0.624`** on `n_action_steps=32`).
+
 ## 2026-12-22 — Milestone 4 Complete (`milestone-4-interactive-rollout`: Unmodified `lerobot-rollout --interactive=true` Dual-Chip E2E)
 
 ### Completed

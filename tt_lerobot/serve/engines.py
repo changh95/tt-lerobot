@@ -19,6 +19,7 @@ import torch
 import ttml
 import ttnn
 
+from tt_lerobot.models.act_ttml import ACTTTML, ACTTTMLConfig, extract_act_inputs
 from tt_lerobot.models.pi05_ttml import PI05FlowMatchingTTML, PI05TTMLConfig
 from tt_lerobot.models.siglip_ttnn import SigLIPVisionTTNN
 from tt_lerobot.models.smolvla_ttml import SmolVLAFlowMatchingTTML, SmolVLATTMLConfig
@@ -370,6 +371,35 @@ class TTPI05InferenceEngine:
         )
 
 
+class TTACTInferenceEngine:
+    """Blackhole ``ttml`` Transformer Encoder+Decoder inference engine for unmodified ``ACTPolicy``."""
+
+    def __init__(self, pt_policy) -> None:
+        self.pt_policy = pt_policy
+        self.tt_cfg = ACTTTMLConfig.from_act_policy(pt_policy)
+        self.tt_model = ACTTTML(self.tt_cfg)
+        self.tt_model.load_from_act_policy(pt_policy)
+        self.tt_model.eval()
+
+    @torch.no_grad()
+    def predict_action_chunk(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
+        inputs = extract_act_inputs(self.pt_policy, batch, training=False)
+        with ttml.common.utils.no_grad():
+            actions_hat, _, _ = self.tt_model(
+                state=inputs["state"],
+                env_state=inputs["env_state"],
+                cam_features=inputs["cam_features"],
+                cam_pos_embed=inputs["cam_pos_embed"],
+                decoder_zeros=inputs["decoder_zeros"],
+                enc_mask=inputs["enc_mask"],
+                dec_self_mask=inputs["dec_self_mask"],
+                dec_cross_mask=inputs["dec_cross_mask"],
+                zero_latent=inputs["zero_latent"],
+            )
+        out_np = actions_hat.to_numpy(ttnn.DataType.FLOAT32)[:, 0, :, :]
+        return torch.from_numpy(np.array(out_np, dtype=np.float32, copy=True))
+
+
 def attach_tt_inference(
     policy,
     *,
@@ -380,6 +410,13 @@ def attach_tt_inference(
 ) -> Any:
     """Attach the appropriate Blackhole TTML/TTNN or external megakernel inference engine."""
     policy_type = getattr(policy.config, "type", None)
+    if policy_type == "act":
+        if engine != "ttml":
+            raise ValueError(f"Unsupported engine={engine!r} for ACT (only 'ttml' is supported)")
+        eng = TTACTInferenceEngine(policy)
+        policy.predict_action_chunk = eng.predict_action_chunk
+        policy._tt_inference_engine = eng
+        return eng
     if policy_type == "smolvla":
         if engine != "ttml":
             raise ValueError(f"Unsupported engine={engine!r} for SmolVLA (only 'ttml' is supported)")
