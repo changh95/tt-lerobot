@@ -17,7 +17,12 @@ import torch
 
 from tt_lerobot.serve.cluster import ClusterWorkerSpec, TTClusterOrchestrator, load_cluster_config
 from tt_lerobot.serve.tt_pi05_adapter import TTPI05MegakernelAdapter, resolve_effective_engine
-from tt_lerobot.train.train_utils import MetricsLogger, apply_sample_weights_to_loss_mask
+from tt_lerobot.train.train_utils import (
+    MetricsLogger,
+    TTParameterEMA,
+    apply_sample_weights_to_loss_mask,
+    split_train_eval_episodes,
+)
 
 
 def test_cluster_yaml_loads_and_validates_duplicate_chips(tmp_path: Path):
@@ -123,4 +128,25 @@ def test_resolve_effective_engine_auto_and_rtc_failfast():
 
     # Explicit megakernel + rtc_trained WITH fallback succeeds
     assert resolve_effective_engine("pi05", "megakernel", rtc_trained=True, has_fallback=True) == "megakernel"
+
+
+def test_split_train_eval_episodes_and_ema_schedules():
+    from lerobot.optim.ema import ConstantEMAConfig, PowerEMAConfig, WarmupEMAConfig
+
+    tr, ev = split_train_eval_episodes(20, exclude_episodes=[0, 19], eval_split=0.2, seed=42)
+    assert tr is not None and ev is not None
+    assert 0 not in tr and 0 not in ev and 19 not in tr and 19 not in ev
+    assert set(tr).isdisjoint(set(ev))
+    assert len(tr) + len(ev) == 18
+
+    ema_c = TTParameterEMA(ConstantEMAConfig(decay=0.99, update_after_step=5))
+    assert ema_c.get_decay(4) == 0.0
+    assert ema_c.get_decay(5) == pytest.approx(0.99)
+
+    ema_w = TTParameterEMA(WarmupEMAConfig(inv_gamma=1.0, power=0.75, min_decay=0.0, max_decay=0.999))
+    assert 0.0 < ema_w.get_decay(10) < 0.999
+
+    ema_p = TTParameterEMA(PowerEMAConfig(sigma_rel=0.1))
+    assert 0.0 <= ema_p.get_decay(10) <= 1.0
+
 

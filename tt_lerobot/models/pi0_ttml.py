@@ -401,6 +401,7 @@ def extract_pi0_inputs(
     noise: Optional[torch.Tensor] = None,
     time: Optional[torch.Tensor] = None,
     dp_mapper=None,
+    sample_weights: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Prepare Blackhole device tensors for one π0 training step via unmodified upstream preprocessing."""
     from lerobot.policies.common.flow_matching import FlowConvention, make_flow_matching_inputs
@@ -461,6 +462,12 @@ def extract_pi0_inputs(
     mask_s = make_attention_mask_tensor(att_2d[:, seq_p:, :], mapper=dp_mapper)
 
     dp_size = ttml.mesh().shape[1] if dp_mapper is not None else 1
+    if sample_weights is not None:
+        from tt_lerobot.train.train_utils import apply_sample_weights_to_loss_mask
+
+        loss_mask_np, valid_per_shard = apply_sample_weights_to_loss_mask(loss_mask_np, sample_weights, dp_size)
+    else:
+        valid_per_shard = float(loss_mask_np.sum()) / float(dp_size)
     return {
         "prefix_embs": _upload_tensor_bf16(prefix_embs.float().cpu().numpy()[:, None, :, :], mapper=dp_mapper),
         "state": _upload_tensor_bf16(state.cpu().numpy()[:, None, None, :], mapper=dp_mapper),
@@ -468,7 +475,7 @@ def extract_pi0_inputs(
         "time_emb_expanded": _upload_tensor_bf16(time_emb_exp[:, None, :, :], mapper=dp_mapper),
         "target_velocity": _upload_tensor_bf16(u_t.cpu().numpy()[:, None, :, :], mapper=dp_mapper),
         "loss_mask": _upload_tensor_bf16(loss_mask_np, mapper=dp_mapper),
-        "valid_count_per_shard": float(loss_mask_np.sum()) / float(dp_size),
+        "valid_count_per_shard": valid_per_shard,
         "mask_prefix": mask_p,
         "mask_suffix": mask_s,
         "cos_prefix": cos_p,

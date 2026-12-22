@@ -719,17 +719,16 @@ def train_pi05_ttml(cfg: PI05TrainConfig) -> Dict[str, Any]:
         export_dir = out_root / "pretrained_model"
         if cfg.save_checkpoint:
             _export_pi05_checkpoint(export_dir, tt_model, pt_policy, preprocessor, postprocessor)
-            if not cfg.fsdp:
-                save_training_state(
-                    out_root,
-                    step=cfg.steps,
-                    trainable_params=trainable,
-                    optimizer=opt,
-                    chips=cfg.chips,
-                    rng=rng,
-                    extra_meta={"model": "pi05", "final_loss": loss_history[-1] if loss_history else None},
-                )
-            print(f"[pi05-train] Saved native LeRobot π0.5 checkpoint to {out_root}")
+            save_training_state(
+                out_root,
+                step=cfg.steps,
+                trainable_params=trainable,
+                optimizer=opt,
+                chips=cfg.chips,
+                rng=rng,
+                extra_meta={"model": "pi05", "fsdp": cfg.fsdp, "final_loss": loss_history[-1] if loss_history else None},
+            )
+            print(f"[pi05-train] Saved native LeRobot π0.5 checkpoint & resumable training state to {out_root}")
 
         export_verified = False
         if cfg.save_checkpoint and cfg.verify_export:
