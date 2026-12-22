@@ -2,7 +2,7 @@
 
 Accepts the **exact same CLI flags and YAML configs** as upstream ``lerobot-train``
 (``@parser.wrap()`` over ``lerobot.configs.train.TrainPipelineConfig``):
-  - ``--policy.type=act|diffusion|smolvla|pi0|pi05|fineart_vla|vqbet|multi_task_dit`` (or ``--policy.path=...``)
+  - ``--policy.type=act|diffusion|smolvla|pi0|pi05|vqbet|multi_task_dit`` (or ``--policy.path=...``)
   - ``--dataset.repo_id=...``, ``--dataset.episodes=...``, ``--dataset.exclude_episodes=...``,
     ``--dataset.streaming=true``, ``--dataset.eval_split=0.1``, ``--dataset.image_transforms.enable=true``
   - ``--parallelism.dp_replicate=4`` (4-chip DDP) or ``--parallelism.dp_shard=4`` (4-chip FSDP)
@@ -63,7 +63,6 @@ SUPPORTED_TT_POLICIES = (
     "smolvla",
     "pi0",
     "pi05",
-    "fineart_vla",
     "vqbet",
     "multi_task_dit",
 )

@@ -1,6 +1,6 @@
 # tt-lerobot
 
-Tenstorrent Blackhole backend for Hugging Face [LeRobot](https://github.com/huggingface/lerobot) (v0.7+).
+Tenstorrent Blackhole backend for Hugging Face [LeRobot](https://github.com/huggingface/lerobot) (v0.7.1).
 Built on `tt-metal` (`ttnn`) and `tt-train` (`ttml`).
 Exports native LeRobot checkpoints that load in unmodified `lerobot` tools.
 
@@ -8,58 +8,75 @@ Exports native LeRobot checkpoints that load in unmodified `lerobot` tools.
 
 ## Feature Completeness vs Upstream LeRobot v0.7.1
 
-Pure CPU/IO tools (`lerobot-calibrate`, `lerobot-teleoperate`, `lerobot-find-port`, `lerobot-find-cameras`, `lerobot-setup-motors`, `lerobot-dataset-viz`, `lerobot-edit-dataset`, `lerobot-replay`, `lerobot-env-server`) run unmodified on CPU.
-The matrix below tracks all neural compute features accelerated on Tenstorrent Blackhole.
+Audited directly against installed `lerobot==0.7.1` (31 registered policies, 4 reward models, 23 console CLIs).
 
-### 1. Compute CLIs
+**Coverage summary:**
+- **Policies**: **7 / 31 Done**, **1 / 31 Partial**, **23 / 31 Not Ported**
+- **Reward models**: **2 / 4 Inference Done** (`0 / 4` training)
+- **Compute CLIs**: **6 / 10 Done**, **2 / 10 Partial**, **2 / 10 Not Ported** (+ 13 pure-CPU/IO CLIs run unmodified; + 2 Blackhole-only CLIs)
 
-| Upstream CLI | Blackhole CLI | Upstream Interface Match | Status |
-| :--- | :--- | :--- | :---: |
-| `lerobot-train` | `tt-lerobot-train` | Exact `TrainPipelineConfig` (`--policy.type`, `--dataset.*`, `--ema.*`, `--env.*`, `--resume=true`) | Done |
-| `lerobot-eval` | `tt-lerobot-eval` | Exact `EvalPipelineConfig` (`--policy.path`, `--env.*`, `--eval.*`, `--eval.recording`, temporal ensemble) | Done |
-| `lerobot-policy-server` | `tt-lerobot-policy-server` | Exact `ServerConfig` (`--config_path`, Zenoh + RTC + 53 ms megakernel) | Done |
-| `lerobot-rollout` | `tt-lerobot-rollout` | Exact `RolloutConfig` (local Blackhole `sync`/`rtc` + remote Zenoh + `SimRobot` + interactive) | Done |
-| `lerobot-record` | `tt-lerobot-record` | Exact `RecordConfig` (teleop recording + LeRobotDataset v3) | Done |
-| `lerobot-annotate` | `lerobot-annotate` + `tt-lerobot-vlm-server` | Exact OpenAI HTTP (`/v1/chat/completions`, 1-chip & 2-chip TP) | Done |
-| `lerobot-score` | `tt-lerobot-score` | Native `scores/<name>.parquet` (1-chip & 4-chip episode-parallel) | Done |
-| `lerobot-info` | `tt-lerobot-info` | Exact Markdown system + zero-UMD Blackhole hardware report | Done |
-| *(Multi-chip ops)* | `tt-lerobot-cluster` | Multi-robot Zenoh + 1-chip/2-chip TP VLM orchestrator (4 chips) | Done |
-| *(RL post-training)* | `tt-lerobot-grpo` | Clipped GRPO + KL anchor (`sim` or 2-chip Blackhole `Robometer-4B` reward) | Done |
+### 1. Policies (31 Registered in LeRobot v0.7.1)
 
-### 2. Training Pipeline Features (`lerobot-train`)
+| Category | Policy (`--policy.type`) | Train (`ttml`) | Inference (`ttml`/`ttnn`) | 4-Chip DDP / FSDP | Status & Notes |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **Imitation** | `act` | Done | Done | DDP | Done — PushT sim `35.0%` (`0.811` max reward, trainable ResNet) |
+| **Imitation** | `diffusion` | Done | Done | DDP | Done — 1D U-Net + DDPM/DDIM (`grad PCC 0.9999`, PushT DDIM) |
+| **Imitation** | `vqbet` | Done | Done | DDP | Done — RVQ + 8L Causal GPT (`PCC 0.99997`, E2E PushT) |
+| **Imitation** | `multi_task_dit` | Done | Done | DDP | Done — RoPE + AdaLN Diffusion & Flow (`sample PCC 0.99999`) |
+| **VLA** | `smolvla` | Done | Done (`134.9 ms`) | DDP | Done — VLM LoRA + Blackhole SigLIP + PushT & interactive rollout |
+| **VLA** | `pi0` | Done | Done | DDP | Done — `grad PCC 0.99996`, `tt-lerobot-train` & `tt-lerobot-train-pi0` |
+| **VLA** | `pi05` | Done | Done (`53.5 ms` MK / `255.6 ms` `ttml`) | DDP + 2.41B FSDP | Done — LIBERO Spatial `30–40%` from `pi05_base`; `RTC trained` |
+| **VLA** | `fineart_vla` | Partial | Not Ported | DDP + FSDP | Partial — `tt-lerobot-train-joint` runs CE+Flow+KI (`PCC 0.99999`), not wired to upstream `FineARTVLAConfig` recipes |
+| **VLA (14)** | `pi0_fast`, `groot`, `xvla`, `vla_jepa`, `eo1`, `evo1`, `dm05`, `g05`, `wall_x`, `wall_oss_05`, `lingbot_vla_v2`, `molmoact2`, `nat_vla`, `praxis` | Not Ported | Not Ported | — | Not Ported (CPU only) |
+| **World / Video Action (7)** | `cosmos3_edge`, `cosmos3_nano`, `flux3`, `fastwam`, `lawam`, `longwam`, `lingbot_va` | Not Ported | Not Ported | — | Not Ported (CPU only) |
+| **RL / Control (2)** | `tdmpc`, `gaussian_actor` | Not Ported | Not Ported | — | Out of scope (classic RL covered by `changh95/tt_rsl_rl`) |
 
-| Feature | Status | Notes |
+### 2. Reward Models & System 2 VLM
+
+| Model | Inference (`ttnn`) | Training | Multi-Chip | Status & Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| `robometer` (`Robometer-4B`) | Done (`14.9×` vs CPU) | Not Ported | 4-chip episode-parallel | Inference Done (`tt-lerobot-score`, RABC, 2-chip GRPO) |
+| `topreward` (`TOPReward`) | Done (`10.0×` vs CPU) | — (zero-shot) | 4-chip episode-parallel | Inference Done (`tt-lerobot-score`) |
+| `sarm` | Not Ported | Not Ported | — | Not Ported |
+| `reward_classifier` | Not Ported | Not Ported | — | Not Ported |
+| `Qwen3-VL-4B-Instruct` *(VLM Planner / Annotate)* | Done (`46.9` 1c / `58.7 tok/s` 2c TP) | — | `1×2` TP `FABRIC_1D` | Done (`tt-lerobot-vlm-server` OpenAI HTTP) |
+
+### 3. Console CLIs (23 Upstream + 2 Blackhole Extras)
+
+13 pure-CPU/IO upstream CLIs run unmodified on CPU: `lerobot-calibrate`, `lerobot-teleoperate`, `lerobot-find-port`, `lerobot-find-cameras`, `lerobot-find-joint-limits`, `lerobot-setup-motors`, `lerobot-setup-can`, `lerobot-dataset-viz`, `lerobot-edit-dataset`, `lerobot-imgtransform-viz`, `lerobot-build-mp4-sidecar`, `lerobot-replay`, `lerobot-env-server`.
+
+| Upstream CLI | Blackhole CLI | Status | Notes |
+| :--- | :--- | :---: | :--- |
+| `lerobot-train` | `tt-lerobot-train` | Partial | Exact `TrainPipelineConfig` for 7/31 policies; no `--reward_model`, `dcp`, `context_parallel`, or HF Jobs |
+| `lerobot-eval` | `tt-lerobot-eval` | Done | Exact `EvalPipelineConfig` + `--eval.recording` + temporal ensemble (7 ported policies) |
+| `lerobot-policy-server` | `tt-lerobot-policy-server` | Done | Exact `ServerConfig` (Zenoh + `RTC trained` + 53.5 ms `pi05` megakernel) |
+| `lerobot-rollout` | `tt-lerobot-rollout` | Done | Exact `RolloutConfig` (local Blackhole `sync`/`rtc` + remote Zenoh + `SimRobot` + interactive) |
+| `lerobot-record` | `tt-lerobot-record` | Done | Exact `RecordConfig` pass-through (teleop + LeRobotDataset v3) |
+| `lerobot-annotate` | `lerobot-annotate` + `tt-lerobot-vlm-server` | Done | OpenAI HTTP (`/v1/chat/completions`, 1-chip & 2-chip TP) |
+| `lerobot-score` | `tt-lerobot-score` | Partial | `robometer` & `topreward` (1-chip & 4-chip) Done; `sarm` & `reward_classifier` Not Ported |
+| `lerobot-info` | `tt-lerobot-info` | Done | Exact Markdown report + zero-UMD Blackhole hardware diagnostics |
+| `lerobot-train-tokenizer` | — | Not Ported | Runs on CPU (FAST tokenizer) |
+| `lerobot-convert-dcp` | — | Not Ported | Not needed (`tt-lerobot` saves portable `safetensors` directly under DDP & FSDP) |
+| *(Blackhole extra)* | `tt-lerobot-cluster` | Done | 4-chip orchestrator (PolicyServers + 1-chip / 2-chip TP VLM) |
+| *(Blackhole extra)* | `tt-lerobot-grpo` | Partial | Clipped GRPO + KL anchor (`sim` or 2-chip Blackhole `Robometer-4B` reward); `act` only |
+
+### 4. Training, Serving & RL Features
+
+| Feature Area | Status | Details |
 | :--- | :---: | :--- |
-| 1-chip & 4-chip DDP (`1×4` ring) | Done | `max_shard_diff = 0.0` across all policies |
-| 4-chip FSDP + Activation Checkpointing | Done | Full 2.41B PaliGemma-2B + Gemma-300M unfreeze (`3.97×` sharded, `307 ms/step`) |
-| VLM LoRA (`ttml.modules.LoraModel`) | Done | Merges into native `model.safetensors` on export |
-| On-device Blackhole `SigLIP` (`ttnn`) | Done | 1-chip & 4-chip data-parallel (cached and online) |
-| `StreamingLeRobotDataset` (`--dataset.streaming`) | Done | Zero full-dataset download |
-| Episode filtering (`--dataset.episodes`, `--dataset.exclude_episodes`) | Done | Exact upstream episode split support |
-| Image transforms (`--dataset.image_transforms.enable=true`) | Done | Standard torchvision augmentation pipeline |
-| Validation split & eval loss (`--dataset.eval_split`, `--eval_steps`) | Done | Periodic validation loss with EMA swap |
-| In-training sim eval (`--env_eval_freq`, `best_model/`) | Done | Automatic closed-loop eval and best checkpoint tracking |
-| EMA weights (`--ema.type=constant\|warmup\|power`) | Done | Float32 host shadow with exact checkpoint resume |
-| RABC sample weighting (`--sample_weighting.score_name`) | Done | Matches upstream `(loss * weight).mean()` |
-| Gradient accumulation (`--accelerator.gradient_accumulation.steps`) | Done | Zero extra Blackhole DRAM |
-| Resumable checkpoints (DDP & 4-chip FSDP) | Done | Bit-exact weights, sharded AdamW moments, EMA, RNG (`step3_diff = 0.0`) |
-| Hugging Face Hub push (`--save_checkpoint_to_hub`) | Done | Uploads native `pretrained_model/` |
-| JSONL / Trackio / WandB logging | Done | Structured step metrics |
-
-### 3. Policies
-
-| Policy | Train (`ttml`) | Inference (`ttml` / `ttnn`) | 4-Chip DDP / FSDP | Parity & Sim Verified |
-| :--- | :---: | :---: | :---: | :---: |
-| **`SmolVLA`** (`smolvla`) | Done | Done (`134.9 ms`) | Done (DDP) | Done (PushT + Interactive Rollout) |
-| **`π0.5`** (`pi05`) | Done | Done (`53.5 ms` megakernel / `255.6 ms` `ttml` + RTC) | Done (DDP + 2.41B FSDP) | Done (LIBERO Spatial `30–40%` from `pi05_base`) |
-| **`π0`** (`pi0`) | Done | Done | Done (DDP) | Done (`grad PCC 0.99996`, `tt-lerobot-train-pi0`) |
-| **`ACT`** (`act`) | Done (+ trainable ResNet) | Done | Done (DDP) | Done (PushT `35.0%` / `0.811` max reward) |
-| **`DiffusionPolicy`** (`diffusion`) | Done (1D U-Net + DDPM/DDIM) | Done | Done (DDP) | Done (`grad PCC 0.9999`, PushT DDIM) |
-| **`VQ-BeT`** (`vqbet`) | Done (RVQ + 8L Causal GPT) | Done | Done (DDP) | Done (`out/grad PCC 0.99997`, E2E PushT) |
-| **`Multitask DiT`** (`multi_task_dit`) | Done (RoPE + AdaLN Diffusion & Flow) | Done | Done (DDP) | Done (`pred/sample PCC 0.99999`) |
-| **`FineART-VLA` (Joint S2+S1)** (`tt-lerobot-train-joint`) | Done (Text CE + Flow + KI) | — | Done (DDP + FSDP) | Done (`logits/v PCC 0.99999`) |
-| **`Robometer-4B` & `TOPReward`** (Rewards) | — | Done (`14.9×` / `10.0×` vs CPU) | Done (4-chip episode-parallel) | Done (Closed-loop RABC & 2-chip GRPO) |
-| **`Qwen3-VL-4B-Instruct`** (System 2 VLM) | — | Done (`46.9 tok/s` 1c / `58.7 tok/s` 2c TP) | Done (`1×2` TP `FABRIC_1D`) | Done (`VlmPlanner` + `lerobot-annotate`) |
+| 1-chip & 4-chip DDP (`--parallelism.dp_replicate=4`) | Done | `max_shard_diff = 0.0` across all 7 ported policies |
+| 4-chip FSDP + Activation Checkpointing (`--parallelism.dp_shard=4`) | Partial | Verified on `pi05` (full 2.41B unfreeze, `307 ms/step`) & `joint_vla`; not wired to other 6 policies |
+| VLM LoRA (`--peft.method_type=LORA`) | Partial | Done for `smolvla`, `pi0`, `pi05`; non-LoRA PEFT methods not ported |
+| On-device Blackhole `SigLIP` (`ttnn`) | Done | 1-chip & 4-chip data-parallel (`smolvla`, `pi0`, `pi05`) |
+| Dataset features (`streaming`, `episodes`, `exclude_episodes`, `eval_split`, `image_transforms`) | Done | All verified in `tt-lerobot-train` |
+| EMA (`constant`/`warmup`/`power`), RABC (`sample_weighting`), grad accum, Hub push, JSONL/Trackio | Done | All verified in `tt-lerobot-train` |
+| Resumable checkpoints (DDP & 4-chip FSDP `safetensors`) | Done | Bit-exact weights, sharded AdamW moments, EMA, RNG (`step3_diff = 0.0`) |
+| Inline sim eval & `best_model/` (`--env_eval_freq`) | Done | Verified in `tt-lerobot-train` |
+| Optimizers & LR schedulers | Partial | `AdamW` + cosine warmup Done; `sgd`, `multi_adam`, `praxis_adamw`, `xvla-adamw`, `diffuser`/`wsd` schedulers fall back to AdamW/cosine |
+| Real-Time Chunking (`RTC`) | Partial | `mode="trained"` Done (`pi05` train + `ttml` inference); `mode="guided"` (inference-time gradient guidance) Not Ported |
+| Parallelism (`context_parallel`, `cfg_parallel`) & `dcp` format | Not Ported | Not implemented on Blackhole |
+| Reward model training (`--reward_model.*`) | Not Ported | Inference only |
+| Online RL (`lerobot.rl` SAC / HIL-SERL actor-learner) | Not Ported | Out of scope (classic RL covered by `changh95/tt_rsl_rl`) |
 
 ![Blackhole-trained pi0.5 LIBERO Spatial closed-loop rollout via 53 ms megakernel](docs/assets/pi05_libero_spatial_success.png)
 
@@ -100,7 +117,7 @@ The matrix below tracks all neural compute features accelerated on Tenstorrent B
 
 ## How to Run
 
-### Train Policies (Upstream-Identical `tt-lerobot-train`)
+### Train Policies (`tt-lerobot-train`)
 
 ```bash
 # ACT on PushT (4-chip DDP + EMA + image transforms + inline eval):
@@ -131,14 +148,14 @@ source scripts/tt_env.sh 4chip
 ```
 
 Supported `--policy.type` values: `act`, `diffusion`, `smolvla`, `pi0`, `pi05`, `vqbet`, `multi_task_dit`.
-Dedicated fast-cache / specialized trainers are also available: `tt-lerobot-train-smolvla`, `tt-lerobot-train-pi05`, `tt-lerobot-train-pi0`, `tt-lerobot-train-act`, `tt-lerobot-train-diffusion`, `tt-lerobot-train-joint`.
+Dedicated fast-cache / specialized trainers: `tt-lerobot-train-smolvla`, `tt-lerobot-train-pi05`, `tt-lerobot-train-pi0`, `tt-lerobot-train-act`, `tt-lerobot-train-diffusion`, `tt-lerobot-train-joint`.
 
 ### Evaluate & Roll Out
 
 ```bash
 source scripts/tt_env.sh 1chip 0
 
-# Simulation evaluation (exact upstream flags; auto-selects 53.5 ms megakernel for pi05):
+# Simulation evaluation (auto-selects 53.5 ms megakernel for pi05):
 MUJOCO_GL=egl .venv/bin/tt-lerobot-eval \
   --policy.path=outputs/pi05_libero_4chip/pretrained_model \
   --env.type=libero --env.task=libero_spatial --env.task_ids=[0] \
