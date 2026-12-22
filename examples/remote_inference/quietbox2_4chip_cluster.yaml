@@ -1,0 +1,42 @@
+# QuietBox 2 4-Chip Simultaneous Serving Cluster
+# Chips 0, 1, 2: Three independent System 1 Zenoh PolicyServers (arm-0, arm-1, arm-2)
+# Chip 3:        Shared System 2 Qwen3-VL-4B-Instruct OpenAI VLM Planner (46.9 tok/s)
+#
+# Launch all 4 Blackhole chips at once:
+#   .venv/bin/tt-lerobot-cluster --config examples/remote_inference/quietbox2_4chip_cluster.yaml
+
+workers:
+  - name: arm-0
+    chip: 0
+    kind: policy_server
+    config_path: examples/remote_inference/smolvla_pusht_server.yaml
+    deployment: arm-0
+    host: 0.0.0.0
+    port: 7447
+    engine: ttml
+
+  - name: arm-1
+    chip: 1
+    kind: policy_server
+    config_path: examples/remote_inference/smolvla_pusht_server.yaml
+    deployment: arm-1
+    host: 0.0.0.0
+    port: 7448
+    engine: ttml
+
+  - name: arm-2
+    chip: 2
+    kind: policy_server
+    config_path: examples/remote_inference/smolvla_so101_server.yaml
+    deployment: arm-2
+    host: 0.0.0.0
+    port: 7449
+    engine: ttml
+
+  - name: planner
+    chip: 3
+    kind: vlm_server
+    model_id: Qwen/Qwen3-VL-4B-Instruct
+    host: 0.0.0.0
+    port: 8000
+    max_seq_len: 4096
