@@ -169,6 +169,25 @@ def _build_tt_scorer(args: argparse.Namespace):
         pre, _ = make_topreward_pre_post_processors(cfg)
         scorer = TOPRewardFrameScorer(model, pre)
         return scorer, engine
+    elif args.model_type == "sarm":
+        import ttml
+        from lerobot.rewards.sarm.configuration_sarm import SARMConfig
+        from lerobot.rewards.sarm.modeling_sarm import SARMRewardModel
+        from .sarm_ttml import attach_tt_sarm
+
+        cfg = SARMConfig.from_pretrained(args.model_path)
+        cfg.device = "cpu"
+        model = SARMRewardModel.from_pretrained(args.model_path, config=cfg)
+        model.eval()
+        ttml.open_device_mesh(ttml.Mesh((1, 1), ("tp", "dp")))
+        eng = attach_tt_sarm(model)
+
+        class _CloseHandle:
+            def close(self) -> None:
+                ttml.close_device_mesh()
+
+        scorer = make_frame_scorer(model, batch_size=args.batch_size)
+        return scorer, _CloseHandle()
     else:
         raise ValueError(f"Unsupported model_type={args.model_type!r}")
 
@@ -302,7 +321,7 @@ def _run_multichip_coordinator(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Blackhole 1-chip / 4-chip LeRobot reward dataset scorer")
-    parser.add_argument("--model_type", choices=["robometer", "topreward"], default="robometer")
+    parser.add_argument("--model_type", choices=["robometer", "topreward", "sarm"], default="robometer")
     parser.add_argument("--model_path", default="lerobot/Robometer-4B")
     parser.add_argument("--repo_id", required=True)
     parser.add_argument("--root", default=None)

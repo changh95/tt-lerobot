@@ -574,8 +574,10 @@ def train_unified(cfg: TrainPipelineConfig) -> Dict[str, Any]:
 
     if cfg.policy is None and getattr(cfg, "reward_model", None) is None:
         cfg._resolve_pretrained_from_cli()
+    if cfg.policy is None and getattr(cfg, "reward_model", None) is not None:
+        return _train_reward_model(cfg)
     if cfg.policy is None:
-        raise ValueError("TrainPipelineConfig requires --policy.type=<...> or --policy.path=<...>")
+        raise ValueError("TrainPipelineConfig requires --policy.type=<...>, --policy.path=<...>, or --reward_model.*")
     if cfg.use_policy_training_preset and not cfg.resume:
         if cfg.optimizer is None:
             cfg.optimizer = cfg.policy.get_optimizer_preset()
@@ -932,6 +934,177 @@ def train_unified(cfg: TrainPipelineConfig) -> Dict[str, Any]:
 @parser.wrap()
 def _train_cli(cfg: TrainPipelineConfig) -> None:
     train_unified(cfg)
+
+
+def _train_reward_model(cfg: TrainPipelineConfig) -> Dict[str, Any]:
+    """Train upstream ``RewardModelConfig`` (``sarm`` or ``reward_classifier``) on Tenstorrent Blackhole."""
+    import ttml
+    import ttnn
+    from lerobot.rewards import make_reward_model, make_reward_pre_post_processors
+
+    rm_cfg = cfg.reward_model
+    assert rm_cfg is not None
+    rtype = str(rm_cfg.type)
+    if rtype not in ("sarm", "reward_classifier"):
+        raise ValueError(
+            f"Reward model {rtype!r} is not trainable on Blackhole "
+            "(upstream trainable reward models: 'sarm', 'reward_classifier'; "
+            "'robometer' and 'topreward' are inference-only via tt-lerobot-score)."
+        )
+
+    if cfg.use_policy_training_preset and not cfg.resume:
+        if cfg.optimizer is None:
+            cfg.optimizer = rm_cfg.get_optimizer_preset()
+        if cfg.scheduler is None:
+            cfg.scheduler = rm_cfg.get_scheduler_preset()
+
+    chips, use_fsdp = _resolve_topology(cfg)
+    grad_accum = max(1, int(getattr(cfg.accelerator.gradient_accumulation, "steps", 1)))
+    if cfg.batch_size % chips != 0:
+        raise ValueError(f"batch_size ({cfg.batch_size}) must be divisible by chips ({chips})")
+
+    seed = int(cfg.seed if cfg.seed is not None else 42)
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    rng = np.random.default_rng(seed)
+
+    ds_meta = LeRobotDatasetMetadata(cfg.dataset.repo_id, root=cfg.dataset.root)
+    rename_map = dict(cfg.rename_map or {})
+    ds_feats = dataset_to_policy_features(ds_meta.features)
+    renamed_feats = {rename_map.get(k, k): v for k, v in ds_feats.items()}
+
+    rm_cfg.device = "cpu"
+    if not rm_cfg.input_features:
+        rm_cfg.input_features = {k: v for k, v in renamed_feats.items() if v.type is not FeatureType.ACTION}
+    if not rm_cfg.output_features:
+        rm_cfg.output_features = {}
+
+    train_eps, _ = split_train_eval_episodes(
+        ds_meta.total_episodes,
+        episodes=cfg.dataset.episodes,
+        exclude_episodes=cfg.dataset.exclude_episodes,
+        eval_split=0.0,
+        seed=seed,
+    )
+    train_dataset = build_lerobot_dataset(
+        cfg.dataset.repo_id,
+        root=cfg.dataset.root,
+        episodes=train_eps,
+        streaming=bool(cfg.dataset.streaming),
+        seed=seed,
+        total_episodes=ds_meta.total_episodes,
+    )
+
+    pt_rm = make_reward_model(rm_cfg, dataset_stats=rename_stats(ds_meta.stats, rename_map), dataset_meta=ds_meta)
+    pt_rm.float()
+    preprocessor, postprocessor = make_reward_pre_post_processors(
+        rm_cfg, dataset_stats=rename_stats(ds_meta.stats, rename_map), dataset_meta=ds_meta
+    )
+
+    out_root = Path(cfg.output_dir or f"outputs/tt_reward_{rtype}")
+    out_root.mkdir(parents=True, exist_ok=True)
+    metrics_logger = MetricsLogger(jsonl_path=out_root / "metrics.jsonl", run_name=cfg.job_name or out_root.name)
+
+    data_axis = "fsdp" if use_fsdp else "dp"
+    ttml.open_device_mesh(ttml.Mesh((1, chips), ("tp", data_axis)))
+    try:
+        mesh = ttml.mesh()
+        dev = ttml.autograd.AutoContext.get_instance().get_device()
+        dp_mapper = mesh.axis_mapper(data_axis, tdim=0) if chips > 1 else None
+        loss_composer = ttml.core.distributed.concat_mesh_to_tensor_composer(dev, 0) if chips > 1 else None
+
+        if rtype == "sarm":
+            from tt_lerobot.rewards.sarm_ttml import SARMTTML, sarm_train_step_ttml
+
+            tt_rm = SARMTTML(pt_rm)
+            tt_rm.load_from_sarm_model(pt_rm)
+            tt_rm.train()
+            step_fn = lambda pb: sarm_train_step_ttml(tt_rm, pt_rm, pb, dp_mapper=dp_mapper)
+            export_fn = lambda: tt_rm.export_to_sarm_model(pt_rm)
+        else:
+            from tt_lerobot.rewards.classifier_ttml import RewardClassifierTTML, classifier_train_step_ttml
+
+            tt_rm = RewardClassifierTTML.from_classifier(pt_rm)
+            tt_rm.load_from_classifier(pt_rm)
+            tt_rm.train()
+            step_fn = lambda pb: classifier_train_step_ttml(tt_rm, pt_rm, pb, dp_mapper=dp_mapper)
+            export_fn = lambda: tt_rm.export_to_classifier(pt_rm)
+
+        trainable = tt_rm.trainable_parameters()
+        opt, init_lrs, grad_clip, opt_type = build_tt_optimizer(cfg.optimizer, trainable, rm_cfg)
+        lr_scheduler = TTUpstreamLRScheduler(cfg.scheduler, init_lrs, cfg.steps)
+        ema = TTParameterEMA(cfg.ema) if cfg.ema is not None else None
+        start_step = 0
+        if cfg.resume:
+            start_step = load_training_state(
+                cfg.checkpoint_path or out_root,
+                trainable_params=trainable,
+                optimizer=opt,
+                rng=rng,
+                ema=ema,
+                lr_scheduler=lr_scheduler,
+            )
+
+        train_iter = make_infinite_dataloader(
+            train_dataset, cfg.batch_size, streaming=bool(cfg.dataset.streaming), num_workers=0
+        )
+        losses: List[float] = []
+        t0 = time.perf_counter()
+        for step in range(start_step, cfg.steps):
+            cur_lr = float(lr_scheduler.apply_to(opt)[0])
+            opt.zero_grad()
+            step_loss = 0.0
+            for _ in range(grad_accum):
+                raw_b = next(train_iter)
+                proc_b = preprocessor(raw_b)
+                loss_t, _ = step_fn(proc_b)
+                loss_bwd = loss_t if grad_accum == 1 else ttml.ops.binary.mul(loss_t, 1.0 / float(grad_accum))
+                loss_bwd.backward(False)
+                ttml.autograd.AutoContext.get_instance().reset_graph()
+                if loss_composer is not None:
+                    step_loss += float(np.mean(loss_t.to_numpy(ttnn.DataType.FLOAT32, composer=loss_composer).reshape(-1)))
+                else:
+                    step_loss += float(loss_t.to_numpy(ttnn.DataType.FLOAT32).reshape(-1)[0])
+
+            if chips > 1:
+                ttml.sync_gradients(trainable)
+            if grad_clip > 0:
+                ttml.core.clip_grad_norm(trainable, grad_clip)
+            opt.step()
+            lr_scheduler.step()
+            if ema is not None:
+                ema.update(step + 1, trainable, chips=chips, composer=loss_composer)
+            lv = step_loss / float(grad_accum)
+            losses.append(lv)
+            metrics_logger.log(step + 1, {"loss": lv, "lr": cur_lr})
+            if step == start_step or (cfg.log_freq > 0 and (step + 1) % cfg.log_freq == 0) or step == cfg.steps - 1:
+                print(f"[reward-{rtype} step {step+1:5d}/{cfg.steps}] loss={lv:.4f} lr={cur_lr:.2e}")
+
+        exp_dir = out_root / "pretrained_model"
+        exp_dir.mkdir(parents=True, exist_ok=True)
+        export_fn()
+        pt_rm.save_pretrained(exp_dir)
+        preprocessor.save_pretrained(exp_dir)
+        postprocessor.save_pretrained(exp_dir)
+        save_training_state(
+            out_root, step=cfg.steps, trainable_params=trainable, optimizer=opt,
+            chips=chips, rng=rng, ema=ema, lr_scheduler=lr_scheduler,
+        )
+        summary = {
+            "reward_model_type": rtype,
+            "optimizer_type": opt_type,
+            "scheduler_type": lr_scheduler.name,
+            "chips": chips,
+            "completed_steps": cfg.steps,
+            "initial_loss": losses[0] if losses else None,
+            "final_loss": losses[-1] if losses else None,
+            "total_wall_s": time.perf_counter() - t0,
+        }
+        (out_root / "train_summary.json").write_text(json.dumps(summary, indent=2))
+        return summary
+    finally:
+        metrics_logger.close()
+        ttml.close_device_mesh()
 
 
 def main() -> None:
