@@ -633,15 +633,19 @@ class SmolVLAFlowMatchingTTML(AbstractModuleBase):
         sin_exp: ttml.autograd.Tensor,
         cos_exp_local: ttml.autograd.Tensor,
         sin_exp_local: ttml.autograd.Tensor,
+        *,
+        enable_grad: bool = False,
     ) -> ttml.autograd.Tensor:
         """Run one Euler denoising step through the 16-layer Action Expert using cached VLM K/V."""
+        from contextlib import nullcontext
         from ttml.common.utils import no_grad as ttml_no_grad
 
         cfg = self.config
         H_q = cfg.num_attention_heads
         H_kv = cfg.num_key_value_heads
         multiple_of = cfg.num_vlm_layers // cfg.num_expert_layers
-        with ttml_no_grad():
+        grad_ctx = nullcontext() if enable_grad else ttml_no_grad()
+        with grad_ctx:
             action_emb = self.action_in_proj(noisy_actions)
             action_time = ttml.ops.reshape.concat([action_emb, time_emb], dim=-1)
             exp_h = self.action_time_mlp_out(ttml.ops.unary.silu(self.action_time_mlp_in(action_time)))

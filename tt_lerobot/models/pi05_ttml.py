@@ -670,9 +670,14 @@ class PI05FlowMatchingTTML(AbstractModuleBase):
         mask_action: ttml.autograd.Tensor,
         cos_exp: ttml.autograd.Tensor,
         sin_exp: ttml.autograd.Tensor,
+        *,
+        enable_grad: bool = False,
     ) -> ttml.autograd.Tensor:
-        """Run one Euler denoising step through the 18-layer Gemma-300M AdaRMS Expert under ``no_grad()``."""
-        with ttml_no_grad():
+        """Run one Euler denoising step through the 18-layer Gemma-300M AdaRMS Expert."""
+        from contextlib import nullcontext
+
+        grad_ctx = nullcontext() if enable_grad else ttml_no_grad()
+        with grad_ctx:
             return self.forward(
                 noisy_actions=noisy_actions,
                 time_emb_sin=time_emb_sin,

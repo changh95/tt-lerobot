@@ -102,6 +102,7 @@ def resolve_effective_engine(
     requested_engine: Optional[str] = None,
     *,
     rtc_trained: bool = False,
+    rtc_enabled: bool = False,
     backend: Any = None,
     backend_spec: Optional[str] = None,
     has_fallback: bool = False,
@@ -116,10 +117,11 @@ def resolve_effective_engine(
     if eng not in ("auto", "ttml", "megakernel"):
         raise ValueError(f"Unsupported TT_LEROBOT_ENGINE={eng!r}; expected 'auto', 'ttml', or 'megakernel'.")
 
+    needs_ttml_rtc = bool(rtc_trained or rtc_enabled)
     if eng == "auto":
         if (
             policy_type == "pi05"
-            and not rtc_trained
+            and not needs_ttml_rtc
             and is_pi05_megakernel_available(backend=backend, backend_spec=backend_spec)
         ):
             return "megakernel"
@@ -133,13 +135,12 @@ def resolve_effective_engine(
             )
         explicit_custom_backend = backend is not None or bool(backend_spec or os.environ.get("TT_PI05_BACKEND"))
         backend_supports_rtc = bool(getattr(backend, "supports_rtc_trained", False)) if backend is not None else False
-        if rtc_trained and not has_fallback and not backend_supports_rtc and not explicit_custom_backend:
+        if needs_ttml_rtc and not has_fallback and not backend_supports_rtc and not explicit_custom_backend:
             raise ValueError(
                 "TT_LEROBOT_ENGINE='megakernel' (changh95/tt-pi-0.5 PI05MegakernelTTNN) currently supports "
-                "chunk-only execution (supports_rtc_trained=False), but this deployment requests RTC mode='trained'.\n"
-                "Fix: set TT_LEROBOT_ENGINE='ttml' (built-in Blackhole ttml engine with full rtc_trained hard-prefix "
-                "conditioning) or TT_LEROBOT_ENGINE='auto' (automatically selects megakernel for chunk-only pi05 and "
-                "ttml for rtc_trained)."
+                "chunk-only execution (supports_rtc_trained=False), but this deployment requests RTC.\n"
+                "Fix: set TT_LEROBOT_ENGINE='ttml' (built-in Blackhole ttml engine with full rtc_trained and "
+                "rtc_guided support) or TT_LEROBOT_ENGINE='auto'."
             )
     return eng
 

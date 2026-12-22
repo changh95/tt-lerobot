@@ -49,6 +49,8 @@ class TTSmolVLAInferenceEngine:
         self.tt_model = SmolVLAFlowMatchingTTML(self.tt_cfg)
         self.tt_model.load_from_smolvla_policy(pt_policy)
         self.tt_model.eval()
+        for p in self.tt_model.parameters().values():
+            p.set_requires_grad(False)
         self.tt_vision: Optional[SigLIPVisionTTNN] = (
             SigLIPVisionTTNN.from_smolvla_policy(pt_policy) if use_tt_vision else None
         )
@@ -179,8 +181,16 @@ class TTSmolVLAInferenceEngine:
             prefix_pad_tail=prefix_pad_tail,
         )
 
-        # 3. Euler integration (each denoise_step runs only the 16-layer Action Expert on Blackhole)
-        def _denoise_step(input_x_t: torch.Tensor, current_timestep: torch.Tensor) -> torch.Tensor:
+        # 3. Euler integration (supports chunk mode AND on-device Blackhole RTC mode='guided' VJP)
+        rtc_guided = bool(
+            hasattr(m, "_rtc_enabled")
+            and m._rtc_enabled()
+            and m.rtc_processor is not None
+            and getattr(m.rtc_processor.rtc_config, "mode", "guided") == "guided"
+            and kwargs.get("prev_chunk_left_over") is not None
+        )
+
+        def _denoise_tt(x_t_tt: ttml.autograd.Tensor, current_timestep: torch.Tensor) -> ttml.autograd.Tensor:
             time_emb = create_sinusoidal_pos_embedding(
                 current_timestep,
                 self.tt_cfg.expert_hidden_size,
@@ -191,8 +201,8 @@ class TTSmolVLAInferenceEngine:
             time_emb_np = (
                 time_emb[:, None, :].expand(bsize, seq_s, self.tt_cfg.expert_hidden_size).numpy().astype(np.float32)
             )
-            tt_v = self.tt_model.denoise_step(
-                noisy_actions=_upload_bf16(input_x_t.float().cpu().numpy()[:, None, :, :]),
+            return self.tt_model.denoise_step(
+                noisy_actions=x_t_tt,
                 time_emb=_upload_bf16(time_emb_np[:, None, :, :]),
                 vlm_kv_cache=vlm_kv_cache,
                 mask_full=mask_full,
@@ -201,12 +211,28 @@ class TTSmolVLAInferenceEngine:
                 sin_exp=sin_exp,
                 cos_exp_local=cos_exp_local,
                 sin_exp_local=sin_exp_local,
+                enable_grad=rtc_guided,
             )
-            v_np = tt_v.to_numpy(ttnn.DataType.FLOAT32)[:, 0, :, :]
-            return torch.from_numpy(v_np).to(device=device, dtype=torch.float32)
+
+        if rtc_guided:
+            from tt_lerobot.serve.rtc_guided import make_tt_rtc_guided_step
+
+            step_fn = make_tt_rtc_guided_step(
+                _denoise_tt,
+                rtc_processor=m.rtc_processor,
+                prev_chunk_left_over=kwargs.get("prev_chunk_left_over"),
+                inference_delay=kwargs.get("inference_delay"),
+                execution_horizon=kwargs.get("execution_horizon"),
+                device=device,
+            )
+        else:
+            def step_fn(input_x_t: torch.Tensor, current_timestep: torch.Tensor) -> torch.Tensor:
+                tt_v = _denoise_tt(_upload_bf16(input_x_t.float().cpu().numpy()[:, None, :, :]), current_timestep)
+                v_np = tt_v.to_numpy(ttnn.DataType.FLOAT32)[:, 0, :, :]
+                return torch.from_numpy(v_np).to(device=device, dtype=torch.float32)
 
         return euler_integrate(
-            _denoise_step,
+            step_fn,
             noise,
             cfg.num_steps,
             rtc_processor=m.rtc_processor,
@@ -227,6 +253,8 @@ class TTPI05InferenceEngine:
         self.tt_model = PI05FlowMatchingTTML(self.tt_cfg)
         self.tt_model.load_from_pi05_policy(pt_policy)
         self.tt_model.eval()
+        for p in self.tt_model.parameters().values():
+            p.set_requires_grad(False)
         self.tt_vision: Optional[SigLIPVisionTTNN] = (
             SigLIPVisionTTNN.from_pi05_policy(pt_policy) if use_tt_vision else None
         )
@@ -305,8 +333,8 @@ class TTPI05InferenceEngine:
             sin_prefix=sin_prefix,
         )
 
-        # 3. Handle training-time RTC hard-prefix conditioning (forward-only, zero backward!)
-        rtc_mode = "guided"
+        # 3. Handle BOTH RTC mode='trained' (hard-prefix) AND RTC mode='guided' (on-device Blackhole VJP!)
+        rtc_guided = False
         trained_prefix = trained_prefix_mask = None
         if m._rtc_enabled():
             if m.rtc_processor is None:
@@ -324,17 +352,15 @@ class TTPI05InferenceEngine:
                     int(kwargs.get("inference_delay") or 0),
                     training_max_delay,
                 )
+            elif rtc_mode == "guided":
+                rtc_guided = kwargs.get("prev_chunk_left_over") is not None
             else:
-                raise NotImplementedError(
-                    "Blackhole TTPI05InferenceEngine supports mode='chunk' and mode='rtc_trained' "
-                    "(forward-only hard-prefix conditioning). Use rtc_trained checkpoints trained via "
-                    "tt-lerobot-train-pi05 --rtc_training_max_delay > 0."
-                )
+                raise ValueError(f"Unsupported RTC mode: {rtc_mode!r} (expected 'trained' or 'guided')")
 
-        # 4. Euler integration (each denoise_step runs only the 18-layer Gemma-300M AdaRMS Expert on Blackhole)
+        # 4. Euler integration (18-layer Gemma-300M AdaRMS Expert on Blackhole)
         expert_width = self.tt_cfg.expert_width
 
-        def _denoise_step(input_x_t: torch.Tensor, current_timestep: torch.Tensor) -> torch.Tensor:
+        def _denoise_tt(x_t_tt: ttml.autograd.Tensor, current_timestep: torch.Tensor) -> ttml.autograd.Tensor:
             time_emb_sin = create_sinusoidal_pos_embedding(
                 current_timestep,
                 expert_width,
@@ -343,23 +369,39 @@ class TTPI05InferenceEngine:
                 device=torch.device("cpu"),
             ).float()
             if time_emb_sin.ndim == 2:
-                time_np = time_emb_sin.numpy()[:, None, None, :]  # [B, 1, 1, 1024]
+                time_np = time_emb_sin.numpy()[:, None, None, :]
             else:
-                time_np = time_emb_sin.numpy()[:, None, :, :]  # [B, 1, 50, 1024] (RTC per-token!)
+                time_np = time_emb_sin.numpy()[:, None, :, :]
 
-            tt_v = self.tt_model.denoise_step(
-                noisy_actions=_upload_bf16(input_x_t.float().cpu().numpy()[:, None, :, :]),
+            return self.tt_model.denoise_step(
+                noisy_actions=x_t_tt,
                 time_emb_sin=_upload_bf16(time_np),
                 vlm_kv_cache=vlm_kv_cache,
                 mask_action=mask_action,
                 cos_exp=cos_exp,
                 sin_exp=sin_exp,
+                enable_grad=rtc_guided,
             )
-            v_np = tt_v.to_numpy(ttnn.DataType.FLOAT32)[:, 0, :, :]
-            return torch.from_numpy(v_np).to(device=device, dtype=torch.float32)
+
+        if rtc_guided:
+            from tt_lerobot.serve.rtc_guided import make_tt_rtc_guided_step
+
+            step_fn = make_tt_rtc_guided_step(
+                _denoise_tt,
+                rtc_processor=m.rtc_processor,
+                prev_chunk_left_over=kwargs.get("prev_chunk_left_over"),
+                inference_delay=kwargs.get("inference_delay"),
+                execution_horizon=kwargs.get("execution_horizon"),
+                device=device,
+            )
+        else:
+            def step_fn(input_x_t: torch.Tensor, current_timestep: torch.Tensor) -> torch.Tensor:
+                tt_v = _denoise_tt(_upload_bf16(input_x_t.float().cpu().numpy()[:, None, :, :]), current_timestep)
+                v_np = tt_v.to_numpy(ttnn.DataType.FLOAT32)[:, 0, :, :]
+                return torch.from_numpy(v_np).to(device=device, dtype=torch.float32)
 
         return euler_integrate(
-            _denoise_step,
+            step_fn,
             noise,
             num_steps,
             rtc_processor=m.rtc_processor,
@@ -383,6 +425,8 @@ class TTPI0InferenceEngine:
         self.tt_model = PI0FlowMatchingTTML(self.tt_cfg)
         self.tt_model.load_from_pi0_policy(pt_policy)
         self.tt_model.eval()
+        for p in self.tt_model.parameters().values():
+            p.set_requires_grad(False)
         self.tt_vision: Optional[SigLIPVisionTTNN] = (
             SigLIPVisionTTNN.from_pi05_policy(pt_policy) if use_tt_vision else None
         )
@@ -450,8 +494,17 @@ class TTPI0InferenceEngine:
         )
         state_tt = _upload_bf16(state.float().cpu().numpy()[:, None, None, :])
         expert_width = self.tt_cfg.expert_width
+        rtc_guided = bool(
+            hasattr(m, "_rtc_enabled")
+            and m._rtc_enabled()
+            and m.rtc_processor is not None
+            and getattr(m.rtc_processor.rtc_config, "mode", "guided") == "guided"
+            and kwargs.get("prev_chunk_left_over") is not None
+        )
 
-        def _denoise_step(input_x_t: torch.Tensor, current_timestep: torch.Tensor) -> torch.Tensor:
+        def _denoise_tt(x_t_tt: ttml.autograd.Tensor, current_timestep: torch.Tensor) -> ttml.autograd.Tensor:
+            from contextlib import nullcontext
+
             time_emb = create_sinusoidal_pos_embedding(
                 current_timestep,
                 expert_width,
@@ -460,25 +513,44 @@ class TTPI0InferenceEngine:
                 device=torch.device("cpu"),
             ).float()
             time_exp_np = time_emb[:, None, :].expand(bsize, seq_s, expert_width).numpy().astype(np.float32)
-            with ttml.common.utils.no_grad():
-                tt_v = self.tt_model(
+            grad_ctx = nullcontext() if rtc_guided else ttml.common.utils.no_grad()
+            with grad_ctx:
+                return self.tt_model(
                     state=state_tt,
-                    noisy_actions=_upload_bf16(input_x_t.float().cpu().numpy()[:, None, :, :]),
+                    noisy_actions=x_t_tt,
                     time_emb_expanded=_upload_bf16(time_exp_np[:, None, :, :]),
                     mask_suffix=mask_s,
                     cos_exp=cos_e,
                     sin_exp=sin_e,
                     precomputed_vlm_kv=vlm_kv_cache,
                 )
-            v_np = tt_v.to_numpy(ttnn.DataType.FLOAT32)[:, 0, :, :]
-            return torch.from_numpy(v_np).to(device=device, dtype=torch.float32)
+
+        if rtc_guided:
+            from tt_lerobot.serve.rtc_guided import make_tt_rtc_guided_step
+
+            step_fn = make_tt_rtc_guided_step(
+                _denoise_tt,
+                rtc_processor=m.rtc_processor,
+                prev_chunk_left_over=kwargs.get("prev_chunk_left_over"),
+                inference_delay=kwargs.get("inference_delay"),
+                execution_horizon=kwargs.get("execution_horizon"),
+                device=device,
+            )
+        else:
+            def step_fn(input_x_t: torch.Tensor, current_timestep: torch.Tensor) -> torch.Tensor:
+                tt_v = _denoise_tt(_upload_bf16(input_x_t.float().cpu().numpy()[:, None, :, :]), current_timestep)
+                v_np = tt_v.to_numpy(ttnn.DataType.FLOAT32)[:, 0, :, :]
+                return torch.from_numpy(v_np).to(device=device, dtype=torch.float32)
 
         return euler_integrate(
-            _denoise_step,
+            step_fn,
             noise,
             num_steps,
             rtc_processor=m.rtc_processor,
             rtc_enabled=False,
+            inference_delay=kwargs.get("inference_delay"),
+            prev_chunk_left_over=kwargs.get("prev_chunk_left_over"),
+            execution_horizon=kwargs.get("execution_horizon"),
         )
 
 
@@ -643,11 +715,13 @@ def attach_tt_inference(
 
     policy_type = getattr(policy.config, "type", None)
     rtc_cfg = getattr(policy.config, "rtc_config", None)
-    rtc_trained = bool(rtc_cfg is not None and getattr(rtc_cfg, "enabled", False) and getattr(rtc_cfg, "mode", None) == "trained")
+    rtc_enabled = bool(rtc_cfg is not None and getattr(rtc_cfg, "enabled", False))
+    rtc_trained = bool(rtc_enabled and getattr(rtc_cfg, "mode", None) == "trained")
     eff_engine = resolve_effective_engine(
         policy_type,
         engine,
         rtc_trained=rtc_trained,
+        rtc_enabled=rtc_enabled,
         backend=backend,
         backend_spec=backend_spec,
         has_fallback=fallback_engine is not None,
