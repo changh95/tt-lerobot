@@ -70,6 +70,80 @@ def _find_tt_pi05_repo(repo_path: Optional[str | Path] = None) -> Optional[Path]
     return None
 
 
+def is_pi05_megakernel_available(
+    *,
+    backend: Any = None,
+    backend_spec: Optional[str] = None,
+    repo_path: Optional[str | Path] = None,
+) -> bool:
+    """Return True if a ``changh95/tt-pi-0.5`` megakernel backend can be resolved without opening a device."""
+    if backend is not None:
+        return True
+    if backend_spec or os.environ.get("TT_PI05_BACKEND"):
+        return True
+    if _find_tt_pi05_repo(repo_path) is not None:
+        return True
+    try:
+        if importlib.util.find_spec("models.experimental.pi0.tt.ttnn_pi05_model") is not None:
+            return True
+    except (ImportError, ModuleNotFoundError):
+        pass
+    for pkg in ("tt_pi05", "tt_pi_0_5", "pi05_ttnn"):
+        try:
+            if importlib.util.find_spec(pkg) is not None:
+                return True
+        except (ImportError, ModuleNotFoundError):
+            continue
+    return False
+
+
+def resolve_effective_engine(
+    policy_type: Optional[str],
+    requested_engine: Optional[str] = None,
+    *,
+    rtc_trained: bool = False,
+    backend: Any = None,
+    backend_spec: Optional[str] = None,
+    has_fallback: bool = False,
+) -> str:
+    """Resolve ``engine`` (``'auto'`` | ``'ttml'`` | ``'megakernel'``) and validate RTC compatibility.
+
+    Call this *before* opening ``ttml.open_device_mesh`` so a ``megakernel`` run can open the
+    Blackhole chip directly via ``open_pi05_device`` (with trace region + worker-L1 cut) without
+    UMD device contention.
+    """
+    eng = (requested_engine or os.environ.get("TT_LEROBOT_ENGINE") or "ttml").strip().lower()
+    if eng not in ("auto", "ttml", "megakernel"):
+        raise ValueError(f"Unsupported TT_LEROBOT_ENGINE={eng!r}; expected 'auto', 'ttml', or 'megakernel'.")
+
+    if eng == "auto":
+        if (
+            policy_type == "pi05"
+            and not rtc_trained
+            and is_pi05_megakernel_available(backend=backend, backend_spec=backend_spec)
+        ):
+            return "megakernel"
+        return "ttml"
+
+    if eng == "megakernel":
+        if policy_type not in (None, "pi05"):
+            raise ValueError(
+                f"engine='megakernel' (changh95/tt-pi-0.5) only supports policy type 'pi05', "
+                f"not {policy_type!r}. Use engine='ttml' or engine='auto'."
+            )
+        explicit_custom_backend = backend is not None or bool(backend_spec or os.environ.get("TT_PI05_BACKEND"))
+        backend_supports_rtc = bool(getattr(backend, "supports_rtc_trained", False)) if backend is not None else False
+        if rtc_trained and not has_fallback and not backend_supports_rtc and not explicit_custom_backend:
+            raise ValueError(
+                "TT_LEROBOT_ENGINE='megakernel' (changh95/tt-pi-0.5 PI05MegakernelTTNN) currently supports "
+                "chunk-only execution (supports_rtc_trained=False), but this deployment requests RTC mode='trained'.\n"
+                "Fix: set TT_LEROBOT_ENGINE='ttml' (built-in Blackhole ttml engine with full rtc_trained hard-prefix "
+                "conditioning) or TT_LEROBOT_ENGINE='auto' (automatically selects megakernel for chunk-only pi05 and "
+                "ttml for rtc_trained)."
+            )
+    return eng
+
+
 def _ensure_tt_pi05_importable(repo_path: Optional[str | Path] = None) -> Path:
     """Ensure ``models.experimental.pi0`` from ``changh95/tt-pi-0.5`` is importable without clashing with ``tt-metal``."""
     # QuietBox 2 (p300c, 11x10 compute grid) and standard tt-metal runtimes use PI05_DISPATCH=tensix.

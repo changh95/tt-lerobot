@@ -47,8 +47,22 @@ from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.utils import init_logging
 
 from .engines import attach_tt_inference
+from .tt_pi05_adapter import resolve_effective_engine
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_server_engine(cfg: ServerConfig, requested_engine: str | None = None) -> str:
+    """Resolve effective engine ('ttml' | 'megakernel') and fail fast on invalid RTC combinations."""
+    path = resolve_artifact(cfg.model.repo_or_path, cfg.model.revision)
+    policy_cfg = PreTrainedConfig.from_pretrained(path, trust_remote_code=cfg.model.trust_remote_code)
+    modes = tuple(ExecutionMode(mode) for mode in cfg.execution.supported_modes)
+    rtc_trained = ExecutionMode.RTC_TRAINED in modes
+    return resolve_effective_engine(
+        getattr(policy_cfg, "type", None),
+        requested_engine,
+        rtc_trained=rtc_trained,
+    )
 
 
 def load_tt_deployment(
@@ -97,7 +111,13 @@ def load_tt_deployment(
         policy = policy_class.from_pretrained(path, config=policy_cfg)
 
     policy.to("cpu").eval()
-    resolved_engine = engine or os.environ.get("TT_LEROBOT_ENGINE", "ttml")
+    resolved_engine = resolve_effective_engine(
+        policy_cfg.type,
+        engine,
+        rtc_trained=(ExecutionMode.RTC_TRAINED in modes),
+        backend=backend,
+        backend_spec=backend_spec,
+    )
     resolved_backend_spec = backend_spec or os.environ.get("TT_PI05_BACKEND")
     attach_tt_inference(
         policy,
@@ -164,7 +184,10 @@ def serve(cfg: ServerConfig) -> None:
     """Serve a Blackhole-accelerated LeRobot deployment over Zenoh."""
     init_logging(console_level=cfg.log_level)
     logger.info("TT Blackhole Policy Server lerobot_version=%s protocol=%s", __version__, PROTOCOL_VERSION)
-    resolved_engine = os.environ.get("TT_LEROBOT_ENGINE", "ttml")
+    requested_engine = os.environ.get("TT_LEROBOT_ENGINE", "ttml")
+    resolved_engine = _resolve_server_engine(cfg, requested_engine)
+    if resolved_engine != requested_engine:
+        logger.info("Auto-selected Blackhole inference engine=%s (requested=%s)", resolved_engine, requested_engine)
     opened_ttml_mesh = resolved_engine != "megakernel"
     if opened_ttml_mesh:
         ttml.open_device_mesh(ttml.Mesh((1, 1), ("tp", "dp")))

@@ -407,34 +407,42 @@ def attach_tt_inference(
     backend: Any = None,
     backend_spec: Optional[str] = None,
     use_tt_vision: bool = True,
+    fallback_engine: Any = None,
 ) -> Any:
     """Attach the appropriate Blackhole TTML/TTNN or external megakernel inference engine."""
+    from .tt_pi05_adapter import resolve_effective_engine
+
     policy_type = getattr(policy.config, "type", None)
+    rtc_cfg = getattr(policy.config, "rtc_config", None)
+    rtc_trained = bool(rtc_cfg is not None and getattr(rtc_cfg, "enabled", False) and getattr(rtc_cfg, "mode", None) == "trained")
+    eff_engine = resolve_effective_engine(
+        policy_type,
+        engine,
+        rtc_trained=rtc_trained,
+        backend=backend,
+        backend_spec=backend_spec,
+        has_fallback=fallback_engine is not None,
+    )
     if policy_type == "act":
-        if engine != "ttml":
-            raise ValueError(f"Unsupported engine={engine!r} for ACT (only 'ttml' is supported)")
         eng = TTACTInferenceEngine(policy)
         policy.predict_action_chunk = eng.predict_action_chunk
         policy._tt_inference_engine = eng
         return eng
     if policy_type == "smolvla":
-        if engine != "ttml":
-            raise ValueError(f"Unsupported engine={engine!r} for SmolVLA (only 'ttml' is supported)")
         eng = TTSmolVLAInferenceEngine(policy, use_tt_vision=use_tt_vision)
         policy.model.sample_actions = eng.sample_actions
         policy._tt_inference_engine = eng
         return eng
     if policy_type == "pi05":
-        if engine == "megakernel":
+        if eff_engine == "megakernel":
             from .tt_pi05_adapter import attach_tt_pi05_megakernel
 
             return attach_tt_pi05_megakernel(
                 policy,
                 backend=backend,
                 backend_spec=backend_spec,
+                fallback_engine=fallback_engine,
             )
-        if engine != "ttml":
-            raise ValueError(f"Unsupported engine={engine!r} for pi05 (expected 'ttml' or 'megakernel')")
         eng = TTPI05InferenceEngine(policy, use_tt_vision=use_tt_vision)
         policy.model.sample_actions = eng.sample_actions
         policy._tt_inference_engine = eng
