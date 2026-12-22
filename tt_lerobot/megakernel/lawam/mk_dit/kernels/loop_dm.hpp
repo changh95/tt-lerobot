@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// LaWAM DIT_LOOP megakernel: data-movement helpers shared by BRISC and NCRISC.
+#pragma once
+
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/debug/waypoint.h"
+#include "loop_defs.hpp"
+
+namespace dlx {
+
+constexpr uint32_t SLOTS = get_compile_time_arg_val(CT_SLOTS);
+constexpr uint32_t T16 = 2048, T32 = 4096;
+constexpr uint32_t PAGE_BYTES = PAGE_TILES * T16;
+
+FORCE_INLINE uint32_t rt(uint32_t i) { return get_arg_val<uint32_t>(i); }
+FORCE_INLINE uint32_t ca(uint32_t i) { return get_common_arg_val<uint32_t>(i); }
+
+FORCE_INLINE uint32_t cb_base(uint32_t cb) {
+    const auto& iface = get_local_cb_interface(cb);
+    return (iface.fifo_limit - iface.fifo_size) << cb_addr_shift;
+}
+FORCE_INLINE uint32_t sync_addr(uint32_t w) { return cb_base(CB_SYNC) + w * SYNC_STRIDE; }
+FORCE_INLINE volatile tt_l1_ptr uint32_t* sync_ptr(uint32_t w) {
+    return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sync_addr(w));
+}
+FORCE_INLINE uint32_t sync_read(uint32_t w) {
+    invalidate_l1_cache();
+    asm volatile("" ::: "memory");
+    return *sync_ptr(w);
+}
+FORCE_INLINE uint64_t mcast_addr(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t addr) {
+    if (noc_index == 0) {
+        return NOC_MULTICAST_ADDR(
+            DYNAMIC_NOC_X(0, x0), DYNAMIC_NOC_Y(0, y0), DYNAMIC_NOC_X(0, x1), DYNAMIC_NOC_Y(0, y1), addr);
+    }
+    return NOC_MULTICAST_ADDR(
+        DYNAMIC_NOC_X(1, x1), DYNAMIC_NOC_Y(1, y1), DYNAMIC_NOC_X(1, x0), DYNAMIC_NOC_Y(1, y0), addr);
+}
+FORCE_INLINE void wait_go(uint32_t sem_go_addr) {
+    volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_go_addr);
+    while (true) {
+        invalidate_l1_cache();
+        if (*go >= 1) {
+            break;
+        }
+    }
+}
+
+}  // namespace dlx

@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// LaWAM DINOV3 megakernel, NCRISC (NoC 0): patch + 11-layer weight feeder & column multicast ring.
+#include "dv_dm.hpp"
+
+using namespace dvx;
+
+namespace {
+
+constexpr auto acc_dram = TensorAccessorArgs<CT_ACC0>();
+constexpr uint32_t DEPTH = 4;
+
+FORCE_INLINE uint32_t freed_pages(uint32_t pushed) {
+    const uint32_t out = ring_outstanding_tiles();
+    return pushed - (out + PAGE_TILES - 1) / PAGE_TILES;
+}
+
+void receiver(uint32_t total) {
+    const uint32_t y = rt(A_Y);
+    const uint64_t cred = get_noc_addr(rt(A_FX), rt(A_FY), sync_addr(W_CRED + y));
+    uint32_t granted = 0, pushed = 0;
+    while (pushed < total) {
+        WAYPOINT("NRCV");
+        if (granted < total) {
+            uint32_t lim = freed_pages(pushed) + SLOTS;
+            if (lim > total) {
+                lim = total;
+            }
+            if (lim > granted) {
+                noc_semaphore_inc(cred, lim - granted);
+                granted = lim;
+            }
+        }
+        const uint32_t v = sync_read(W_WVAL);
+        if (v > pushed) {
+            cb_push_back(CB_W, (v - pushed) * PAGE_TILES);
+            pushed = v;
+        }
+    }
+    noc_async_atomic_barrier();
+}
+
+struct Seg {
+    uint32_t addr, p0, np;
+};
+FORCE_INLINE Seg seg_of(uint32_t s) {
+    if (s == 0) {
+        return {ca(C_PARENA), rt(A_P0E), rt(A_NPE)};
+    }
+    return {ca(C_BARENA0 + (s - 1)), rt(A_P0B), rt(A_NPB)};
+}
+
+void feeder(uint32_t total) {
+    const uint32_t fx = rt(A_FX), y0 = rt(A_COLY0), y1 = rt(A_COLY1);
+    constexpr uint32_t nrecv = M - 1;
+    const uint32_t base = cb_base(CB_W);
+    const uint32_t wval = sync_addr(W_WVAL);
+    uint32_t rd_issued = 0, rd_done = 0, mc_done = 0, mc_flushed = 0;
+    uint32_t s = 0, lp = 0;
+    Seg seg = seg_of(0);
+    while (mc_done < total || rd_done < total) {
+        WAYPOINT("NFED");
+        if (rd_done < rd_issued && ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + (rd_done % DEPTH))) {
+            invalidate_l1_cache();
+            ++rd_done;
+            cb_push_back(CB_W, PAGE_TILES);
+        }
+        if (mc_done < rd_done) {
+            uint32_t mn = 0xFFFFFFFFu;
+            for (uint32_t r = 1; r <= nrecv; ++r) {
+                const uint32_t c = sync_read(W_CRED + r);
+                mn = c < mn ? c : mn;
+            }
+            if (mn > mc_done) {
+                if (mc_done - mc_flushed >= N_SRCV) {
+                    noc_async_writes_flushed();
+                    mc_flushed = mc_done;
+                }
+                const uint32_t a = base + (mc_done % SLOTS) * PAGE_BYTES;
+                const uint32_t src = sync_addr(W_SRCV + (mc_done % N_SRCV));
+                noc_async_write_multicast(a, mcast_addr(fx, y0, fx, y1, a), PAGE_BYTES, nrecv, true);
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src) = mc_done + 1;
+                noc_semaphore_set_multicast(src, mcast_addr(fx, y0, fx, y1, wval), nrecv);
+                ++mc_done;
+            }
+        }
+        if (rd_issued < total && rd_issued - rd_done < DEPTH && rd_issued < freed_pages(rd_done) + SLOTS) {
+            bool ok = true;
+            if (rd_issued >= SLOTS) {
+                const uint32_t prev = rd_issued - SLOTS;
+                if (mc_done <= prev) {
+                    ok = false;
+                } else if (mc_flushed <= prev) {
+                    noc_async_writes_flushed();
+                    mc_flushed = mc_done;
+                }
+            }
+            if (ok) {
+                noc_async_read_set_trid(1 + (rd_issued % DEPTH));
+                const auto acc = TensorAccessor(acc_dram, seg.addr, PAGE_BYTES);
+                noc_async_read_page(seg.p0 + lp, acc, base + (rd_issued % SLOTS) * PAGE_BYTES);
+                ++rd_issued;
+                if (++lp == seg.np) {
+                    lp = 0;
+                    ++s;
+                    if (rd_issued < total) {
+                        seg = seg_of(s);
+                    }
+                }
+            }
+        }
+    }
+    noc_async_read_set_trid(0);
+    noc_async_write_barrier();
+}
+
+}  // namespace
+
+void kernel_main() {
+    const uint32_t role = rt(A_ROLE);
+    if (!(role & R_BAND)) {
+        return;
+    }
+    wait_go(get_semaphore(1));
+    const uint32_t nl = ca(C_NL);
+    const uint32_t total = rt(A_NPE) + nl * rt(A_NPB);
+    if (role & R_FEED) {
+        feeder(total);
+    } else {
+        receiver(total);
+    }
+}

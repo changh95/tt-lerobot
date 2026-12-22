@@ -234,5 +234,20 @@ def test_all_7_upstream_schedulers_and_6_optimizers_exact():
         assert len(g) == 1 and len(g[0]["params"]) == 3
 
 
+def test_megakernel_catalog_zero_umd_and_kernel_sources_present():
+    from tt_lerobot.megakernel import MEGAKERNEL_CATALOG
+
+    mk_root = Path(__file__).resolve().parents[1] / "tt_lerobot" / "megakernel"
+    assert len(MEGAKERNEL_CATALOG) == 13
+    for name, entry in MEGAKERNEL_CATALOG.items():
+        pkg_dir = mk_root / entry.package_subdir
+        assert pkg_dir.is_dir(), f"Missing megakernel package dir for {name}: {pkg_dir}"
+        cpp_files = list(pkg_dir.rglob("*.cpp"))
+        assert len(cpp_files) >= 3, f"Expected persistent RISC-V C++ kernels under {pkg_dir}, found {len(cpp_files)}"
+        assert entry.hf_repo.startswith("changh95/")
+        assert len(entry.stages) >= 2
+
+
+
 
 

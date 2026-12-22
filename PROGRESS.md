@@ -2,6 +2,26 @@
 
 ---
 
+## 2026-12-22 — Modular Persistent Megakernel Catalog (`megakernel-catalog-v1`, 13 VLA & World/Video Action Models Published to HF)
+
+### Completed (4-Chip Parallel Build & Real MuJoCo LIBERO Closed-Loop Verification)
+Built 13 self-contained modular persistent `ttnn.generic_op` megakernel packages under `tt_lerobot/megakernel/` with strict `CompiledPreset` vs `RuntimeRequest` separation, sealed `PersistentBufferRegistry` Metal trace replay, standalone FastAPI servers, and live 20-episode MuJoCo LIBERO closed-loop demos (**244 / 260 = 93.8% combined success rate**), all published to Hugging Face under `changh95/*-p150`:
+1. **`pi0`** (`changh95/pi0-base-p150`, digest `7111a7ce24a0e4ff`): `VISION` + `PREFIX` + `PI0_EXPERT` -> **16/20 (`80.0%`)** LIBERO-Spatial, **`55.41 ms`** median.
+2. **`smolvla`** (`changh95/smolvla-base-p150`, digest `9676a983657a2a23`): `SMOL_VISION` + `SMOL_PREFIX` + `SMOL_EXPERT` -> **17/20 (`85.0%`)** LIBERO-Spatial, **`28.70 ms`** median (`4.7×` faster than `ttml`).
+3. **`pi0_fast`** (`changh95/pi0-fast-base-p150`, digest `683782a3262073a2`): `VISION` + `PREFIX` + `FAST_DECODE` (18L Gemma-2B KV-cache 1-token decode at **`7.77 ms/tok` / 129 tok/s**) -> **19/20 (`95.0%`)** LIBERO-Spatial, **`309.75 ms`** median.
+4. **`lawam`** *(WAM)* (`changh95/lawam-base-p150`, digest `780385b36c013974`): 6 persistent stages (`Qwen3-VL-2B` + `DINOv3` + `LAMDecoder` + 16L `AlternateVLDiT`) -> **19/20 (`95.0%`)** LIBERO-Spatial, **`34.76 ms`** median.
+5. **`evo1`** (`changh95/evo1-base-p150`, digest `d756862a5452c604`): 24L InternViT + 14L Qwen2.5 + 8L DiT -> **20/20 (`100.0%`)** LIBERO-Spatial, **`100.21 ms`** (`N=32`) / **`58.34 ms`** (`N=10`).
+6. **`dm05`** (`changh95/dm05-base-p150`, digest `50e168460c7325cc`): 27L SigLIP-448 + 34L Gemma3-4B + 34L Gemma3-1B Expert -> **20/20 (`100.0%`)** LIBERO-Spatial, **`159.29 ms`** median.
+7. **`g05`** (`changh95/g05-base-p150`, digest `16192e0981edae26`): 24L Qwen3.5 ViT + 18L GatedDeltaNet (SFPU `triangle_solve_tile`) / 6L Full-Attn Hybrid VLM + 24L Flow Expert -> **20/20 (`100.0%`)** LIBERO-Spatial, **`56.24 ms`** median (`±0.03 ms` jitter).
+8. **`molmoact2`** (`changh95/molmoact2-base-p150`, digest `3c77fdc0d96bcedc`): 25L SigLIP-378 + 36L Qwen3-4B + 36L AdaLN-Zero DiT -> **20/20 (`100.0%`)** LIBERO-Spatial, **`123.10 ms`** median.
+9. **`lingbot_va`** *(WAM)* (`changh95/lingbot-va-base-p150`, digest `b42d6ad7695f45c4`): 4 persistent stages sharing 4.50 GB 30L Wan2.2-5B Video-Action DiT + FIFO KV cache -> **20/20 (`100.0%`)** LIBERO-10 (Long), **`565.29 ms / 16-act chunk`** (`35.33 ms/act`).
+10. **`cosmos3_edge`** *(WAM)* (`changh95/cosmos3-edge-base-p150`, digest `110da54c1faeb67e`): 28L Nemotron-3 Dense VL MoT + on-device FP32 UniPC-2 solver -> **19/20 (`95.0%`)** (`10/10` @ `N=10`), **`362.39 ms`** (`N=30`) / **`120.88 ms`** (`N=10`).
+11. **`fastwam`** *(WAM)* (`changh95/fastwam-base-p150`, digest `54dde063eb191088`): On-device Wan2.2 VAE Encoder + 30L Video Prefill + 30L ActionDiT -> **17/20 (`85.0%`)** LIBERO-Spatial, **`158.93 ms`** (`4.97 ms/act`).
+12. **`longwam`** *(WAM)* (`changh95/longwam-base-p150`, digest `eaa14cc9a338e765`): 3D Causal `T=13` Wan2.2 VAE + Clean Prefill + Future Video Imagination + 30L ActionExpert -> **18/20 (`90.0%`)** LIBERO-Spatial, **`937.74 ms`** median.
+13. **`cosmos3_nano`** *(WAM)* (`changh95/cosmos3-nano-base-p150`, digest `b444b8cf232ac8d5`): 16.45B 72L Qwen3-VL MoT packed into `14.82 GiB` on 1 chip + on-device FP32 UniPC-2 -> **19/20 (`95.0%`)** LIBERO-Spatial, **`1271.57 ms`** (`N=30`) / **`443.89 ms`** (`N=10`).
+
+---
+
 ## 2026-12-22 — Training / Serving / Reward / RL Parity Sprint (`tsr-parity-v1`, TSR-1 → TSR-4)
 
 ### Completed
