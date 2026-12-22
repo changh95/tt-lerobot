@@ -583,6 +583,7 @@ def extract_pi05_inputs(
     time: Optional[torch.Tensor] = None,
     prefix_mask: Optional[torch.Tensor] = None,
     dp_mapper=None,
+    sample_weights: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Prepare Blackhole device tensors for one π0.5 training step via unmodified upstream preprocessing."""
     from lerobot.policies.common.flow_matching import FlowConvention, make_flow_matching_inputs
@@ -679,7 +680,12 @@ def extract_pi05_inputs(
     cos_exp, sin_exp = build_hf_rope_cos_sin(pos_exp, head_dim, 10_000.0, mapper=dp_mapper)
 
     dp_size = ttml.mesh().axis_size("dp") if (dp_mapper is not None and ttml.maybe_mesh() is not None) else 1
-    valid_count_per_shard = float(loss_mask_np.sum()) / float(dp_size)
+    if sample_weights is not None:
+        from tt_lerobot.train.train_utils import apply_sample_weights_to_loss_mask
+
+        loss_mask_np, valid_count_per_shard = apply_sample_weights_to_loss_mask(loss_mask_np, sample_weights, dp_size)
+    else:
+        valid_count_per_shard = float(loss_mask_np.sum()) / float(dp_size)
 
     return {
         "prefix_embs": _upload(prefix_embs_np[:, None, :, :]),

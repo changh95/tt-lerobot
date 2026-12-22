@@ -32,6 +32,19 @@
   4. `Robometer-4B` & Zero-Shot `TOPReward`: Native Blackhole `ttnn` prefill (`14.9×` & `10.0×` single-chip speedup) + 4-chip episode-parallel `tt-lerobot-score` (`47.78 frames/s`).
   5. Inference & Eval Deepening: On-device Blackhole `ttnn` SigLIP (`14.3×` SmolVLA, `25.8×` `π0.5` SO400M), `tt-pi-0.5` megakernel adapter, and closed-loop `tt-lerobot-eval` (`gym_pusht/PushT-v0`).
 
+## 2026-12-22 — Milestone 3 Complete (`milestone-3-rabc-resume`: Closed-Loop Blackhole `Robometer-4B` → `RABC`, `grad_accum`, Exact AdamW Resume, & JSONL/Trackio/WandB Logging)
+
+### Completed
+- **Shared Production Trainer Utilities (`tt_lerobot/train/train_utils.py`)**:
+  - **RABC Sample Weighting (`build_rabc_weighter`, `apply_sample_weights_to_loss_mask`)**: wraps unmodified upstream `lerobot.rewards.RABCWeights`, auto-selecting `*.progress` (e.g. `robometer.progress`) from native `scores/<name>.parquet` and folding per-sample weights into `loss_mask` to match upstream `(per_sample_loss * sample_weights).mean()` identically across 1-chip and 4-chip DDP (`< 1e-5` exact match).
+  - **Exact Resumable Checkpointing (`save_training_state`, `load_training_state`)**: persists trainable weights (`param::*`), `ttml.optimizers.AdamW` first/second moments (`exp_avg::*`, `exp_avg_sq::*`) & optimizer step counter, global step, and NumPy/PyTorch RNGs to `training_state.safetensors` + `training_state.json` (anonymous-RAM KMD 2.9.0 safe, supporting both 1-chip and 4-chip replicated meshes).
+  - **Structured Logging (`MetricsLogger`)**: streams per-step metrics to `metrics.jsonl` (`--log_jsonl`) with optional `trackio` (`--trackio_project`) and `wandb` (`--wandb_project`) sinks.
+- **Wired Across Both `tt-lerobot-train` (`smolvla_trainer.py`) and `tt-lerobot-train-pi05` (`pi05_trainer.py`)**:
+  - Added `--dataset.root`, `--rabc_score_name`, `--rabc_signal`, `--rabc_kappa`, `--grad_accum_steps` (zero extra Blackhole DRAM via per-microbatch `reset_graph()`), `--save_freq`, `--resume_from`, `--log_jsonl`, `--trackio_project`, and `--wandb_project`.
+- **End-to-End Hardware Verification (`tests/test_rabc_and_resume.py` + 4-Chip `π0.5` Smoke) — 2/2 PASS**:
+  - **Full Closed Blackhole Loop (`SmolVLA`, Chip 0)**: `tt-lerobot-score` (`Robometer-4B` on `lerobot/svla_so101_pickplace` Ep 0) → `tt-lerobot-train --rabc_score_name robometer --grad_accum_steps 2 --save_freq 6 --steps 12` → `--resume_from checkpoint_step_000006`: **`step7_diff = 0.000000`** (bit-exact first resumed forward!), **`max_traj_diff = 0.002930`** across all 6 resumed steps, 12/12 `metrics.jsonl` rows verified with `rabc_mean_weight` & `effective_batch_size=8`.
+  - **4-Chip DDP `π0.5` (`grad_accum=2`, `eff_bs=8`, `save_freq=2` → `--resume_from`)**: **`32.25 samples/s` device throughput**, resumed steps 3–4 mean loss `0.25261` vs uninterrupted `0.25249`, **`max_shard_diff = 0.000000`**.
+
 ## 2026-12-22 — Milestone 2 Complete (`milestone-2-pi05-megakernel`: Live `changh95/tt-pi-0.5` 53 ms Megakernel in LeRobot + Zenoh)
 
 ### Completed

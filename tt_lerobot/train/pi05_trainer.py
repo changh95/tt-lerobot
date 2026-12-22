@@ -4,15 +4,16 @@ Supports:
   - Pretrained ``lerobot/pi05_base`` or ``lerobot/pi05_libero`` weights (14.47 GB safetensors,
     loaded cleanly into anonymous RAM per QuietBox 2 ADR-0004 guardrails)
   - Unmodified upstream ``LeRobotDataset`` v3 & ``PI05Policy`` pre/post processors
-    (``Pi05PrepareStateTokenizerProcessorStep``, ``rename_stats``, ``--rename_map``, ``--empty_cameras``)
   - 1-chip (``--chips 1``) and 4-chip QuietBox 2 DDP (``--chips 4``, ``bh_1_4_line_ring.textproto``)
+  - On-device Blackhole ``ttnn`` SigLIP-SO400M (1-chip & 4-chip data-parallel) for both
+    ``--cache_vision`` and online uncached training
   - Gemma-300M AdaRMS Action Expert fine-tuning (``--lora_rank 0``) OR PaliGemma-2B VLM LoRA +
     Gemma-300M Action Expert fine-tuning (``--lora_rank 8``)
-  - Training-time Real-Time Chunking (``--rtc_training_max_delay 8``) producing ``rtc_trained``
-    checkpoints directly servable by ``lerobot-policy-server``
-  - Optional ``--cache_vision`` mode (precomputes frozen SigLIP + PaliGemma token prefix once)
-  - Native LeRobot checkpoint export (``save_pretrained`` + processor JSONs) loadable directly
-    by unmodified ``PI05Policy.from_pretrained`` and ``changh95/tt-pi-0.5``
+  - Training-time Real-Time Chunking (``--rtc_training_max_delay 8``)
+  - RABC sample weighting (``--rabc_score_name`` consuming native ``scores/<name>.parquet``)
+  - Gradient accumulation (``--grad_accum_steps``), periodic checkpoints (``--save_freq``),
+    exact resumable training state (``--resume_from``), and JSONL / Trackio / WandB logging
+  - Native LeRobot checkpoint export loadable by ``PI05Policy.from_pretrained`` and ``changh95/tt-pi-0.5``
 """
 
 from __future__ import annotations
@@ -33,12 +34,12 @@ import ttnn
 
 from lerobot.configs.types import FeatureType
 from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
-from lerobot.utils.feature_utils import dataset_to_policy_features
 from lerobot.policies.factory import make_policy, make_pre_post_processors
 from lerobot.policies.pi05.configuration_pi05 import PI05Config
 from lerobot.policies.pi05.modeling_pi05 import PI05Policy, _sample_training_rtc_prefix_mask
 from lerobot.processor import rename_stats
 from lerobot.utils.constants import ACTION, OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS
+from lerobot.utils.feature_utils import dataset_to_policy_features
 
 from tt_lerobot.models.pi05_ttml import (
     PI05FlowMatchingTTML,
@@ -49,26 +50,35 @@ from tt_lerobot.models.siglip_ttnn import SigLIPVisionTTNN
 from tt_lerobot.ops.attention import make_attention_mask_tensor
 from tt_lerobot.ops.losses import masked_mse_loss
 from tt_lerobot.ops.rope import build_hf_rope_cos_sin
+from tt_lerobot.train.train_utils import (
+    MetricsLogger,
+    apply_sample_weights_to_loss_mask,
+    build_rabc_weighter,
+    load_training_state,
+    save_training_state,
+)
 
 
 @dataclass
 class PI05TrainConfig:
     dataset_repo_id: str = "lerobot/svla_so101_pickplace"
+    dataset_root: Optional[str] = None
     policy_path: Optional[str] = "lerobot/pi05_base"
     episodes: Optional[List[int]] = None
     output_dir: str = "outputs/pi05_ttml"
     steps: int = 100
-    batch_size: int = 4  # Global batch size (must be divisible by chips)
+    batch_size: int = 4  # Global micro-batch size (must be divisible by chips)
+    grad_accum_steps: int = 1
     lr: float = 2.5e-5
     min_lr: float = 2.5e-6
     warmup_steps: int = 10
     weight_decay: float = 1e-10
     grad_clip_norm: float = 1.0
-    lora_rank: int = 0  # 0 = frozen PaliGemma-2B + full Gemma-300M AdaRMS Expert; >0 = VLM LoRA + Expert
+    lora_rank: int = 0
     lora_alpha: float = 16.0
     rtc_training_max_delay: int = 0
     knowledge_insulation: bool = False
-    chips: int = 1  # 1 or 4 (P300_X2 1x4 ring DDP)
+    chips: int = 1
     cache_vision: bool = False
     cache_file: Optional[str] = None
     max_cached_samples: int = 128
@@ -78,6 +88,15 @@ class PI05TrainConfig:
     rename_map: Optional[Dict[str, str]] = None
     empty_cameras: int = 0
     use_tt_vision: bool = True
+    # Production features (Milestone 3)
+    rabc_score_name: Optional[str] = None
+    rabc_signal: Optional[str] = None
+    rabc_kappa: float = 0.01
+    save_freq: int = 0
+    resume_from: Optional[str] = None
+    log_jsonl: Optional[str] = None
+    trackio_project: Optional[str] = None
+    wandb_project: Optional[str] = None
     save_checkpoint: bool = True
     verify_export: bool = True
 
@@ -131,9 +150,6 @@ def _load_upstream_pi05(
     policy_cfg.train_expert_only = train_cfg.lora_rank == 0
     policy_cfg.rtc_training_max_delay = train_cfg.rtc_training_max_delay
     rename_map = train_cfg.rename_map or {}
-    # Sync input/output features to the target dataset (after rename_map) so exported
-    # config.json matches the target robot's exact state/action dims and camera keys
-    # for unmodified lerobot-policy-server admission.
     ds_policy_feats = dataset_to_policy_features(ds_meta.features)
     renamed_ds_feats = {rename_map.get(k, k): v for k, v in ds_policy_feats.items()}
     policy_cfg.output_features = {k: v for k, v in renamed_ds_feats.items() if v.type is FeatureType.ACTION}
@@ -204,6 +220,7 @@ def _precompute_pi05_prefix_cache(
                 batch_idx = indices[start : start + chunk_sz]
                 items = [dataset[int(i)] for i in batch_idx]
                 raw_batch = torch.utils.data.default_collate(items)
+                global_idx = raw_batch.get("index")
                 batch = preprocessor(raw_batch)
 
                 images, img_masks = pt_policy._preprocess_images(batch)
@@ -235,13 +252,15 @@ def _precompute_pi05_prefix_cache(
                     else np.zeros((bsize, seq_s), dtype=bool)
                 )
                 for j in range(bsize):
+                    g_idx = int(global_idx[j]) if global_idx is not None else int(batch_idx[j])
                     cached.append(
                         {
-                            "prefix_embs": prefix_fp16[j],  # fp16 [S_p, 2048]
-                            "actions": actions_np[j],  # fp32 [50, 32]
-                            "action_is_pad": pad_np[j],  # bool [50]
-                            "att_2d": att_2d[j],  # bool [S_p+50, S_p+50]
-                            "pos_ids": pos_ids[j],  # int64 [S_p+50]
+                            "index": np.int64(g_idx),
+                            "prefix_embs": prefix_fp16[j],
+                            "actions": actions_np[j],
+                            "action_is_pad": pad_np[j],
+                            "att_2d": att_2d[j],
+                            "pos_ids": pos_ids[j],
                             "seq_p": np.int32(seq_p),
                         }
                     )
@@ -258,6 +277,7 @@ def _build_pi05_inputs_from_cache(
     pt_policy: PI05Policy,
     rng: np.random.Generator,
     dp_mapper=None,
+    sample_weights: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     from lerobot.policies.common.flow_matching import FlowConvention, make_flow_matching_inputs
     from lerobot.policies.common.vla_utils import create_sinusoidal_pos_embedding
@@ -327,7 +347,7 @@ def _build_pi05_inputs_from_cache(
     cos_exp, sin_exp = build_hf_rope_cos_sin(pos_exp, head_dim, 10_000.0, mapper=dp_mapper)
 
     dp_size = ttml.mesh().axis_size("dp") if (dp_mapper is not None and ttml.maybe_mesh() is not None) else 1
-    valid_count_per_shard = float(loss_mask_np.sum()) / float(dp_size)
+    loss_mask_np, valid_count_per_shard = apply_sample_weights_to_loss_mask(loss_mask_np, sample_weights, dp_size)
 
     return {
         "prefix_embs": _upload(prefix_np[:, None, :, :]),
@@ -345,16 +365,32 @@ def _build_pi05_inputs_from_cache(
     }
 
 
+def _export_pi05_checkpoint(
+    export_dir: Path,
+    tt_model: PI05FlowMatchingTTML,
+    pt_policy: PI05Policy,
+    preprocessor: Any,
+    postprocessor: Any,
+) -> None:
+    export_dir.mkdir(parents=True, exist_ok=True)
+    tt_model.export_to_pi05_policy(pt_policy)
+    pt_policy.save_pretrained(export_dir)
+    preprocessor.save_pretrained(export_dir)
+    postprocessor.save_pretrained(export_dir)
+
+
 def train_pi05_ttml(cfg: PI05TrainConfig) -> Dict[str, Any]:
     """Run π0.5 (~3.3B) fine-tuning on 1 or 4 Blackhole chips and export native LeRobot checkpoint."""
     if cfg.batch_size % cfg.chips != 0:
         raise ValueError(f"Global batch_size ({cfg.batch_size}) must be divisible by chips ({cfg.chips})")
+    if cfg.grad_accum_steps < 1:
+        raise ValueError(f"grad_accum_steps must be >= 1, got {cfg.grad_accum_steps}")
 
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
 
-    ds_meta = LeRobotDatasetMetadata(cfg.dataset_repo_id)
+    ds_meta = LeRobotDatasetMetadata(cfg.dataset_repo_id, root=cfg.dataset_root)
     fps = ds_meta.fps
     chunk_size = 50
     if cfg.policy_path:
@@ -363,14 +399,37 @@ def train_pi05_ttml(cfg: PI05TrainConfig) -> Dict[str, Any]:
 
     dataset = LeRobotDataset(
         cfg.dataset_repo_id,
+        root=cfg.dataset_root,
         episodes=cfg.episodes,
         delta_timestamps=delta_timestamps,
     )
     pt_policy, preprocessor, postprocessor = _load_upstream_pi05(cfg, ds_meta, dataset)
+    eff_bs = cfg.batch_size * cfg.grad_accum_steps
     print(
         f"[pi05-train] dataset={cfg.dataset_repo_id} frames={len(dataset)} episodes={cfg.episodes or 'all'} "
-        f"chips={cfg.chips} global_bs={cfg.batch_size} lora_rank={cfg.lora_rank} "
-        f"rtc_delay={cfg.rtc_training_max_delay}"
+        f"chips={cfg.chips} micro_bs={cfg.batch_size} grad_accum={cfg.grad_accum_steps} eff_bs={eff_bs} "
+        f"lora_rank={cfg.lora_rank} rtc_delay={cfg.rtc_training_max_delay}"
+    )
+
+    rabc_weighter = None
+    if cfg.rabc_score_name:
+        rabc_weighter = build_rabc_weighter(
+            dataset,
+            cfg.rabc_score_name,
+            signal_name=cfg.rabc_signal,
+            chunk_size=chunk_size,
+            kappa=cfg.rabc_kappa,
+        )
+
+    out_root = Path(cfg.output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    jsonl_path = Path(cfg.log_jsonl) if cfg.log_jsonl else (out_root / "metrics.jsonl")
+    metrics_logger = MetricsLogger(
+        jsonl_path=jsonl_path,
+        trackio_project=cfg.trackio_project,
+        wandb_project=cfg.wandb_project,
+        run_name=out_root.name,
+        config=asdict(cfg),
     )
 
     ttml.open_device_mesh(ttml.Mesh((1, cfg.chips), ("tp", "dp")))
@@ -466,69 +525,163 @@ def train_pi05_ttml(cfg: PI05TrainConfig) -> Dict[str, Any]:
         )
         opt = ttml.optimizers.AdamW(trainable, opt_cfg)
 
+        start_step = 0
+        if cfg.resume_from:
+            start_step = load_training_state(
+                cfg.resume_from,
+                trainable_params=trainable,
+                optimizer=opt,
+                rng=rng,
+            )
+
         loss_history: List[float] = []
         device_step_times: List[float] = []
         wall_step_times: List[float] = []
 
         t_train_start = time.perf_counter()
-        for step in range(cfg.steps):
+        for step in range(start_step, cfg.steps):
             t_wall0 = time.perf_counter()
             cur_lr = _cosine_lr(step, cfg.steps, cfg.lr, cfg.min_lr, cfg.warmup_steps)
             opt.set_lr(cur_lr)
 
-            if cached_samples is not None:
-                b_idx = rng.integers(0, len(cached_samples), size=cfg.batch_size)
-                inputs = _build_pi05_inputs_from_cache(cached_samples, b_idx, pt_policy, rng, dp_mapper=dp_mapper)
-            else:
-                raw_batch = next(loader_iter)
-                proc_batch = preprocessor(raw_batch)
-                inputs = extract_pi05_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper)
-
-            t_dev0 = time.perf_counter()
             opt.zero_grad()
-            v_pred = run_model(
-                noisy_actions=inputs["noisy_actions"],
-                time_emb_sin=inputs["time_emb_sin"],
-                mask_action=inputs["mask_action"],
-                cos_exp=inputs["cos_exp"],
-                sin_exp=inputs["sin_exp"],
-                prefix_embs=inputs["prefix_embs"],
-                mask_prefix=inputs["mask_prefix"],
-                cos_prefix=inputs["cos_prefix"],
-                sin_prefix=inputs["sin_prefix"],
-            )
-            loss = masked_mse_loss(
-                v_pred,
-                inputs["target_velocity"],
-                inputs["loss_mask"],
-                valid_count=inputs["valid_count_per_shard"],
-            )
-            loss.backward(False)
+            step_loss_sum = 0.0
+            dev_dt_accum = 0.0
+            rabc_weight_sum = 0.0
+            rabc_zero_sum = 0
+            rabc_total_n = 0
+
+            for _micro in range(cfg.grad_accum_steps):
+                sample_weights_np = None
+                if cached_samples is not None:
+                    b_idx = rng.integers(0, len(cached_samples), size=cfg.batch_size)
+                    if rabc_weighter is not None:
+                        g_ids = torch.tensor(
+                            [int(cached_samples[int(i)].get("index", int(i))) for i in b_idx],
+                            dtype=torch.long,
+                        )
+                        w_t, r_stats = rabc_weighter.compute_batch_weights({"index": g_ids})
+                        sample_weights_np = w_t.cpu().numpy()
+                        rabc_weight_sum += float(r_stats["mean_weight"]) * cfg.batch_size
+                        rabc_zero_sum += int(r_stats["num_zero_weight"])
+                        rabc_total_n += cfg.batch_size
+                    inputs = _build_pi05_inputs_from_cache(
+                        cached_samples,
+                        b_idx,
+                        pt_policy,
+                        rng,
+                        dp_mapper=dp_mapper,
+                        sample_weights=sample_weights_np,
+                    )
+                else:
+                    raw_batch = next(loader_iter)
+                    if rabc_weighter is not None:
+                        w_t, r_stats = rabc_weighter.compute_batch_weights(raw_batch)
+                        sample_weights_np = w_t.cpu().numpy()
+                        rabc_weight_sum += float(r_stats["mean_weight"]) * cfg.batch_size
+                        rabc_zero_sum += int(r_stats["num_zero_weight"])
+                        rabc_total_n += cfg.batch_size
+                    proc_batch = preprocessor(raw_batch)
+                    inputs = extract_pi05_inputs(
+                        pt_policy,
+                        proc_batch,
+                        dp_mapper=dp_mapper,
+                        sample_weights=sample_weights_np,
+                    )
+
+                t_dev0 = time.perf_counter()
+                v_pred = run_model(
+                    noisy_actions=inputs["noisy_actions"],
+                    time_emb_sin=inputs["time_emb_sin"],
+                    mask_action=inputs["mask_action"],
+                    cos_exp=inputs["cos_exp"],
+                    sin_exp=inputs["sin_exp"],
+                    prefix_embs=inputs["prefix_embs"],
+                    mask_prefix=inputs["mask_prefix"],
+                    cos_prefix=inputs["cos_prefix"],
+                    sin_prefix=inputs["sin_prefix"],
+                )
+                loss = masked_mse_loss(
+                    v_pred,
+                    inputs["target_velocity"],
+                    inputs["loss_mask"],
+                    valid_count=inputs["valid_count_per_shard"],
+                )
+                loss_for_bwd = (
+                    loss
+                    if cfg.grad_accum_steps == 1
+                    else ttml.ops.binary.mul(loss, 1.0 / float(cfg.grad_accum_steps))
+                )
+                loss_for_bwd.backward(False)
+                ttml.autograd.AutoContext.get_instance().reset_graph()
+                dev_dt_accum += time.perf_counter() - t_dev0
+
+                if loss_composer is not None:
+                    micro_loss = float(np.mean(loss.to_numpy(ttnn.DataType.FLOAT32, composer=loss_composer).reshape(-1)))
+                else:
+                    micro_loss = float(loss.to_numpy(ttnn.DataType.FLOAT32).reshape(-1)[0])
+                step_loss_sum += micro_loss
+
+            t_opt0 = time.perf_counter()
             if cfg.chips > 1:
                 ttml.sync_gradients(trainable)
             if cfg.grad_clip_norm > 0:
                 ttml.core.clip_grad_norm(trainable, cfg.grad_clip_norm)
             opt.step()
-            ttml.autograd.AutoContext.get_instance().reset_graph()
+            dev_dt = dev_dt_accum + (time.perf_counter() - t_opt0)
+            wall_dt = time.perf_counter() - t_wall0
 
-            if loss_composer is not None:
-                loss_val = float(np.mean(loss.to_numpy(ttnn.DataType.FLOAT32, composer=loss_composer).reshape(-1)))
-            else:
-                loss_val = float(loss.to_numpy(ttnn.DataType.FLOAT32).reshape(-1)[0])
-
-            t_now = time.perf_counter()
-            dev_dt = t_now - t_dev0
-            wall_dt = t_now - t_wall0
+            loss_val = step_loss_sum / float(cfg.grad_accum_steps)
             loss_history.append(loss_val)
             device_step_times.append(dev_dt)
             wall_step_times.append(wall_dt)
 
-            if step == 0 or (step + 1) % cfg.log_interval == 0 or step == cfg.steps - 1:
-                print(
-                    f"[step {step+1:4d}/{cfg.steps}] loss={loss_val:.5f} lr={cur_lr:.2e} "
-                    f"dev={dev_dt*1000:.1f}ms wall={wall_dt*1000:.1f}ms "
-                    f"({cfg.batch_size / wall_dt:.1f} samples/s)"
+            step_metrics: Dict[str, Any] = {
+                "loss": loss_val,
+                "lr": cur_lr,
+                "dev_ms": dev_dt * 1000.0,
+                "wall_ms": wall_dt * 1000.0,
+                "samples_per_sec_dev": eff_bs / max(dev_dt, 1e-9),
+                "samples_per_sec_wall": eff_bs / max(wall_dt, 1e-9),
+                "effective_batch_size": eff_bs,
+            }
+            if rabc_weighter is not None and rabc_total_n > 0:
+                step_metrics["rabc_mean_weight"] = rabc_weight_sum / float(rabc_total_n)
+                step_metrics["rabc_zero_frac"] = rabc_zero_sum / float(rabc_total_n)
+            metrics_logger.log(step + 1, step_metrics)
+
+            if step == start_step or (step + 1) % cfg.log_interval == 0 or step == cfg.steps - 1:
+                rabc_str = (
+                    f" rabc_w={step_metrics['rabc_mean_weight']:.3f}"
+                    if "rabc_mean_weight" in step_metrics
+                    else ""
                 )
+                print(
+                    f"[step {step+1:4d}/{cfg.steps}] loss={loss_val:.5f} lr={cur_lr:.2e}{rabc_str} "
+                    f"dev={dev_dt*1000:.1f}ms wall={wall_dt*1000:.1f}ms "
+                    f"({eff_bs / wall_dt:.1f} samples/s)"
+                )
+
+            if cfg.save_freq > 0 and (step + 1) % cfg.save_freq == 0 and (step + 1) < cfg.steps:
+                ckpt_step_dir = out_root / f"checkpoint_step_{step + 1:06d}"
+                save_training_state(
+                    ckpt_step_dir,
+                    step=step + 1,
+                    trainable_params=trainable,
+                    optimizer=opt,
+                    chips=cfg.chips,
+                    rng=rng,
+                    extra_meta={"model": "pi05", "loss": loss_val},
+                )
+                if cfg.save_checkpoint:
+                    _export_pi05_checkpoint(
+                        ckpt_step_dir / "pretrained_model",
+                        tt_model,
+                        pt_policy,
+                        preprocessor,
+                        postprocessor,
+                    )
+                print(f"[pi05-train] Saved periodic checkpoint at step {step + 1} to {ckpt_step_dir}")
 
         total_wall = time.perf_counter() - t_train_start
 
@@ -544,14 +697,19 @@ def train_pi05_ttml(cfg: PI05TrainConfig) -> Dict[str, Any]:
                     max_shard_diff = max(max_shard_diff, diff)
             print(f"[pi05-train] 4-chip parameter replication max_diff={max_shard_diff:.6f}")
 
-        export_dir = Path(cfg.output_dir) / "pretrained_model"
+        export_dir = out_root / "pretrained_model"
         if cfg.save_checkpoint:
-            export_dir.mkdir(parents=True, exist_ok=True)
-            tt_model.export_to_pi05_policy(pt_policy)
-            pt_policy.save_pretrained(export_dir)
-            preprocessor.save_pretrained(export_dir)
-            postprocessor.save_pretrained(export_dir)
-            print(f"[pi05-train] Saved native LeRobot π0.5 checkpoint to {export_dir}")
+            _export_pi05_checkpoint(export_dir, tt_model, pt_policy, preprocessor, postprocessor)
+            save_training_state(
+                out_root,
+                step=cfg.steps,
+                trainable_params=trainable,
+                optimizer=opt,
+                chips=cfg.chips,
+                rng=rng,
+                extra_meta={"model": "pi05", "final_loss": loss_history[-1] if loss_history else None},
+            )
+            print(f"[pi05-train] Saved native LeRobot π0.5 checkpoint & resumable training state to {out_root}")
 
         export_verified = False
         if cfg.save_checkpoint and cfg.verify_export:
@@ -569,26 +727,32 @@ def train_pi05_ttml(cfg: PI05TrainConfig) -> Dict[str, Any]:
                 f"chunk shape={tuple(chunk_pred.shape)} step0={chunk_pred[0, 0].numpy().round(3).tolist()}"
             )
 
-        steady_dev_ms = 1000.0 * float(np.median(device_step_times[min(3, len(device_step_times) - 1) :]))
-        steady_wall_ms = 1000.0 * float(np.median(wall_step_times[min(3, len(wall_step_times) - 1) :]))
+        steady_slice = min(3, max(0, len(device_step_times) - 1))
+        steady_dev_ms = 1000.0 * float(np.median(device_step_times[steady_slice:])) if device_step_times else 0.0
+        steady_wall_ms = 1000.0 * float(np.median(wall_step_times[steady_slice:])) if wall_step_times else 0.0
         summary = {
             "config": asdict(cfg),
-            "initial_loss": float(np.mean(loss_history[: min(5, len(loss_history))])),
-            "final_loss": float(np.mean(loss_history[-min(5, len(loss_history)) :])),
+            "start_step": start_step,
+            "completed_steps": cfg.steps,
+            "effective_batch_size": eff_bs,
+            "loss_history": loss_history,
+            "initial_loss": float(np.mean(loss_history[: min(5, len(loss_history))])) if loss_history else None,
+            "final_loss": float(np.mean(loss_history[-min(5, len(loss_history)) :])) if loss_history else None,
             "steady_device_step_ms": steady_dev_ms,
             "steady_wall_step_ms": steady_wall_ms,
-            "steady_samples_per_sec_device": cfg.batch_size / (steady_dev_ms / 1000.0),
-            "steady_samples_per_sec_wall": cfg.batch_size / (steady_wall_ms / 1000.0),
+            "steady_samples_per_sec_device": eff_bs / (steady_dev_ms / 1000.0) if steady_dev_ms > 0 else 0.0,
+            "steady_samples_per_sec_wall": eff_bs / (steady_wall_ms / 1000.0) if steady_wall_ms > 0 else 0.0,
             "total_wall_s": total_wall,
             "max_shard_diff": max_shard_diff,
             "export_verified": export_verified,
+            "rabc_stats": rabc_weighter.get_stats() if rabc_weighter is not None else None,
+            "metrics_jsonl": str(jsonl_path),
         }
-        out_root = Path(cfg.output_dir)
-        out_root.mkdir(parents=True, exist_ok=True)
         (out_root / "train_summary.json").write_text(json.dumps(summary, indent=2))
-        print(f"[pi05-train] Summary: {json.dumps(summary, indent=2)}")
+        print(f"[pi05-train] Summary: {json.dumps({k: v for k, v in summary.items() if k != 'loss_history'}, indent=2)}")
         return summary
     finally:
+        metrics_logger.close()
         if orig_embed_image is not None:
             pt_policy.model.paligemma_with_expert.embed_image = orig_embed_image
         if online_tt_vision is not None:
@@ -599,11 +763,13 @@ def train_pi05_ttml(cfg: PI05TrainConfig) -> Dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train π0.5 (~3.3B) on Tenstorrent Blackhole via tt-train (ttml)")
     parser.add_argument("--dataset.repo_id", dest="dataset_repo_id", default="lerobot/svla_so101_pickplace")
+    parser.add_argument("--dataset.root", dest="dataset_root", default=None)
     parser.add_argument("--policy.path", dest="policy_path", default="lerobot/pi05_base")
     parser.add_argument("--episodes", type=str, default=None)
     parser.add_argument("--output_dir", default="outputs/pi05_ttml")
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--batch_size", type=int, default=4)
+    parser.add_argument("--grad_accum_steps", type=int, default=1)
     parser.add_argument("--lr", type=float, default=2.5e-5)
     parser.add_argument("--min_lr", type=float, default=2.5e-6)
     parser.add_argument("--warmup_steps", type=int, default=10)
@@ -621,7 +787,15 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--rename_map", type=str, default=None)
     parser.add_argument("--empty_cameras", type=int, default=0)
-    parser.add_argument("--no_tt_vision", action="store_true", help="Disable Blackhole ttnn SigLIP (use CPU SigLIP)")
+    parser.add_argument("--no_tt_vision", action="store_true")
+    parser.add_argument("--rabc_score_name", type=str, default=None)
+    parser.add_argument("--rabc_signal", type=str, default=None)
+    parser.add_argument("--rabc_kappa", type=float, default=0.01)
+    parser.add_argument("--save_freq", type=int, default=0)
+    parser.add_argument("--resume_from", type=str, default=None)
+    parser.add_argument("--log_jsonl", type=str, default=None)
+    parser.add_argument("--trackio_project", type=str, default=None)
+    parser.add_argument("--wandb_project", type=str, default=None)
     parser.add_argument("--no_save", action="store_true")
     parser.add_argument("--no_verify_export", action="store_true")
     args = parser.parse_args()
@@ -632,11 +806,13 @@ def main() -> None:
 
     cfg = PI05TrainConfig(
         dataset_repo_id=args.dataset_repo_id,
+        dataset_root=args.dataset_root,
         policy_path=policy_path,
         episodes=episodes,
         output_dir=args.output_dir,
         steps=args.steps,
         batch_size=args.batch_size,
+        grad_accum_steps=args.grad_accum_steps,
         lr=args.lr,
         min_lr=args.min_lr,
         warmup_steps=args.warmup_steps,
@@ -655,6 +831,14 @@ def main() -> None:
         rename_map=rename_map,
         empty_cameras=args.empty_cameras,
         use_tt_vision=not args.no_tt_vision,
+        rabc_score_name=args.rabc_score_name,
+        rabc_signal=args.rabc_signal,
+        rabc_kappa=args.rabc_kappa,
+        save_freq=args.save_freq,
+        resume_from=args.resume_from,
+        log_jsonl=args.log_jsonl,
+        trackio_project=args.trackio_project,
+        wandb_project=args.wandb_project,
         save_checkpoint=not args.no_save,
         verify_export=not args.no_verify_export,
     )

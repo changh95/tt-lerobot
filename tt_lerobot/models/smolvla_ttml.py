@@ -705,6 +705,7 @@ def extract_frozen_prefix_inputs(
     noise: Optional[torch.Tensor] = None,
     time: Optional[torch.Tensor] = None,
     dp_mapper=None,
+    sample_weights: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Prepare device tensors for one SmolVLA training step using unmodified upstream preprocessing.
 
@@ -846,7 +847,12 @@ def extract_frozen_prefix_inputs(
 
     # Per-chip valid_count for masked_mse_loss (under DDP each chip averages its shard equally)
     dp_size = ttml.mesh().axis_size("dp") if (dp_mapper is not None and ttml.maybe_mesh() is not None) else 1
-    valid_count_per_shard = float(loss_mask_np.sum()) / float(dp_size)
+    if sample_weights is not None:
+        from tt_lerobot.train.train_utils import apply_sample_weights_to_loss_mask
+
+        loss_mask_np, valid_count_per_shard = apply_sample_weights_to_loss_mask(loss_mask_np, sample_weights, dp_size)
+    else:
+        valid_count_per_shard = float(loss_mask_np.sum()) / float(dp_size)
 
     return {
         "frozen_prefix_embs": _upload(frozen_prefix_np[:, None, :, :]),
