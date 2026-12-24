@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Stages 2 & 3 (``LW_CLEAN_PREFILL`` & ``LW_VIDEO_IMAGINE``) host driver sharing ONE 4.61 GB Video DiT arena."""
+"""Stages 2 & 3 (``LW_CLEAN_PREFILL`` & ``LW_VIDEO_IMAGINE``) host driver sharing ONE swizzled 4.61 GB Video DiT arena."""
 
 from __future__ import annotations
 
@@ -32,10 +32,11 @@ LV_VID_KERNELS = {r: str(KDIR / f"lv_vid_{r}.cpp") for r in ("ncrisc", "brisc", 
 
 # Must match lv_vid_defs.hpp
 OP_DONE, OP_COPY_CTX, OP_MM, OP_NORM, OP_ATTN, OP_CAST_16_32, OP_CAST_32_16, OP_COPY_32 = range(8)
-MF_LARGEK, MF_WBF16, MF_GELU, MF_RES_ADD, MF_RES_GATE, MF_HAS_BIAS, MF_OUT_FP32, MF_EULER, MF_STEPMOD_GATE = (
-    1, 2, 4, 8, 16, 32, 64, 128, 256
-)
-NF_RMS, NF_ROPE, NF_IN_FP32, NF_AFFINE, NF_STEPMOD, NF_ROPE_FUT = 1, 2, 4, 8, 16, 32
+(
+    MF_LARGEK, MF_WBF16, MF_GELU, MF_RES_ADD, MF_RES_GATE,
+    MF_HAS_BIAS, MF_OUT_FP32, MF_EULER, MF_STEPMOD_GATE, MF_SINGLE, MF_LAST_BFP8, MF_OUT_BFP8, MF_IN0_BFP8,
+) = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096)
+NF_RMS, NF_ROPE, NF_IN_FP32, NF_AFFINE, NF_STEPMOD, NF_ROPE_FUT, NF_OUT_BFP8 = 1, 2, 4, 8, 16, 32, 64
 
 (
     B_CTOK, B_TEXT, B_STATE, B_FNOISE, B_XT, B_XT16, B_CTX, B_VCTX, B_ACTX,
@@ -43,43 +44,49 @@ NF_RMS, NF_ROPE, NF_IN_FP32, NF_AFFINE, NF_STEPMOD, NF_ROPE_FUT = 1, 2, 4, 8, 16
     B_KV_ALL, B_VV_ALL, B_KVC_ALL, B_VVC_ALL, B_KAC_ALL, B_VAC_ALL,
 ) = range(22)
 
-CB_IN0, CB_W8, CB_W16, CB_S16, CB_S32, CB_PART = 0, 1, 2, 3, 4, 5
-CB_O16, CB_O32, CB_X32, CB_X16, CB_STAT, CB_TOT, CB_MR = 6, 7, 8, 9, 10, 11, 12
-CB_Q, CB_K, CB_V, CB_SC, CB_M, CB_MF, CB_PF, CB_MSK = 13, 14, 15, 16, 17, 18, 19, 20
-CB_CONST, CB_OPD, CB_SYNC, CB_ARENA = 21, 22, 23, 24
+CB_IN0, CB_W8, CB_W16, CB_S16, CB_S32, CB_PART, CB_O16, CB_O8, CB_O32 = 0, 1, 2, 3, 4, 5, 6, 7, 8
+CB_X32, CB_X16, CB_STAT, CB_MR = 9, 10, 11, 12
+CB_Q, CB_K, CB_V, CB_SC, CB_M, CB_MF, CB_PF, CB_MSK, CB_IN08 = 13, 14, 15, 16, 17, 18, 19, 20, 21
+CB_CONST, CB_OPD, CB_SYNC, CB_OPTAB, CB_ARENA, CB_R16 = 22, 23, 24, 25, 26, 27
 
 PIECE = 16
 T8, T16, T32 = 1088, 2048, 4096
-ARENA_BYTES = 765_952
+ARENA_BYTES = 15 * 69_632  # 1,044,480 B (1020 KB)
+OPTAB_BYTES = 560 * 128    # 71,680 B
 OPD_BYTES = 128
 SYNC_BYTES = 2048
 MOD_STEP_STRIDE = C.V_LAYERS * 6 + 2  # 182
-CTRL_WORDS = 32  # 128 B exact 64B Blackhole DRAM alignment
+CTRL_WORDS = 32
 
 
 def pack_pair_striped_regions(
-    specs: Sequence[Tuple[torch.Tensor, int, bool]],
+    specs: Sequence[Tuple[Any, ...]],
     *,
     dtype=torch.bfloat16,
     tile_bytes: int = T8,
 ) -> Tuple[torch.Tensor, List[int]]:
-    """Pack ``(w_kn, piece, q_outer)`` matrices into 8-bank striped ``[8, T_per_bank, 32, 32]``."""
+    """Pack ``(w_kn, piece, q_outer[, col_w])`` matrices into swizzled 8-bank striped ``[8, T_per_bank, 32, 32]``.
+
+    Swizzled bank bijection: ``slot = g // 8``, ``bank = (g + slot) % 8`` -> eliminates 2-bank stampedes!
+    """
     bank_chunks: List[List[torch.Tensor]] = [[] for _ in range(N_DRAM_BANKS)]
     offsets: List[int] = []
     cur_tiles = 0
 
-    for w_kn, piece, q_outer in specs:
+    for spec in specs:
+        w_kn, piece, q_outer = spec[0], spec[1], spec[2]
+        col_w = spec[3] if len(spec) > 3 else 2
         offsets.append(cur_tiles * tile_bytes)
         wt = w_tiles(w_kn.to(dtype))
         kt, nt = wt.shape[0], wt.shape[1]
-        assert nt % 2 == 0 and kt % piece == 0, (kt, nt, piece)
-        n_pairs = nt // 2
+        assert nt % col_w == 0 and kt % piece == 0, (kt, nt, piece, col_w)
+        n_items = nt // col_w
         nq = kt // piece
-        pt = 2 * piece
-        n_pages = n_pairs * nq
+        pt = col_w * piece
+        n_pages = n_items * nq
         slots = (n_pages + N_DRAM_BANKS - 1) // N_DRAM_BANKS
 
-        wt6 = wt.reshape(nq, piece, n_pairs, 2, TILE, TILE)
+        wt6 = wt.reshape(nq, piece, n_items, col_w, TILE, TILE)
         if q_outer:
             pages = wt6.permute(0, 2, 1, 3, 4, 5).reshape(n_pages, pt, TILE, TILE)
         else:
@@ -88,9 +95,12 @@ def pack_pair_striped_regions(
         pad_pages = slots * N_DRAM_BANKS - n_pages
         if pad_pages:
             pages = torch.cat([pages, torch.zeros(pad_pages, pt, TILE, TILE, dtype=dtype)], dim=0)
-        striped = pages.reshape(slots, N_DRAM_BANKS, pt, TILE, TILE).permute(1, 0, 2, 3, 4).reshape(
-            N_DRAM_BANKS, slots * pt, TILE, TILE
-        )
+        p_grid = pages.reshape(slots, N_DRAM_BANKS, pt, TILE, TILE)
+        s_idx = torch.arange(slots)[:, None]
+        b_idx = torch.arange(N_DRAM_BANKS)[None, :]
+        src_orig = (b_idx - s_idx) % N_DRAM_BANKS
+        swizzled = p_grid[s_idx, src_orig]
+        striped = swizzled.permute(1, 0, 2, 3, 4).reshape(N_DRAM_BANKS, slots * pt, TILE, TILE)
         for b in range(N_DRAM_BANKS):
             bank_chunks[b].append(striped[b])
         cur_tiles += slots * pt
@@ -100,7 +110,7 @@ def pack_pair_striped_regions(
 
 
 class LongWAMVideoWeightsOnDevice:
-    """Shared Stages 2 & 3 8-bank bfp8/bf16 arenas, Clean Prefill op table, runtime Imagine mod table & KV caches."""
+    """Shared Stages 2 & 3 swizzled 8-bank bfp8/bf16 arenas, Clean Prefill op table, Imagine mod table & bfp8 KV caches."""
 
     def __init__(
         self,
@@ -169,7 +179,7 @@ class LongWAMVideoWeightsOnDevice:
         self.bpatch_off = add_vec(weights.v_patch_b)
         self.bpout_off = add_vec(weights.v_proj_out_b)
 
-        # ---- Arena 31: 30 Video layers' Cross-Attn K|V (bfp8, ~600 MB) ----
+        # ---- Arena 31: 30 Video layers' Cross-Attn K|V (bfp8) ----
         vckv_specs = []
         vckv_b_offs = []
         vckv_nk_offs = []
@@ -181,7 +191,7 @@ class LongWAMVideoWeightsOnDevice:
         self.w_vckv = registry.register("lvv/w_vckv", upload_bank_striped_arena(device, vckv_arena, dtype=ttnn.bfloat8_b))
         del vckv_arena, vckv_specs
 
-        # ---- Arena 32: 30 Action layers' Cross-Attn K|V (bfp8, ~200 MB) ----
+        # ---- Arena 32: 30 Action layers' Cross-Attn K|V (bfp8) ----
         ackv_specs = []
         ackv_b_offs = []
         ackv_nk_offs = []
@@ -193,7 +203,7 @@ class LongWAMVideoWeightsOnDevice:
         self.w_ackv = registry.register("lvv/w_ackv", upload_bank_striped_arena(device, ackv_arena, dtype=ttnn.bfloat8_b))
         del ackv_arena, ackv_specs
 
-        # ---- Uniform per-layer VEC block for Stage 3 (AND reused by Stage 2!) ----
+        # ---- Uniform per-layer VEC block ----
         self.vbase_img = cur_vec
         clean_mod_offs: List[Tuple[int, ...]] = []
         for l, lay in enumerate(weights.video_layers):
@@ -211,12 +221,11 @@ class LongWAMVideoWeightsOnDevice:
             add_vec(lay.ffn2_b)       # 1504..1599
             assert cur_vec - b0 == 1600, cur_vec - b0
 
-        # Clean t=0 modulations (6 * 96 tiles per layer)
         for lay in weights.video_layers:
             clean_mod_offs.append(tuple(add_vec(lay.mod_t0[i]) for i in range(6)))
 
         # ---- Stage 2 Clean Prefill Op Table ----
-        # 1. Context prep: text[0..3] -> ctx[0..3], proprio(state) -> ctx[4], video & action text_emb
+        # 1. Context prep
         emit(OP_COPY_CTX, m_t=4, n_t=128, src_buf=B_TEXT, dst0_buf=B_CTX)
         emit(OP_MM, MF_WBF16 | MF_HAS_BIAS, m_t=1, k_t=1, n_t=128, src_buf=B_STATE, dst0_buf=B_CTX, dst0_r0=4,
              w_arena_id=30, w_off=misc_offs[0], vec0_off=b_prop)
@@ -229,35 +238,35 @@ class LongWAMVideoWeightsOnDevice:
         emit(OP_MM, MF_WBF16 | MF_HAS_BIAS, m_t=5, k_t=32, n_t=32, src_buf=B_TBUF, dst0_buf=B_ACTX,
              w_arena_id=30, w_off=misc_offs[4], vec0_off=b_at2)
 
-        # 2. Precompute 30L Video Cross-KV -> B_KVC_ALL, B_VVC_ALL
+        # 2. Precompute 30L Video Cross-KV (bfp8!) -> B_KVC_ALL, B_VVC_ALL
         for l in range(C.V_LAYERS):
-            emit(OP_MM, MF_HAS_BIAS, m_t=5, k_t=96, n_t=192, src_buf=B_VCTX,
+            emit(OP_MM, MF_HAS_BIAS | MF_LAST_BFP8, m_t=5, k_t=96, n_t=192, src_buf=B_VCTX,
                  dst0_buf=B_TBUF, dst1_buf=B_VVC_ALL, dst0_r0=0, dst1_r0=l * 5, split_nt=96,
                  w_arena_id=31, w_off=vckv_offs[l], vec0_off=vckv_b_offs[l])
-            emit(OP_NORM, NF_RMS, m_t=5, k_t=96, n_t=96, src_buf=B_TBUF, dst0_buf=B_KVC_ALL,
+            emit(OP_NORM, NF_RMS | NF_OUT_BFP8, m_t=5, k_t=96, n_t=96, src_buf=B_TBUF, dst0_buf=B_KVC_ALL,
                  dst0_r0=l * 5, vec0_off=vckv_nk_offs[l], aux0=16, aux1=6)
 
-        # 3. Precompute 30L Action Cross-KV -> B_KAC_ALL, B_VAC_ALL
+        # 3. Precompute 30L Action Cross-KV (bfp8!) -> B_KAC_ALL, B_VAC_ALL
         for l in range(C.A_LAYERS):
-            emit(OP_MM, MF_HAS_BIAS, m_t=5, k_t=32, n_t=192, src_buf=B_ACTX,
+            emit(OP_MM, MF_HAS_BIAS | MF_LAST_BFP8, m_t=5, k_t=32, n_t=192, src_buf=B_ACTX,
                  dst0_buf=B_TBUF, dst1_buf=B_VAC_ALL, dst0_r0=0, dst1_r0=l * 5, split_nt=96,
                  w_arena_id=32, w_off=ackv_offs[l], vec0_off=ackv_b_offs[l])
-            emit(OP_NORM, NF_RMS, m_t=5, k_t=96, n_t=96, src_buf=B_TBUF, dst0_buf=B_KAC_ALL,
+            emit(OP_NORM, NF_RMS | NF_OUT_BFP8, m_t=5, k_t=96, n_t=96, src_buf=B_TBUF, dst0_buf=B_KAC_ALL,
                  dst0_r0=l * 5, vec0_off=ackv_nk_offs[l], aux0=16, aux1=6)
 
-        # 4. Cast clean_tokens (bf16 [13, 96]) -> B_XV (fp32 [13, 96])
-        emit(OP_CAST_16_32, m_t=C.CLEAN_MT, n_t=C.V_DT, src_buf=B_CTOK, dst0_buf=B_XV)
+        # 4. Copy clean_tokens (bf16 [13, 96]) -> B_XV (bf16 [13, 96], matching PyTorch reference!)
+        emit(OP_COPY_CTX, m_t=C.CLEAN_MT, n_t=C.V_DT, src_buf=B_CTOK, dst0_buf=B_XV)
 
-        # ---- Arenas 0..29: 30 Wan2.2-5B Video DiT layers (bfp8, ~154 MB/layer = 4.61 GB total, uploaded 1 layer at a time!) ----
+        # ---- Arenas 0..29: 30 Wan2.2-5B Video DiT layers (swizzled bfp8, MF_SINGLE col_w=1 on n_t=96!) ----
         self.w_video = []
         for l, lay in enumerate(weights.video_layers):
             lspecs = [
-                (torch.cat([lay.sa_q_w, lay.sa_k_w, lay.sa_v_w], dim=1), PIECE, False),  # 0: SA QKV
-                (lay.sa_o_w, PIECE, False),                                              # 1: SA O
-                (lay.ca_q_w, PIECE, False),                                              # 2: CA Q
-                (lay.ca_o_w, PIECE, False),                                              # 3: CA O
-                (lay.ffn0_w, PIECE, False),                                              # 4: FFN0
-                (lay.ffn2_w, PIECE, True),                                               # 5: FFN2 (Case B!)
+                (torch.cat([lay.sa_q_w, lay.sa_k_w, lay.sa_v_w], dim=1), PIECE, False, 2),  # 0: SA QKV
+                (lay.sa_o_w, PIECE, False, 1),                                              # 1: SA O (MF_SINGLE!)
+                (lay.ca_q_w, PIECE, False, 1),                                              # 2: CA Q (MF_SINGLE!)
+                (lay.ca_o_w, PIECE, False, 1),                                              # 3: CA O (MF_SINGLE!)
+                (lay.ffn0_w, PIECE, False, 2),                                              # 4: FFN0
+                (lay.ffn2_w, PIECE, True, 1),                                               # 5: FFN2 (Case B MF_SINGLE!)
             ]
             la, loffs = pack_pair_striped_regions(lspecs, dtype=torch.bfloat16, tile_bytes=T8)
             self.w_video.append(
@@ -267,48 +276,47 @@ class LongWAMVideoWeightsOnDevice:
 
             vb = self.vbase_img + l * 1600
             m0 = clean_mod_offs[l]
-            kv_r0 = l * C.TOTAL_VIDEO_KV_MT  # clean occupies [kv_r0 .. kv_r0 + 12]
+            kv_r0 = l * C.TOTAL_VIDEO_KV_MT
             vc_r0 = l * C.CONTEXT_MT
 
-            # Clean Prefill ops (M_T = 13 -> OP_NORM uses ng=8, tg=12 = 104 cores!)
-            emit(OP_NORM, NF_IN_FP32 | NF_AFFINE, m_t=C.CLEAN_MT, k_t=96, n_t=96, src_buf=B_XV, dst0_buf=B_XNV,
+            emit(OP_NORM, NF_AFFINE | NF_OUT_BFP8, m_t=C.CLEAN_MT, k_t=96, n_t=96, src_buf=B_XV, dst0_buf=B_XNV,
                  vec0_off=m0[0], vec1_off=m0[1], aux0=8, aux1=12)
-            emit(OP_MM, MF_HAS_BIAS, m_t=C.CLEAN_MT, k_t=96, n_t=288, src_buf=B_XNV,
+            emit(OP_MM, MF_IN0_BFP8 | MF_HAS_BIAS | MF_LAST_BFP8, m_t=C.CLEAN_MT, k_t=96, n_t=288, src_buf=B_XNV,
                  dst0_buf=B_QV, dst1_buf=B_KTMP, dst2_buf=B_VV_ALL, dst2_r0=kv_r0, split_nt=96,
                  w_arena_id=l, w_off=loffs[0], vec0_off=vb + 0)
-            emit(OP_NORM, NF_RMS | NF_ROPE, m_t=C.CLEAN_MT, k_t=96, n_t=96, src_buf=B_KTMP, dst0_buf=B_KV_ALL,
+            emit(OP_NORM, NF_RMS | NF_ROPE | NF_OUT_BFP8, m_t=C.CLEAN_MT, k_t=96, n_t=96, src_buf=B_KTMP, dst0_buf=B_KV_ALL,
                  dst0_r0=kv_r0, vec0_off=vb + 384, aux0=8, aux1=12)
 
             if l == C.V_LAYERS - 1:
                 break
 
-            emit(OP_NORM, NF_RMS | NF_ROPE, m_t=C.CLEAN_MT, k_t=96, n_t=96, src_buf=B_QV, dst0_buf=B_XNV,
+            emit(OP_NORM, NF_RMS | NF_ROPE, m_t=C.CLEAN_MT, k_t=96, n_t=96, src_buf=B_QV, dst0_buf=B_KTMP,
                  vec0_off=vb + 288, aux0=8, aux1=12)
-            emit(OP_ATTN, 0, m_t=C.CLEAN_MT, k_t=C.CLEAN_MT, n_t=96, src_buf=B_XNV,
+            emit(OP_ATTN, 0, m_t=C.CLEAN_MT, k_t=C.CLEAN_MT, n_t=96, src_buf=B_KTMP,
                  dst0_buf=B_KV_ALL, dst1_buf=B_VV_ALL, dst2_buf=B_CTXV, dst0_r0=kv_r0, dst1_r0=kv_r0, aux0=1)
-            emit(OP_MM, MF_HAS_BIAS | MF_RES_GATE, m_t=C.CLEAN_MT, k_t=96, n_t=96, src_buf=B_CTXV, dst0_buf=B_XV,
+            emit(OP_MM, MF_IN0_BFP8 | MF_SINGLE | MF_HAS_BIAS | MF_RES_GATE, m_t=C.CLEAN_MT, k_t=96, n_t=96, src_buf=B_CTXV, dst0_buf=B_XV,
                  w_arena_id=l, w_off=loffs[1], vec0_off=vb + 480, vec1_off=m0[2])
-            emit(OP_NORM, NF_IN_FP32 | NF_AFFINE, m_t=C.CLEAN_MT, k_t=96, n_t=96, src_buf=B_XV, dst0_buf=B_XNV,
+            emit(OP_NORM, NF_AFFINE | NF_OUT_BFP8, m_t=C.CLEAN_MT, k_t=96, n_t=96, src_buf=B_XV, dst0_buf=B_XNV,
                  vec0_off=vb + 576, vec1_off=vb + 672, aux0=8, aux1=12)
-            emit(OP_MM, MF_HAS_BIAS, m_t=C.CLEAN_MT, k_t=96, n_t=96, src_buf=B_XNV, dst0_buf=B_QV,
+            emit(OP_MM, MF_IN0_BFP8 | MF_SINGLE | MF_HAS_BIAS, m_t=C.CLEAN_MT, k_t=96, n_t=96, src_buf=B_XNV, dst0_buf=B_QV,
                  w_arena_id=l, w_off=loffs[2], vec0_off=vb + 768)
-            emit(OP_NORM, NF_RMS, m_t=C.CLEAN_MT, k_t=96, n_t=96, src_buf=B_QV, dst0_buf=B_XNV,
+            emit(OP_NORM, NF_RMS, m_t=C.CLEAN_MT, k_t=96, n_t=96, src_buf=B_QV, dst0_buf=B_KTMP,
                  vec0_off=vb + 864, aux0=8, aux1=12)
-            emit(OP_ATTN, 0, m_t=C.CLEAN_MT, k_t=C.CONTEXT_MT, n_t=96, src_buf=B_XNV,
+            emit(OP_ATTN, 0, m_t=C.CLEAN_MT, k_t=C.CONTEXT_MT, n_t=96, src_buf=B_KTMP,
                  dst0_buf=B_KVC_ALL, dst1_buf=B_VVC_ALL, dst2_buf=B_CTXV, dst0_r0=vc_r0, dst1_r0=vc_r0, aux0=0)
-            emit(OP_MM, MF_HAS_BIAS | MF_RES_ADD, m_t=C.CLEAN_MT, k_t=96, n_t=96, src_buf=B_CTXV, dst0_buf=B_XV,
+            emit(OP_MM, MF_IN0_BFP8 | MF_SINGLE | MF_HAS_BIAS | MF_RES_ADD, m_t=C.CLEAN_MT, k_t=96, n_t=96, src_buf=B_CTXV, dst0_buf=B_XV,
                  w_arena_id=l, w_off=loffs[3], vec0_off=vb + 960)
-            emit(OP_NORM, NF_IN_FP32 | NF_AFFINE, m_t=C.CLEAN_MT, k_t=96, n_t=96, src_buf=B_XV, dst0_buf=B_XNV,
+            emit(OP_NORM, NF_AFFINE | NF_OUT_BFP8, m_t=C.CLEAN_MT, k_t=96, n_t=96, src_buf=B_XV, dst0_buf=B_XNV,
                  vec0_off=m0[3], vec1_off=m0[4], aux0=8, aux1=12)
-            emit(OP_MM, MF_HAS_BIAS | MF_GELU, m_t=C.CLEAN_MT, k_t=96, n_t=448, src_buf=B_XNV, dst0_buf=B_HV,
+            emit(OP_MM, MF_IN0_BFP8 | MF_HAS_BIAS | MF_GELU | MF_OUT_BFP8, m_t=C.CLEAN_MT, k_t=96, n_t=448, src_buf=B_XNV, dst0_buf=B_HV,
                  w_arena_id=l, w_off=loffs[4], vec0_off=vb + 1056)
-            emit(OP_MM, MF_LARGEK | MF_HAS_BIAS | MF_RES_GATE, m_t=C.CLEAN_MT, k_t=448, n_t=96, src_buf=B_HV, dst0_buf=B_XV,
+            emit(OP_MM, MF_LARGEK | MF_SINGLE | MF_HAS_BIAS | MF_RES_GATE, m_t=C.CLEAN_MT, k_t=448, n_t=96, src_buf=B_HV, dst0_buf=B_XV,
                  w_arena_id=l, w_off=loffs[5], vec0_off=vb + 1504, vec1_off=m0[5])
 
         gc.collect()
         self.n_ops_clean = len(ops)
+        assert self.n_ops_clean <= 560, self.n_ops_clean
 
-        # ---- Upload VEC, RoPE, Masks, OpTable, CTRL, & Runtime Video StepMod ----
         self.vec = registry.register(
             "lvv/vec",
             ttnn.from_torch(
@@ -361,7 +369,6 @@ class LongWAMVideoWeightsOnDevice:
         )
         self.consts = consts if consts is not None else registry.register("lvv/consts", make_shared_constants(device))
 
-        # Persistent scratch buffers & exported KV caches
         def sc(name: str, shape: List[int], dt):
             return registry.register(
                 name, ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dt, ttnn.TILE_LAYOUT, device, dram)
@@ -372,21 +379,21 @@ class LongWAMVideoWeightsOnDevice:
         self.ctx = sc("lvv/ctx", [C.CONTEXT_MT * TILE, 128 * TILE], ttnn.bfloat16)
         self.v_ctx = sc("lvv/v_ctx", [C.CONTEXT_MT * TILE, 96 * TILE], ttnn.bfloat16)
         self.a_ctx = sc("lvv/a_ctx", [C.CONTEXT_MT * TILE, 32 * TILE], ttnn.bfloat16)
-        self.x_v = sc("lvv/x_v", [C.CLEAN_MT * TILE, 96 * TILE], ttnn.float32)
-        self.xn_v = sc("lvv/xn_v", [C.CLEAN_MT * TILE, 96 * TILE], ttnn.bfloat16)
+        self.x_v = sc("lvv/x_v", [C.CLEAN_MT * TILE, 96 * TILE], ttnn.bfloat16)
+        self.xn_v = sc("lvv/xn_v", [C.CLEAN_MT * TILE, 96 * TILE], ttnn.bfloat8_b)
         self.q_v = sc("lvv/q_v", [C.CLEAN_MT * TILE, 96 * TILE], ttnn.bfloat16)
         self.k_tmp = sc("lvv/k_tmp", [C.CLEAN_MT * TILE, 96 * TILE], ttnn.bfloat16)
-        self.ctx_v = sc("lvv/ctx_v", [C.CLEAN_MT * TILE, 96 * TILE], ttnn.bfloat16)
-        self.h_v = sc("lvv/h_v", [C.CLEAN_MT * TILE, 448 * TILE], ttnn.bfloat16)
+        self.ctx_v = sc("lvv/ctx_v", [C.CLEAN_MT * TILE, 96 * TILE], ttnn.bfloat8_b)
+        self.h_v = sc("lvv/h_v", [C.CLEAN_MT * TILE, 448 * TILE], ttnn.bfloat8_b)
         self.tbuf = sc("lvv/tbuf", [C.CONTEXT_MT * TILE, 96 * TILE], ttnn.bfloat16)
 
-        # Shared KV caches exported across Stage 2 -> Stage 3 -> Stage 4!
-        self.k_v_all = sc("lvv/k_v_all", [C.V_LAYERS * C.TOTAL_VIDEO_KV_MT * TILE, 96 * TILE], ttnn.bfloat16)
-        self.v_v_all = sc("lvv/v_v_all", [C.V_LAYERS * C.TOTAL_VIDEO_KV_MT * TILE, 96 * TILE], ttnn.bfloat16)
-        self.k_vc_all = sc("lvv/k_vc_all", [C.V_LAYERS * C.CONTEXT_MT * TILE, 96 * TILE], ttnn.bfloat16)
-        self.v_vc_all = sc("lvv/v_vc_all", [C.V_LAYERS * C.CONTEXT_MT * TILE, 96 * TILE], ttnn.bfloat16)
-        self.k_ac_all = sc("lvv/k_ac_all", [C.A_LAYERS * C.CONTEXT_MT * TILE, 96 * TILE], ttnn.bfloat16)
-        self.v_ac_all = sc("lvv/v_ac_all", [C.A_LAYERS * C.CONTEXT_MT * TILE, 96 * TILE], ttnn.bfloat16)
+        # Shared bfp8 KV caches exported across Stage 2 -> Stage 3 -> Stage 4!
+        self.k_v_all = sc("lvv/k_v_all", [C.V_LAYERS * C.TOTAL_VIDEO_KV_MT * TILE, 96 * TILE], ttnn.bfloat8_b)
+        self.v_v_all = sc("lvv/v_v_all", [C.V_LAYERS * C.TOTAL_VIDEO_KV_MT * TILE, 96 * TILE], ttnn.bfloat8_b)
+        self.k_vc_all = sc("lvv/k_vc_all", [C.V_LAYERS * C.CONTEXT_MT * TILE, 96 * TILE], ttnn.bfloat8_b)
+        self.v_vc_all = sc("lvv/v_vc_all", [C.V_LAYERS * C.CONTEXT_MT * TILE, 96 * TILE], ttnn.bfloat8_b)
+        self.k_ac_all = sc("lvv/k_ac_all", [C.A_LAYERS * C.CONTEXT_MT * TILE, 96 * TILE], ttnn.bfloat8_b)
+        self.v_ac_all = sc("lvv/v_ac_all", [C.A_LAYERS * C.CONTEXT_MT * TILE, 96 * TILE], ttnn.bfloat8_b)
 
         self._img_sched_cache: Dict[Tuple[int, float, float], Tuple[Any, Any]] = {}
         self._loaded_img_sched: Optional[Tuple[int, float, float]] = None
@@ -541,22 +548,25 @@ class LongWAMVideoStageProgram:
             ttnn.CBFormatDescriptor(buffer_index=CB_S32, data_format=ttnn.float32, page_size=T32),
             ttnn.CBFormatDescriptor(buffer_index=CB_PART, data_format=ttnn.float32, page_size=T32),
             ttnn.CBFormatDescriptor(buffer_index=CB_O16, data_format=ttnn.bfloat16, page_size=T16),
+            ttnn.CBFormatDescriptor(buffer_index=CB_O8, data_format=ttnn.bfloat8_b, page_size=T8),
             ttnn.CBFormatDescriptor(buffer_index=CB_O32, data_format=ttnn.float32, page_size=T32),
             ttnn.CBFormatDescriptor(buffer_index=CB_X32, data_format=ttnn.float32, page_size=T32),
             ttnn.CBFormatDescriptor(buffer_index=CB_X16, data_format=ttnn.bfloat16, page_size=T16),
             ttnn.CBFormatDescriptor(buffer_index=CB_STAT, data_format=ttnn.float32, page_size=T32),
-            ttnn.CBFormatDescriptor(buffer_index=CB_TOT, data_format=ttnn.float32, page_size=T32),
             ttnn.CBFormatDescriptor(buffer_index=CB_MR, data_format=ttnn.float32, page_size=T32),
             ttnn.CBFormatDescriptor(buffer_index=CB_Q, data_format=ttnn.bfloat16, page_size=T16),
-            ttnn.CBFormatDescriptor(buffer_index=CB_K, data_format=ttnn.bfloat16, page_size=T16),
-            ttnn.CBFormatDescriptor(buffer_index=CB_V, data_format=ttnn.bfloat16, page_size=T16),
+            ttnn.CBFormatDescriptor(buffer_index=CB_K, data_format=ttnn.bfloat8_b, page_size=T8),
+            ttnn.CBFormatDescriptor(buffer_index=CB_V, data_format=ttnn.bfloat8_b, page_size=T8),
             ttnn.CBFormatDescriptor(buffer_index=CB_SC, data_format=ttnn.bfloat16, page_size=T16),
             ttnn.CBFormatDescriptor(buffer_index=CB_M, data_format=ttnn.bfloat16, page_size=T16),
             ttnn.CBFormatDescriptor(buffer_index=CB_MF, data_format=ttnn.float32, page_size=T32),
             ttnn.CBFormatDescriptor(buffer_index=CB_PF, data_format=ttnn.float32, page_size=T32),
             ttnn.CBFormatDescriptor(buffer_index=CB_MSK, data_format=ttnn.bfloat16, page_size=T16),
+            ttnn.CBFormatDescriptor(buffer_index=CB_IN08, data_format=ttnn.bfloat8_b, page_size=T8),
+            ttnn.CBFormatDescriptor(buffer_index=CB_R16, data_format=ttnn.bfloat16, page_size=T16),
             ttnn.CBFormatDescriptor(buffer_index=CB_ARENA, data_format=ttnn.bfloat16, page_size=ARENA_BYTES),
         ]
+        optab_sz = 128 if self.is_imagine else OPTAB_BYTES
         cbs = [
             ttnn.CBDescriptor(total_size=ARENA_BYTES, core_ranges=cores, format_descriptors=arena_fds),
             ttnn.CBDescriptor(
@@ -570,6 +580,10 @@ class LongWAMVideoStageProgram:
             ttnn.CBDescriptor(
                 total_size=SYNC_BYTES, core_ranges=cores,
                 format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=CB_SYNC, data_format=ttnn.uint32, page_size=SYNC_BYTES)],
+            ),
+            ttnn.CBDescriptor(
+                total_size=optab_sz, core_ranges=cores,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=CB_OPTAB, data_format=ttnn.uint32, page_size=optab_sz)],
             ),
         ]
 
@@ -587,23 +601,24 @@ class LongWAMVideoStageProgram:
         gx0, gy0 = self._noc[(0, 0)]
         gx1, gy1 = self._noc[(self.ncol - 1, 9)]
         hubx, huby = self._noc[(self.ncol - 1, 9)]
+        nocx = [self._noc[(xx, 0)][0] if xx < self.ncol else 0 for xx in range(12)]
         nocy = [self._noc[(0, yy)][1] for yy in range(10)]
         rt = ttnn.RuntimeArgs()
         for x in range(self.ncol):
-            wfx, wfy = self._noc[(x, 8)]
+            wfx = self._noc[(x, 4)][0]
+            wf0y = self._noc[(x, 4)][1]
+            wf1y = self._noc[(x, 9)][1]
             colx = self._noc[(x, 0)][0]
             for y in range(10):
-                if0x, if0y = self._noc[(min(y, 6), 9)]
-                if1x, if1y = self._noc[(min(y, 5), 7)]
                 rowx0 = self._noc[(0, y)][0]
                 rowx1 = self._noc[(self.ncol - 1, y)][0]
                 rowy = self._noc[(x, y)][1]
                 rt[x][y] = [
                     x, y, y * self.ncol + x,
-                    wfx, wfy, if0x, if0y, if1x, if1y,
+                    wfx, wf0y, wf1y,
                     hubx, huby, colx, rowy, min(rowx0, rowx1), max(rowx0, rowx1),
                     min(gx0, gx1), min(gy0, gy1), max(gx0, gx1), max(gy0, gy1),
-                    *nocy,
+                    *nocx, *nocy,
                 ]
 
         fid_map = {2: ttnn.MathFidelity.HiFi2, 3: ttnn.MathFidelity.HiFi3, 4: ttnn.MathFidelity.HiFi4}

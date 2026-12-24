@@ -1,10 +1,10 @@
-"""Stage 2 (``SMOL_PREFIX``) host driver: weight arenas, DRAM scratch, & persistent ``ttnn.generic_op``."""
+"""Stage 2 (``SMOL_PREFIX``) host driver: bfp8 VLM weight arenas, DRAM scratch, & persistent ``ttnn.generic_op``."""
 
 from __future__ import annotations
 
-import math
+import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
@@ -22,17 +22,21 @@ KDIR = Path(__file__).resolve().parent / "kernels"
 SP_KERNELS = {r: str(KDIR / f"sp_{r}.cpp") for r in ("ncrisc", "brisc", "trisc")}
 
 # Must match sp_defs.hpp
-CB_IN0, CB_W, CB_S16, CB_S32, CB_O16, CB_O32 = 0, 1, 2, 3, 4, 5
-CB_X32, CB_SCR, CB_R, CB_Q, CB_KV, CB_MSK = 6, 7, 8, 9, 10, 11
-CB_SS, CB_M, CB_PL, CB_OP, CB_PM, CB_D = 12, 13, 14, 15, 16, 17
-CB_CONST, CB_SYNC, CB_OPD, CB_ARENA = 18, 19, 20, 21
+CB_IN0, CB_W8, CB_W16, CB_S16, CB_S32, CB_O16, CB_O32 = 0, 1, 2, 3, 4, 5, 6
+CB_X32, CB_SCR, CB_R, CB_Q, CB_KV, CB_MSK = 7, 8, 9, 10, 11, 12
+CB_SS, CB_M, CB_PL, CB_OP, CB_PM, CB_D = 13, 14, 15, 16, 17, 18
+CB_CONST, CB_SYNC, CB_OPD, CB_ARENA, CB_O8, CB_KV8, CB_IN08 = 19, 20, 21, 22, 23, 24, 25
 OPD_BYTES = 256
 SYNC_BYTES = 64 * 16
-T16, T32 = 2048, 4096
+T8, T16, T32 = 1088, 2048, 4096
 
 
 def _pair_col(p: int, t: int) -> int:
     return 2 * p + t
+
+
+def _single_col(p: int, t: int) -> int:
+    return p
 
 
 def _gu_col(p: int, t: int) -> int:
@@ -70,32 +74,34 @@ class SmolPrefixWeightsOnDevice:
             "sp/wstate",
             upload_bank_striped_arena(
                 device,
-                pack_pair_striped_arena([(weights.w_state_2t, C.V_D // 2, 2, _pair_col)]),
+                pack_pair_striped_arena([(weights.w_state_2t, C.V_D // 2, 2, _pair_col, 2)], dtype=torch.bfloat16),
                 dtype=ttnn.bfloat16,
             ),
         )
+        # All 16 VLM layer arenas in bfp8_b (160 MB vs 301 MB bf16), VO/VDOWN ct=1 for 11-col balance,
+        # and fused W_CROSS_KV [w_cross_k | w_cross_v] on odd layers!
         self.wv = []
         for l, lay in enumerate(weights.vlm_layers):
             if l < C.V_L - 1:
                 specs = [
-                    (lay.w_qkv, C.V_NQKV // 2, 10, _pair_col),
-                    (lay.w_o, C.V_D // 2, 10, _pair_col),
-                    (lay.w_gu, C.V_I, 10, _gu_col),
-                    (lay.w_down, C.V_D // 2, 16, _pair_col),
+                    (lay.w_qkv, C.V_NQKV // 2, 10, _pair_col, 2),
+                    (lay.w_o, C.V_D, 10, _single_col, 1),
+                    (lay.w_gu, C.V_I, 10, _gu_col, 2),
+                    (lay.w_down, C.V_D, 16, _single_col, 1),
                 ]
                 if l % 2 == 1:
                     assert lay.w_cross_k is not None and lay.w_cross_v is not None
-                    specs.append((lay.w_cross_k, C.V_NKV // 2, 10, _pair_col))
-                    specs.append((lay.w_cross_v, C.V_NKV // 2, 10, _pair_col))
+                    w_ckv = torch.cat([lay.w_cross_k, lay.w_cross_v], dim=1).contiguous()
+                    specs.append((w_ckv, C.V_NKV, 10, _pair_col, 2))
             else:
                 assert lay.w_cross_k is not None and lay.w_cross_v is not None
+                w_ckv = torch.cat([lay.w_cross_k, lay.w_cross_v], dim=1).contiguous()
                 specs = [
-                    (lay.w_qkv, C.V_NQKV // 2, 10, _pair_col),
-                    (lay.w_cross_k, C.V_NKV // 2, 10, _pair_col),
-                    (lay.w_cross_v, C.V_NKV // 2, 10, _pair_col),
+                    (lay.w_qkv, C.V_NQKV // 2, 10, _pair_col, 2),
+                    (w_ckv, C.V_NKV, 10, _pair_col, 2),
                 ]
-            a = pack_pair_striped_arena(specs)
-            self.wv.append(registry.register(f"sp/wv_{l}", upload_bank_striped_arena(device, a, dtype=ttnn.bfloat16)))
+            a = pack_pair_striped_arena(specs, dtype=torch.float32)
+            self.wv.append(registry.register(f"sp/wv_{l}", upload_bank_striped_arena(device, a, dtype=ttnn.bfloat8_b)))
 
         self.consts = consts if consts is not None else registry.register("sp/consts", make_constants_tensor(device))
 
@@ -108,15 +114,15 @@ class SmolPrefixWeightsOnDevice:
         max_mt = ((self.max_pt + 7) // 8) * 8 if self.max_pt > 8 else self.max_pt
         rows = max_mt * TILE
         self.x_v = scratch("sp/x_v", [rows, C.V_HIDDEN], ttnn.float32)
-        self.xn_v = scratch("sp/xn_v", [rows, C.V_HIDDEN], ttnn.bfloat16)
+        self.xn_v = scratch("sp/xn_v", [rows, C.V_HIDDEN], ttnn.bfloat8_b)
         self.q_v = scratch("sp/q_v", [C.V_HQ * rows, 64], ttnn.bfloat16)
-        self.ctx_v = scratch("sp/ctx_v", [rows, C.V_HIDDEN], ttnn.bfloat16)
-        self.h_v = scratch("sp/h_v", [rows, 2560], ttnn.bfloat16)
+        self.ctx_v = scratch("sp/ctx_v", [rows, C.V_HIDDEN], ttnn.bfloat8_b)
+        self.h_v = scratch("sp/h_v", [rows, 2560], ttnn.bfloat8_b)
         self.k_tmp = scratch("sp/k_tmp", [self.max_pt * TILE, 320], ttnn.bfloat16)
         self.v_tmp = scratch("sp/v_tmp", [self.max_pt * TILE, 320], ttnn.bfloat16)
-        # 16 persistent K/V caches shared between SMOL_PREFIX -> SMOL_EXPERT (bf16 [max_pt*32, 320])
-        self.k_caches = [scratch(f"sp/kc_{l}", [self.max_pt * TILE, 320], ttnn.bfloat16) for l in range(C.V_L)]
-        self.v_caches = [scratch(f"sp/vc_{l}", [self.max_pt * TILE, 320], ttnn.bfloat16) for l in range(C.V_L)]
+        # 16 persistent bfp8 K/V caches shared between SMOL_PREFIX -> SMOL_EXPERT (fits permanently in Expert L1!)
+        self.k_caches = [scratch(f"sp/kc_{l}", [self.max_pt * TILE, 320], ttnn.bfloat8_b) for l in range(C.V_L)]
+        self.v_caches = [scratch(f"sp/vc_{l}", [self.max_pt * TILE, 320], ttnn.bfloat8_b) for l in range(C.V_L)]
 
 
 class SmolPrefixProgram:
@@ -211,13 +217,17 @@ class SmolPrefixProgram:
                 format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=fmt, page_size=page)],
             )
 
-        bf16, fp32 = ttnn.bfloat16, ttnn.float32
+        bf16, bfp8, fp32 = ttnn.bfloat16, ttnn.bfloat8_b, ttnn.float32
         cbs = [
             cbd(3 * T16, CB_CONST, bf16, T16),
             cbd(SYNC_BYTES, CB_SYNC, bf16, SYNC_BYTES),
             cbd(2 * OPD_BYTES, CB_OPD, bf16, OPD_BYTES),
+            cbd(T8, CB_W8, bfp8, T8),
+            cbd(T8, CB_O8, bfp8, T8),
+            cbd(T8, CB_KV8, bfp8, T8),
+            cbd(T8, CB_IN08, bfp8, T8),
         ]
-        for idx in (CB_IN0, CB_W, CB_S16, CB_O16, CB_Q, CB_KV, CB_MSK, CB_SS, CB_M, CB_OP, CB_PM):
+        for idx in (CB_IN0, CB_W16, CB_S16, CB_O16, CB_Q, CB_KV, CB_MSK, CB_SS, CB_M, CB_OP, CB_PM):
             cbs.append(cbd(T16, idx, bf16, T16))
         for idx in (CB_S32, CB_O32, CB_X32, CB_SCR, CB_R, CB_PL, CB_D):
             cbs.append(cbd(T32, idx, fp32, T32))
@@ -266,6 +276,8 @@ class SmolPrefixProgram:
             ("SMOL_MM_FID", str(self.preset.mm_fidelity)),
             ("SMOL_ATT_FID", str(self.preset.att_fidelity)),
         ]
+        if os.environ.get("SMOLVLA_PROFILE") == "1":
+            defines.append(("SMOL_PROFILE", "1"))
         fp = ttnn.KernelDescriptor.SourceType.FILE_PATH
         dm = ttnn.DataMovementConfigDescriptor
         kernels = [

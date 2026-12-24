@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Stage 3 (EVO_EXPERT) NCRISC (NoC 0):
-//   Zero full-grid multicast congestion: reads compact DRAM activation scratch (xn_e, ctx_e, h_e)
-//   into local CB_INBUF IN PARALLEL with bfp8 weight bank reads in a single noc_async_read_barrier()!
+// Stage 3 (EVO_EXPERT) NCRISC (NoC 0) — Step 2B Roofline Architecture:
+//   - ONCE (11 ops): STATE1, STATE2, 8x PREKV, LOAD_KVC (loads 8L bfp8 K/V + mask + noise + pre-zeros CB_POOL_IN0)
+//   - STEP (num_steps): PURE continuous depth-8 trid DRAM weight & bias streaming (w8 + b16 + bff1)!
+//     ZERO global barriers, ZERO activation reads, ZERO stalls on BRISC/TRISC!
 #include "api/dataflow/dataflow_api.h"
 #include "ee_defs.hpp"
 
@@ -75,6 +76,9 @@ FORCE_INLINE void mcast_flag(
 struct Core {
     uint32_t x, y, lin, wfx, wfy, hubx, huby, colx, rowx0, rowx1, gx0, gy0, gx1, gy1;
     uint32_t nocy[GRID_Y];
+    uint32_t bank, w8_off, w8_pages, b16_off, b16_pages;
+    uint32_t kg, p;
+    bool in_kg;
 };
 
 EVO_OS void load_core(Core& c) {
@@ -95,6 +99,12 @@ EVO_OS void load_core(Core& c) {
     for (uint32_t i = 0; i < GRID_Y; ++i) {
         c.nocy[i] = rta(R_NOCY0 + i);
     }
+    c.bank = rta(R_BANK);
+    c.w8_off = rta(R_W8_OFF);
+    c.w8_pages = rta(R_W8_PAGES);
+    c.b16_off = rta(R_B16_OFF);
+    c.b16_pages = rta(R_B16_PAGES);
+    c.in_kg = core_to_kg_p(c.x, c.y, c.kg, c.p);
 }
 
 constexpr uint32_t OP_WORDS = sizeof(Op) / 4;
@@ -114,23 +124,15 @@ FORCE_INLINE void share_oplay(const Op& o, const Lay& L, uint32_t k) {
     *s_ptr(S_OPK) = k + 1;
 }
 
-struct NState {
-    uint32_t wbase[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    uint32_t xattn = 0;
-    uint32_t xattn_self = 0;
-    uint32_t ff2 = 0;
-    uint32_t pool = 0;
-    uint32_t vrow = 0;
-};
-
-EVO_OS void push_opd(const Op& o, const Lay& L, const Core& c, uint32_t A, uint32_t step, uint32_t num_steps) {
+EVO_OS void push_opd_once(const Op& o, const Lay& L, const Core& c, uint32_t A) {
     cb_reserve_back(CB_OPD, 1);
     volatile tt_l1_ptr uint32_t* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_OPD));
     for (uint32_t i = 0; i < OD_N; ++i) {
         d[i] = 0;
     }
+    const uint32_t A_op = (o.kind == K_PREKV) ? cbase(CB_KVC) : A;
     uint32_t kind = K_NOP, a0 = 0, a1 = 0, a2 = 0;
-    uint32_t in0_abs = A + L.in0;
+    uint32_t in0_abs = A_op + L.in0;
     switch (o.kind) {
         case K_STATE1:
             if (c.lin < E_MLP) {
@@ -140,7 +142,7 @@ EVO_OS void push_opd(const Op& o, const Lay& L, const Core& c, uint32_t A, uint3
         case K_STATE2:
             if (c.lin < E_D) {
                 kind = K_STATE2;
-                in0_abs = cbase(CB_INBUF);
+                in0_abs = cbase(CB_INBUF) + INBUF0_OFF;
             }
             break;
         case K_PREKV:
@@ -151,96 +153,17 @@ EVO_OS void push_opd(const Op& o, const Lay& L, const Core& c, uint32_t A, uint3
                 a2 = L.w_slots;
             }
             break;
-        case K_ACT1:
-            if (c.lin < E_D) {
-                kind = K_ACT1;
-            }
-            break;
-        case K_ACT2:
-            if (c.lin < E_D) {
-                kind = K_ACT2;
-                in0_abs = cbase(CB_INBUF);
-            }
-            break;
-        case K_ACT3:
-            if (c.lin < E_D) {
-                kind = K_ACT3;
-                in0_abs = cbase(CB_INBUF);
-            }
-            break;
-        case K_LN:
-            if (c.lin < RT) {
-                kind = K_LN;
-            }
-            break;
-        case K_Q:
-            if (c.lin < E_NATT / 2) {
-                kind = K_Q;
-                in0_abs = cbase(CB_INBUF);
-            }
-            break;
-        case K_XATTN:
-            if (c.lin < RT * E_HEADS * XATTN_NP) {
-                const uint32_t ch = c.lin % XATTN_NP;
-                const uint32_t t0 = ch * 6;
-                kind = K_XATTN;
-                a0 = (PKT - t0 < 6) ? (PKT - t0) : 6;
-                a1 = (ch == 0) ? 1u : 0u;
-            }
-            break;
-        case K_O:
-            if (c.lin < E_D) {
-                kind = K_O;
-                in0_abs = cbase(CB_INBUF);
-            }
-            break;
-        case K_FF1:
-            if (c.lin < E_FF / 2) {
-                kind = K_FF1;
-                in0_abs = cbase(CB_INBUF);
-            }
-            break;
-        case K_FF2:
-            if (c.lin < FF2_KG * (E_D / 2)) {
-                kind = K_FF2;
-                a0 = c.lin / (E_D / 2);
-                in0_abs = cbase(CB_INBUF);
-            }
-            break;
-        case K_POOL:
-            if (c.lin < POOL_KG * (E_D / 2)) {
-                kind = K_POOL;
-                a0 = c.lin / (E_D / 2);
-            }
-            break;
-        case K_MLP1:
-            if (c.lin < E_MLP / 2) {
-                kind = K_MLP1;
-                in0_abs = cbase(CB_INBUF);
-            }
-            break;
-        case K_MLP2:
-            if (c.lin < HORIZON) {
-                kind = K_MLP2;
-                a0 = (c.lin < 2) ? 1u : 0u;
-                a1 = (step + 1 == num_steps) ? 1u : 0u;
-                in0_abs = cbase(CB_INBUF);
-            }
-            break;
         default: break;
     }
     d[OD_KIND] = kind;
     d[OD_LAYER] = o.layer;
-    d[OD_STEP] = step;
     d[OD_ARG0] = a0;
     d[OD_ARG1] = a1;
     d[OD_ARG2] = a2;
-    const uint32_t off[OA_N] = {L.in0, L.w,   L.s16, L.s32, L.part, L.o16, L.o32, L.x32, L.scr, L.r,
-                                L.q,   L.kv,  L.msk, L.ss,  L.m,    L.pl,  L.op_, L.pm,  L.d};
-    for (uint32_t i = 0; i < OA_N; ++i) {
-        d[OD_A + i] = A + off[i];
-    }
     d[OD_A + OA_IN0] = in0_abs;
+    d[OD_A + OA_W] = A_op + L.w;
+    d[OD_A + OA_S16] = A_op + L.s16;
+    d[OD_A + OA_O16] = A_op + L.o16;
     cb_push_back(CB_OPD, 1);
 }
 
@@ -274,8 +197,8 @@ EVO_OS void prekv_receive(const Op& o, const Core& c, const Lay& L, uint32_t A, 
             const uint32_t p = p0 + sp;
             cb_reserve_back(CB_S16, 2);
             const uint32_t a16 = get_write_ptr(CB_S16);
-            rdp(C_EVEC, T16, o.layer * EV_N + EV_BKV + 2 * p + 0, a16);
-            rdp(C_EVEC, T16, o.layer * EV_N + EV_BKV + 2 * p + 1, a16 + T16);
+            rdp(C_BKV, T16, o.layer * E_NKV + 2 * p + 0, a16);
+            rdp(C_BKV, T16, o.layer * E_NKV + 2 * p + 1, a16 + T16);
             noc_async_read_barrier();
             cb_push_back(CB_S16, 2);
             ++sp;
@@ -283,7 +206,7 @@ EVO_OS void prekv_receive(const Op& o, const Core& c, const Lay& L, uint32_t A, 
     }
 }
 
-EVO_OS void prekv_feed_w(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_t k, NState& st) {
+EVO_OS void prekv_feed_w(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_t k, uint32_t* wbase) {
     constexpr uint32_t nq = E_D / PREKV_PIECE;
     constexpr uint32_t pb = 2 * PREKV_PIECE * T8;
     const uint32_t np = split_n(E_NKV / 2, c.x), pages = np * nq;
@@ -307,7 +230,7 @@ EVO_OS void prekv_feed_w(const Op& o, const Core& c, const Lay& L, uint32_t A, u
         while (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + (j & 1))) {
         }
         invalidate_l1_cache();
-        wait_credits(S_W_RDY0, PK_NB, st.wbase, j + 1);
+        wait_credits(S_W_RDY0, PK_NB, wbase, j + 1);
         mcast_flag(
             c.colx, y0, c.colx, y1, PK_NB, s0 + (j & 1) * pb, dst + (j % L.w_slots) * pb, pb, S_SRC_W, S_W_VAL,
             (k << 16) + j + 1);
@@ -317,12 +240,12 @@ EVO_OS void prekv_feed_w(const Op& o, const Core& c, const Lay& L, uint32_t A, u
     }
     noc_async_read_set_trid(0);
     for (uint32_t r = 0; r < PK_NB; ++r) {
-        st.wbase[r] += pages;
+        wbase[r] += pages;
     }
 }
 
-EVO_OS void exec_op(const Op& o, const Lay& L, const Core& c, uint32_t A, uint32_t k, uint32_t step, NState& st) {
-    const uint32_t inb = cbase(CB_INBUF);
+EVO_OS void exec_once(const Op& o, const Lay& L, const Core& c, uint32_t A, uint32_t k, uint32_t* wbase) {
+    const uint32_t inb0 = cbase(CB_INBUF) + INBUF0_OFF;
     switch (o.kind) {
         case K_STATE1:
             if (c.lin < E_MLP) {
@@ -343,7 +266,7 @@ EVO_OS void exec_op(const Op& o, const Lay& L, const Core& c, uint32_t A, uint32
             break;
         case K_STATE2:
             if (c.lin < E_D) {
-                cb_point(CB_IN0, inb, E_MLP, T16);
+                cb_point(CB_IN0, inb0, E_MLP, T16);
                 cb_point(CB_W, A + L.w, E_MLP, T8);
                 cb_point(CB_S16, A + L.s16, 1, T16);
                 cb_reserve_back(CB_IN0, E_MLP);
@@ -358,376 +281,183 @@ EVO_OS void exec_op(const Op& o, const Lay& L, const Core& c, uint32_t A, uint32
                 cb_push_back(CB_S16, 1);
             }
             break;
-        case K_PREKV:
+        case K_PREKV: {
+            const uint32_t Akv = cbase(CB_KVC);
             if (c.y < PK_NB) {
-                prekv_receive(o, c, L, A, k);
+                prekv_receive(o, c, L, Akv, k);
             } else if (c.y == WF_Y) {
-                prekv_feed_w(o, c, L, A, k, st);
+                prekv_feed_w(o, c, L, Akv, k, wbase);
             }
             break;
-        case K_ACT1:
-            if (c.lin < E_D) {
-                const uint32_t n = c.lin;
-                cb_point(CB_W, A + L.w, 1, T8);
-                cb_point(CB_S16, A + L.s16, 1 + RT, T16);
-                cb_reserve_back(CB_W, 1);
-                cb_reserve_back(CB_S16, 1 + RT);
-                rd_bank(C_WACT1, 0, n, 1 * T8, get_write_ptr(CB_W));
-                const uint32_t as = get_write_ptr(CB_S16);
-                rdp(C_BACT1, T16, n, as);
-                for (uint32_t r = 0; r < RT; ++r) {
-                    rdp(C_ACT_POS, T16, r * E_D + n, as + (1 + r) * T16);
-                }
-                if (step == 0) {
-                    cb_point(CB_X32, A + L.x32, RT, T32);
-                    cb_reserve_back(CB_X32, RT);
-                    for (uint32_t r = 0; r < RT; ++r) {
-                        rdp(C_NOISE, T32, r, get_write_ptr(CB_X32) + r * T32);
-                    }
-                    noc_async_read_barrier();
-                    cb_push_back(CB_X32, RT);
-                } else {
-                    cb_point(CB_IN0, A + L.in0, RT, T16);
-                    cb_reserve_back(CB_IN0, RT);
-                    for (uint32_t r = 0; r < RT; ++r) {
-                        rdp(C_XT16, T16, r, get_write_ptr(CB_IN0) + r * T16);
-                    }
-                    noc_async_read_barrier();
-                    cb_push_back(CB_IN0, RT);
-                }
-                cb_push_back(CB_W, 1);
-                cb_push_back(CB_S16, 1 + RT);
-            }
-            break;
-        case K_ACT2:
-            if (c.lin < E_D) {
-                cb_point(CB_IN0, inb, RT * E_D, T16);
-                cb_point(CB_W, A + L.w, E_D, T8);
-                cb_point(CB_S16, A + L.s16, 1, T16);
-                cb_reserve_back(CB_IN0, RT * E_D);
-                cb_reserve_back(CB_W, E_D);
-                cb_reserve_back(CB_S16, 1);
-                rd_tiles(C_XN_E, 0, RT * E_D, get_write_ptr(CB_IN0));
-                rd_bank(C_WACT2, 0, c.lin, E_D * T8, get_write_ptr(CB_W));
-                rdp(C_BACT2, T16, c.lin, get_write_ptr(CB_S16));
-                noc_async_read_barrier();
-                cb_push_back(CB_IN0, RT * E_D);
-                cb_push_back(CB_W, E_D);
-                cb_push_back(CB_S16, 1);
-            }
-            break;
-        case K_ACT3:
-            if (c.lin < E_D) {
-                cb_point(CB_IN0, inb, RT * E_D, T16);
-                cb_point(CB_W, A + L.w, E_D, T8);
-                cb_point(CB_S16, A + L.s16, 1, T16);
-                cb_reserve_back(CB_IN0, RT * E_D);
-                cb_reserve_back(CB_W, E_D);
-                cb_reserve_back(CB_S16, 1);
-                rd_tiles(C_CTX_E, 0, RT * E_D, get_write_ptr(CB_IN0));
-                rd_bank(C_WACT3, 0, c.lin, E_D * T8, get_write_ptr(CB_W));
-                rdp(C_BACT3, T16, c.lin, get_write_ptr(CB_S16));
-                noc_async_read_barrier();
-                cb_push_back(CB_IN0, RT * E_D);
-                cb_push_back(CB_W, E_D);
-                cb_push_back(CB_S16, 1);
-            }
-            break;
-        case K_LN:
-            if (c.lin < RT) {
-                const uint32_t r = c.lin;
-                cb_point(CB_X32, A + L.x32, E_D, T32);
-                cb_reserve_back(CB_X32, E_D);
-                const uint32_t ax = get_write_ptr(CB_X32);
-                for (uint32_t t = 0; t < E_D; ++t) {
-                    rdp(C_X_E, T32, r * E_D + t, ax + t * T32);
-                }
-                noc_async_read_barrier();
-                cb_push_back(CB_X32, E_D);
-            }
-            break;
-        case K_Q:
-            if (c.lin < E_NATT / 2) {
-                const uint32_t p = c.lin;
-                cb_point(CB_IN0, inb, RT * E_D, T16);
-                cb_reserve_back(CB_IN0, RT * E_D);
-                cb_push_back(CB_IN0, RT * E_D);  // already in CB_INBUF from 2-mcast K_LN!
-                cb_point(CB_W, A + L.w, 2 * E_D, T8);
-                cb_point(CB_S16, A + L.s16, 2, T16);
-                cb_reserve_back(CB_W, 2 * E_D);
-                cb_reserve_back(CB_S16, 2);
-                rd_bank(C_WE0 + o.layer, OFF_Q, p, 2 * E_D * T8, get_write_ptr(CB_W));
-                const uint32_t as = get_write_ptr(CB_S16);
-                rdp(C_EVEC, T16, o.layer * EV_N + EV_BQ + 2 * p + 0, as);
-                rdp(C_EVEC, T16, o.layer * EV_N + EV_BQ + 2 * p + 1, as + T16);
-                noc_async_read_barrier();
-                cb_push_back(CB_W, 2 * E_D);
-                cb_push_back(CB_S16, 2);
-            }
-            break;
-        case K_XATTN:
+        }
+        case K_LOAD_KVC: {
+            // 1. Load all 8 layers' bfp8 K/V + CTX_MASK ONCE into persistent L1 (CB_KVC / CB_CTX_MSK)
             if (c.lin < RT * E_HEADS * XATTN_NP) {
                 const uint32_t qh = c.lin / XATTN_NP;
                 const uint32_t ch = c.lin % XATTN_NP;
-                const uint32_t r = qh / E_HEADS, h = qh % E_HEADS;
-                const uint32_t t0 = ch * 6;
-                const uint32_t n = (PKT - t0 < 6) ? (PKT - t0) : 6;
-                cb_point(CB_Q, A + L.q, E_HD, T16);
-                cb_point(CB_KV, A + L.kv, 2 * 6 * E_HD, T8);
-                cb_point(CB_MSK, A + L.msk, 6, T16);
-                cb_reserve_back(CB_Q, E_HD);
-                cb_reserve_back(CB_KV, 2 * n * E_HD);
-                cb_reserve_back(CB_MSK, n);
-                const uint32_t aq = get_write_ptr(CB_Q), akv = get_write_ptr(CB_KV), am = get_write_ptr(CB_MSK);
-                for (uint32_t d = 0; d < E_HD; ++d) {
-                    rdp(C_Q_E, T16, (h * RT + r) * E_HD + d, aq + d * T16);
-                }
+                const uint32_t h = qh % E_HEADS;
+                uint32_t t0 = 0u, n = 0u;
+                xattn_chunk_range(ch, t0, n);
+                const uint32_t am = cbase(CB_CTX_MSK);
                 for (uint32_t i = 0; i < n; ++i) {
                     rdp(C_CTX_MASK, T16, t0 + i, am + i * T16);
-                    for (uint32_t d = 0; d < E_HD; ++d) {
-                        rdp(C_KC0 + o.layer, T8, (t0 + i) * E_NATT + h * E_HD + d, akv + (i * E_HD + d) * T8);
-                        rdp(C_VC0 + o.layer, T8, (t0 + i) * E_NATT + h * E_HD + d,
-                            akv + ((n + i) * E_HD + d) * T8);
-                    }
                 }
-                noc_async_read_barrier();
-                cb_push_back(CB_Q, E_HD);
-                cb_push_back(CB_KV, 2 * n * E_HD);
-                cb_push_back(CB_MSK, n);
-
-                if (ch == 0) {
-                    cb_point(CB_IN0, A + L.in0, XATTN_NP * E_HD, T16);
-                    cb_point(CB_S16, A + L.s16, XATTN_NP, T16);
-                    cb_point(CB_PART, A + L.part, XATTN_NP, T32);
-                    cb_reserve_back(CB_IN0, XATTN_NP * E_HD);
-                    cb_reserve_back(CB_S16, XATTN_NP);
-                    cb_reserve_back(CB_PART, XATTN_NP);
-                    st.xattn_self += 1;
-                    wait_ge(S_XATTN_SELF, st.xattn_self);
-                    if constexpr (XATTN_NP > 1) {
-                        st.xattn += XATTN_NP - 1;
-                        wait_ge(S_XATTN, st.xattn);
-                    }
-                    cb_push_back(CB_IN0, XATTN_NP * E_HD);
-                    cb_push_back(CB_S16, XATTN_NP);
-                    cb_push_back(CB_PART, XATTN_NP);
-                }
-            }
-            break;
-        case K_O:
-            if (c.lin < E_D) {
-                const uint32_t n = c.lin;
-                cb_point(CB_IN0, inb, RT * E_NATT, T16);
-                cb_point(CB_W, A + L.w, E_NATT, T8);
-                cb_point(CB_S16, A + L.s16, 1, T16);
-                cb_point(CB_S32, A + L.s32, RT, T32);
-                cb_reserve_back(CB_IN0, RT * E_NATT);
-                cb_reserve_back(CB_W, E_NATT);
-                cb_reserve_back(CB_S16, 1);
-                cb_reserve_back(CB_S32, RT);
-                rd_tiles(C_CTX_E, 0, RT * E_NATT, get_write_ptr(CB_IN0));
-                rd_bank(C_WE0 + o.layer, OFF_O, n, E_NATT * T8, get_write_ptr(CB_W));
-                rdp(C_EVEC, T16, o.layer * EV_N + EV_BO + n, get_write_ptr(CB_S16));
-                const uint32_t ar = get_write_ptr(CB_S32);
-                for (uint32_t r = 0; r < RT; ++r) {
-                    rdp(C_X_E, T32, r * E_D + n, ar + r * T32);
-                }
-                noc_async_read_barrier();
-                cb_push_back(CB_IN0, RT * E_NATT);
-                cb_push_back(CB_W, E_NATT);
-                cb_push_back(CB_S16, 1);
-                cb_push_back(CB_S32, RT);
-            }
-            break;
-        case K_FF1:
-            if (c.lin < E_FF / 2) {
-                const uint32_t p = c.lin;
-                cb_point(CB_IN0, inb, RT * E_D, T16);
-                cb_reserve_back(CB_IN0, RT * E_D);
-                cb_push_back(CB_IN0, RT * E_D);  // already in CB_INBUF from 2-mcast K_LN!
-                cb_point(CB_W, A + L.w, 2 * E_D, T8);
-                cb_point(CB_S16, A + L.s16, 2, T16);
-                cb_reserve_back(CB_W, 2 * E_D);
-                cb_reserve_back(CB_S16, 2);
-                rd_bank(C_WE0 + o.layer, OFF_FF1, p, 2 * E_D * T8, get_write_ptr(CB_W));
-                const uint32_t as = get_write_ptr(CB_S16);
-                const uint32_t b_off = (step * E_L + o.layer) * E_FF + 2 * p;
-                rdp(C_BFF1_STEP, T16, b_off + 0, as);
-                rdp(C_BFF1_STEP, T16, b_off + 1, as + T16);
-                noc_async_read_barrier();
-                cb_push_back(CB_W, 2 * E_D);
-                cb_push_back(CB_S16, 2);
-            }
-            break;
-        case K_FF2:
-            if (c.lin < FF2_KG * (E_D / 2)) {
-                const uint32_t kg = c.lin / (E_D / 2), p = c.lin % (E_D / 2);
-                cb_point(CB_IN0, inb, RT * FF2_K, T16);
-                cb_point(CB_W, A + L.w, 2 * FF2_K, T8);
-                cb_reserve_back(CB_IN0, RT * FF2_K);
-                cb_reserve_back(CB_W, 2 * FF2_K);
-                rd_tiles(C_H_E, kg * RT * FF2_K, RT * FF2_K, get_write_ptr(CB_IN0));
-                rd_bank(C_WE0 + o.layer, OFF_FF2, c.lin, 2 * FF2_K * T8, get_write_ptr(CB_W));
-                if (kg == 0) {
-                    cb_point(CB_S16, A + L.s16, 2, T16);
-                    cb_point(CB_S32, A + L.s32, 2 * RT, T32);
-                    cb_point(CB_PART, A + L.part, (FF2_KG - 1) * 2 * RT, T32);
-                    cb_reserve_back(CB_S16, 2);
-                    cb_reserve_back(CB_S32, 2 * RT);
-                    const uint32_t as = get_write_ptr(CB_S16);
-                    rdp(C_EVEC, T16, o.layer * EV_N + EV_BFF2 + 2 * p + 0, as);
-                    rdp(C_EVEC, T16, o.layer * EV_N + EV_BFF2 + 2 * p + 1, as + T16);
-                    const uint32_t ar = get_write_ptr(CB_S32);
-                    for (uint32_t r = 0; r < RT; ++r) {
-                        rdp(C_X_E, T32, r * E_D + 2 * p + 0, ar + (2 * r + 0) * T32);
-                        rdp(C_X_E, T32, r * E_D + 2 * p + 1, ar + (2 * r + 1) * T32);
-                    }
-                }
-                noc_async_read_barrier();
-                cb_push_back(CB_IN0, RT * FF2_K);
-                cb_push_back(CB_W, 2 * FF2_K);
-                if (kg == 0) {
-                    cb_push_back(CB_S16, 2);
-                    cb_push_back(CB_S32, 2 * RT);
-                    cb_reserve_back(CB_PART, (FF2_KG - 1) * 2 * RT);
-                    st.ff2 += FF2_KG - 1;
-                    wait_ge(S_FF2, st.ff2);
-                    cb_push_back(CB_PART, (FF2_KG - 1) * 2 * RT);
-                }
-            }
-            break;
-        case K_POOL:
-            if (c.lin < POOL_KG * (E_D / 2)) {
-                const uint32_t kg = c.lin / (E_D / 2), p = c.lin % (E_D / 2);
-                cb_point(CB_IN0, A + L.in0, 2 * POOL_CH, T16);
-                cb_point(CB_W, A + L.w, 2 * 2 * POOL_CH, T8);
-                // XN_E (all 56 tiles) is ALREADY in local CB_INBUF from 2-mcast K_LN -> zero DRAM read!
-                if (kg == 0) {
-                    cb_point(CB_S16, A + L.s16, 2, T16);
-                    cb_point(CB_PART, A + L.part, (POOL_KG - 1) * 2, T32);
-                    cb_reserve_back(CB_S16, 2);
-                    const uint32_t as = get_write_ptr(CB_S16);
-                    rdp(C_BPOOL, T16, 2 * p + 0, as);
-                    rdp(C_BPOOL, T16, 2 * p + 1, as + T16);
-                }
-                uint32_t* z = reinterpret_cast<uint32_t*>(A + L.in0);
-                for (uint32_t w = 0; w < 2 * POOL_CH * (T16 / 4); ++w) {
-                    z[w] = 0;
-                }
-                if (kg == 0) {
-                    noc_async_read_barrier();
-                    cb_push_back(CB_S16, 2);
-                }
-                invalidate_l1_cache();
-                for (uint32_t dh = 0; dh < POOL_ROWS; ++dh) {
-                    const uint32_t h = kg * POOL_ROWS + dh;
-                    const uint32_t rt = h >> 5, rr = h & 31u;
-                    const uint32_t sb = (rr >> 4) * 256 + (rr & 15u) * 8;
-                    for (uint32_t ch = 0; ch < 2; ++ch) {
-                        const uint32_t item = (h * 2 + ch) * (E_D / 2) + p;
-                        cb_reserve_back(CB_W, 2 * POOL_CH);
-                        cb_reserve_back(CB_IN0, POOL_CH);
-                        rd_bank(C_WPOOL, 0, item, 2 * POOL_CH * T8, get_write_ptr(CB_W));
-                        const uint32_t dst_in0 = get_write_ptr(CB_IN0);
-                        for (uint32_t kk = 0; kk < POOL_CH; ++kk) {
-                            const uint32_t ct = ch * POOL_CH + kk;
-                            const uint32_t* st_p = reinterpret_cast<const uint32_t*>(inb + (rt * E_D + ct) * T16);
-                            uint32_t* dt_p = reinterpret_cast<uint32_t*>(dst_in0 + kk * T16);
-                            for (uint32_t w = 0; w < 8; ++w) {
-                                dt_p[w] = st_p[sb + w];
-                                dt_p[128 + w] = st_p[sb + 128 + w];
-                            }
-                        }
-                        asm volatile("fence" ::: "memory");
-                        noc_async_read_barrier();
-                        cb_push_back(CB_IN0, POOL_CH);
-                        cb_push_back(CB_W, 2 * POOL_CH);
-                    }
-                }
-                if (kg == 0) {
-                    cb_reserve_back(CB_PART, (POOL_KG - 1) * 2);
-                    st.pool += POOL_KG - 1;
-                    wait_ge(S_POOL, st.pool);
-                    cb_push_back(CB_PART, (POOL_KG - 1) * 2);
-                }
-            }
-            break;
-        case K_MLP1:
-            if (c.lin < E_MLP / 2) {
-                const uint32_t p = c.lin;
-                cb_point(CB_IN0, inb, E_D, T16);
-                cb_point(CB_W, A + L.w, 2 * E_D, T8);
-                cb_point(CB_S16, A + L.s16, 2, T16);
-                cb_reserve_back(CB_IN0, E_D);
-                cb_reserve_back(CB_W, 2 * E_D);
-                cb_reserve_back(CB_S16, 2);
-                rd_tiles(C_CTX_E, 0, E_D, get_write_ptr(CB_IN0));
-                rd_bank(C_WMLP1, 0, p, 2 * E_D * T8, get_write_ptr(CB_W));
-                const uint32_t as = get_write_ptr(CB_S16);
-                rdp(C_BMLP1, T16, 2 * p + 0, as);
-                rdp(C_BMLP1, T16, 2 * p + 1, as + T16);
-                noc_async_read_barrier();
-                cb_push_back(CB_IN0, E_D);
-                cb_push_back(CB_W, 2 * E_D);
-                cb_push_back(CB_S16, 2);
-            }
-            break;
-        case K_MLP2:
-            if (c.lin < HORIZON) {
-                const uint32_t h = c.lin;
-                cb_point(CB_IN0, inb, E_MLP, T16);
-                cb_point(CB_W, A + L.w, E_MLP, T8);
-                cb_point(CB_S16, A + L.s16, 1, T16);
-                cb_reserve_back(CB_IN0, E_MLP);
-                cb_reserve_back(CB_W, E_MLP);
-                cb_reserve_back(CB_S16, 1);
-                rd_tiles(C_XN_E, 0, E_MLP, get_write_ptr(CB_IN0));
-                rd_bank(C_WMLP2, 0, h, E_MLP * T8, get_write_ptr(CB_W));
-                rdp(C_BMLP2, T16, h, get_write_ptr(CB_S16));
-                noc_async_read_barrier();
-                cb_push_back(CB_IN0, E_MLP);
-                cb_push_back(CB_W, E_MLP);
-                cb_push_back(CB_S16, 1);
-
-                if (c.lin < 2) {
-                    const uint32_t n_expect = (c.lin == 0) ? 32u : (HORIZON - 32u);
-                    cb_point(CB_S32, A + L.s32, 1, T32);
-                    cb_point(CB_PART, A + L.part, 1, T32);
-                    cb_reserve_back(CB_S32, 1);
-                    rdp((step == 0) ? C_NOISE : C_XT, T32, c.lin, get_write_ptr(CB_S32));
-                    st.vrow += n_expect;
-                    wait_ge(S_VROW, st.vrow);
-                    noc_async_read_barrier();
-                    invalidate_l1_cache();
-
-                    cb_reserve_back(CB_PART, 1);
-                    volatile tt_l1_ptr uint32_t* dst =
-                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_PART));
-                    for (uint32_t r = 0; r < 32; ++r) {
-                        const uint32_t db = (r >> 4) * 512 + (r & 15u) * 16;
-                        if (r < n_expect) {
-                            volatile tt_l1_ptr uint32_t* src =
-                                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(A + L.vraw + r * 128);
-                            for (uint32_t w = 0; w < 16; ++w) {
-                                dst[db + w] = src[w];
-                                dst[db + 256 + w] = src[16 + w];
-                            }
-                        } else {
-                            for (uint32_t w = 0; w < 16; ++w) {
-                                dst[db + w] = 0;
-                                dst[db + 256 + w] = 0;
-                            }
+                const uint32_t kvc_base = cbase(CB_KVC);
+                for (uint32_t l = 0; l < E_L; ++l) {
+                    const uint32_t lbase = kvc_base + l * (2u * 6u * E_HD * T8);
+                    const auto kacc = dram(C_KC0 + l, T8);
+                    const auto vacc = dram(C_VC0 + l, T8);
+                    for (uint32_t i = 0; i < n; ++i) {
+                        for (uint32_t d = 0; d < E_HD; ++d) {
+                            const uint32_t pg = (t0 + i) * E_NATT + h * E_HD + d;
+                            // Store K in [d][i] layout -> contiguous across i for ct_dim=n Q@K^T!
+                            noc_async_read_page(pg, kacc, lbase + (d * n + i) * T8);
+                            // Store V in [i][d] layout -> contiguous across d for ct_dim=4 P@V!
+                            noc_async_read_page(pg, vacc, lbase + ((n + i) * E_HD + d) * T8);
                         }
                     }
-                    asm volatile("fence" ::: "memory");
-                    cb_push_back(CB_S32, 1);
-                    cb_push_back(CB_PART, 1);
                 }
             }
+            // 2. Load initial fp32 noise ONCE into CB_NOISE_L1 (28 K_ACT1 cores) & CB_XTS (cores 0, 1)
+            if (c.in_kg && c.kg < 2u) {
+                const uint32_t an = cbase(CB_NOISE_L1);
+                rdp(C_NOISE, T32, 0, an);
+                rdp(C_NOISE, T32, 1, an + T32);
+            }
+            if (c.lin < 2u) {
+                rdp(C_NOISE, T32, c.lin, cbase(CB_XTS));
+            }
+            // 3. Pre-zero CB_POOL_IN0 (2 * 14 tiles) ONCE while DRAM reads are in flight
+            if (c.in_kg) {
+                uint32_t* zp = reinterpret_cast<uint32_t*>(cbase(CB_POOL_IN0));
+                for (uint32_t w = 0; w < 2u * POOL_CH * (T16 / 4u); ++w) {
+                    zp[w] = 0u;
+                }
+                asm volatile("fence" ::: "memory");
+            }
+            noc_async_read_barrier();
             break;
+        }
         default: break;
     }
 }
+
+// ------------------------------------------------------------------ Continuous multi-step trid ring (like pi05 mk_ncrisc.cpp)
+template <uint32_t PAGE_TILES, uint32_t PAGE_BYTES, uint32_t TRID0, uint32_t DEPTH>
+struct BankRing {
+    uint32_t cb = 0, base = 0, end = 0, wr = 0;
+    uint32_t bank = 0, addr_base = 0;
+    uint32_t step_pages = 0, total_pages = 0;
+    uint32_t issued = 0, cur_step_pg = 0;
+    uint32_t in_flight = 0, issue_slot = 0, done_slot = 0;
+
+    void init(uint32_t cb_, uint32_t base_, uint32_t ring_pages, uint32_t bank_, uint32_t addr_base_, uint32_t step_pages_, uint32_t num_steps) {
+        cb = cb_;
+        base = base_;
+        end = base_ + ring_pages * PAGE_BYTES;
+        wr = base_;
+        bank = bank_;
+        addr_base = addr_base_;
+        step_pages = step_pages_;
+        total_pages = step_pages_ * num_steps;
+        cb_point(cb_, base_, ring_pages * PAGE_TILES, PAGE_BYTES / PAGE_TILES);
+    }
+
+    FORCE_INLINE bool try_issue() {
+        if (issued >= total_pages || in_flight >= DEPTH) {
+            return false;
+        }
+        if (cb_free(cb) < PAGE_TILES * (in_flight + 1u)) {
+            return false;
+        }
+        noc_async_read_set_trid(TRID0 + issue_slot);
+        noc_async_read(
+            get_noc_addr_from_bank_id<true>(bank, addr_base + cur_step_pg * PAGE_BYTES), wr, PAGE_BYTES);
+        wr += PAGE_BYTES;
+        if (wr >= end) {
+            wr = base;
+        }
+        issue_slot = (issue_slot + 1u == DEPTH) ? 0u : (issue_slot + 1u);
+        ++issued;
+        ++cur_step_pg;
+        if (cur_step_pg == step_pages) {
+            cur_step_pg = 0u;
+        }
+        ++in_flight;
+        return true;
+    }
+
+    FORCE_INLINE bool try_complete() {
+        if (in_flight == 0u) {
+            return false;
+        }
+        if (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, TRID0 + done_slot)) {
+            return false;
+        }
+        invalidate_l1_cache();
+        asm volatile("" ::: "memory");
+        cb_push_back(cb, PAGE_TILES);
+        done_slot = (done_slot + 1u == DEPTH) ? 0u : (done_slot + 1u);
+        --in_flight;
+        return true;
+    }
+
+    FORCE_INLINE bool done() const { return issued >= total_pages && in_flight == 0u; }
+};
+
+struct Bff1Ring {
+    uint32_t base = 0, end = 0, wr = 0;
+    uint32_t p_ff1 = 0, total_pairs = 0;
+    uint32_t issued = 0, in_flight = 0, issue_slot = 0, done_slot = 0;
+
+    void init(uint32_t base_, uint32_t p_ff1_, uint32_t total_pairs_) {
+        base = base_;
+        end = base_ + BFF1_RING_PAGES * 2u * T16;
+        wr = base_;
+        p_ff1 = p_ff1_;
+        total_pairs = total_pairs_;
+        cb_point(CB_BFF1, base_, BFF1_RING_PAGES * 2u, T16);
+    }
+
+    FORCE_INLINE bool try_issue() {
+        if (issued >= total_pairs || in_flight >= 2u) {
+            return false;
+        }
+        if (cb_free(CB_BFF1) < 2u * (in_flight + 1u)) {
+            return false;
+        }
+        noc_async_read_set_trid(13u + issue_slot);
+        const auto acc = dram(C_BFF1_STEP, T16);
+        const uint32_t pg0 = issued * E_FF + 2u * p_ff1;
+        noc_async_read_page(pg0 + 0u, acc, wr);
+        noc_async_read_page(pg0 + 1u, acc, wr + T16);
+        wr += 2u * T16;
+        if (wr >= end) {
+            wr = base;
+        }
+        issue_slot ^= 1u;
+        ++issued;
+        ++in_flight;
+        return true;
+    }
+
+    FORCE_INLINE bool try_complete() {
+        if (in_flight == 0u) {
+            return false;
+        }
+        if (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, 13u + done_slot)) {
+            return false;
+        }
+        invalidate_l1_cache();
+        asm volatile("" ::: "memory");
+        cb_push_back(CB_BFF1, 2u);
+        done_slot ^= 1u;
+        --in_flight;
+        return true;
+    }
+
+    FORCE_INLINE bool done() const { return issued >= total_pairs && in_flight == 0u; }
+};
 
 }  // namespace
 
@@ -758,39 +488,68 @@ void kernel_main() {
     asm volatile("fence" ::: "memory");
     *s_ptr(S_CTRL_RDY) = 1;
 
+    // Boot header for TRISC (read ONCE: num_steps, dt_bits, x, y, lin, A, inbuf, xres, xts, qbuf, ctx_msk, pool_in0, kvc, noise_l1)
     cb_reserve_back(CB_OPD, 1);
     volatile tt_l1_ptr uint32_t* hd = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_OPD));
     hd[0] = num_steps;
     hd[1] = dt_bits;
+    hd[2] = c.x;
+    hd[3] = c.y;
+    hd[4] = c.lin;
+    hd[5] = A;
+    hd[6] = cbase(CB_INBUF);
+    hd[7] = cbase(CB_XRES);
+    hd[8] = cbase(CB_XTS);
+    hd[9] = cbase(CB_QBUF);
+    hd[10] = cbase(CB_CTX_MSK);
+    hd[11] = cbase(CB_POOL_IN0);
+    hd[12] = cbase(CB_KVC);
+    hd[13] = cbase(CB_NOISE_L1);
+    hd[14] = cbase(CB_R);
     cb_push_back(CB_OPD, 1);
 
-    NState st;
-    uint32_t k = 0;
-
-    for (uint32_t op = 0; op < N_OPS_ONCE; ++op, ++k) {
+    uint32_t wbase[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint32_t op = 0; op < N_OPS_ONCE; ++op) {
         const Op o = describe_once(op);
-        const Lay L = layout(o);
-        share_oplay(o, L, k);
-        push_opd(o, L, c, A, 0, num_steps);
-        exec_op(o, L, c, A, k, 0, st);
+        const Lay L = layout_once(o);
+        share_oplay(o, L, op);
+        push_opd_once(o, L, c, A);
+        exec_once(o, L, c, A, op, wbase);
         noc_async_write_barrier();
         noc_async_atomic_barrier();
-        *s_ptr(S_NCDONE) = k + 1;
-        wait_ge(S_GO, k + 1);
+        *s_ptr(S_NCDONE) = op + 1;
+        wait_ge(S_GO, op + 1);
     }
 
-    for (uint32_t step = 0; step < num_steps; ++step) {
-        for (uint32_t op = 0; op < N_OPS_STEP; ++op, ++k) {
-            const Op o = describe_step(op);
-            const Lay L = layout(o);
-            share_oplay(o, L, k);
-            push_opd(o, L, c, A, step, num_steps);
-            exec_op(o, L, c, A, k, step, st);
-            noc_async_write_barrier();
-            noc_async_atomic_barrier();
-            *s_ptr(S_NCDONE) = k + 1;
-            wait_ge(S_GO, k + 1);
-        }
+    // ---------------- Barrier-free STEP phase: pure continuous trid DRAM weight & bias streaming!
+    const bool has_bff1 = (c.in_kg && c.p < 8u);
+    if (c.w8_pages == 0u && c.b16_pages == 0u && !has_bff1) {
+        return;
     }
+
+    BankRing<W8_PAGE_TILES, W8_PAGE_BYTES, 1u, 8u> rw;
+    BankRing<1u, T16, 9u, 4u> rb;
+    Bff1Ring rf;
+
+    if (c.w8_pages > 0u) {
+        rw.init(CB_W, A + SA_W, W8_RING_PAGES, c.bank, cra(C_W8_STREAM) + c.w8_off, c.w8_pages, num_steps);
+    }
+    if (c.b16_pages > 0u) {
+        rb.init(CB_S16, A + SA_S16, B16_RING_PAGES, c.bank, cra(C_B16_STREAM) + c.b16_off, c.b16_pages, num_steps);
+    }
+    if (has_bff1) {
+        rf.init(A + SA_BFF1, c.kg * 8u + c.p, num_steps * E_L);
+    }
+
+    while (!(rw.done() && rb.done() && rf.done())) {
+        // Biases first (small & gate layer starts), then continuous depth-8 w8 stream!
+        rb.try_complete();
+        rb.try_issue();
+        rf.try_complete();
+        rf.try_issue();
+        rw.try_complete();
+        rw.try_issue();
+    }
+    noc_async_read_set_trid(0);
     noc_async_full_barrier();
 }

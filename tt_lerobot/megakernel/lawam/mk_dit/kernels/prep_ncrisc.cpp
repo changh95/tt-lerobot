@@ -45,7 +45,7 @@ void feeder(uint32_t total) {
     constexpr uint32_t nrecv = GY - 1;
     const uint32_t base = cb_base(CB_W);
     const uint32_t wval = sync_addr(W_WVAL);
-    const auto acc = TensorAccessor(acc_dram, ca(C_ARENA), PAGE_BYTES);
+    const uint32_t arena = ca(C_ARENA);
     uint32_t rd_issued = 0, rd_done = 0, mc_done = 0, mc_flushed = 0;
     while (mc_done < total || rd_done < total) {
         if (rd_done < rd_issued && ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + (rd_done % DEPTH))) {
@@ -85,7 +85,9 @@ void feeder(uint32_t total) {
             }
             if (ok) {
                 noc_async_read_set_trid(1 + (rd_issued % DEPTH));
-                noc_async_read_page(p0 + rd_issued, acc, base + (rd_issued % SLOTS) * PAGE_BYTES);
+                const uint32_t g = p0 + rd_issued;
+                const uint64_t src = get_noc_addr_from_bank_id<true>(g & 7u, arena + (g >> 3) * PAGE_BYTES);
+                noc_async_read(src, base + (rd_issued % SLOTS) * PAGE_BYTES, PAGE_BYTES);
                 ++rd_issued;
             }
         }

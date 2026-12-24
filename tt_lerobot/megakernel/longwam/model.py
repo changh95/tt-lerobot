@@ -42,6 +42,7 @@ from .preprocess import (
     patchify_video_13,
     postprocess_actions_longwam,
     prepare_frame_pair,
+    prepare_frame_patchified_1,
 )
 from .weights import LongWAMFoldedWeights, load_longwam_weights
 
@@ -114,7 +115,7 @@ class LongWAMMegakernel:
             "io/pix_in",
             ttnn.allocate_tensor_on_device(
                 ttnn.Shape([C.VAE_IN_FRAMES * C.PATCH_H * C.PATCH_W, 32]),
-                ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, device, dram,
+                ttnn.bfloat16, ttnn.TILE_LAYOUT, device, dram,
             ),
         )
         self.clean_tokens = self.registry.register(
@@ -188,9 +189,13 @@ class LongWAMMegakernel:
         self._resident_prompt: Optional[str] = None
         self._host_text_ttnn_cache: Dict[str, Any] = {}
         self._noise_cache: Dict[int, Tuple[Any, Any]] = {}
+        self._resident_noise_seed: Optional[int] = None
 
-        # Episode frame history buffer (49 ticks, stride 4 -> 13 VAE frames)
+        # Episode frame history buffer (49 ticks, stride 4 -> 13 pre-patchified [25088, 32] bf16 frames!)
         self._frames: deque[torch.Tensor] = deque(maxlen=C.PAST_OBS_STEPS + 1)
+        self._pix13_buf = torch.zeros(C.VAE_IN_FRAMES, C.PATCH_H * C.PATCH_W, 32, dtype=torch.bfloat16)
+        self._pix13_slot_ids: List[int] = [0] * C.VAE_IN_FRAMES
+        self._st_pad_buf = torch.zeros(TILE, TILE, dtype=torch.bfloat16)
         self._last_instruction: Optional[str] = None
 
         self.traces: Dict[str, Any] = {}
@@ -241,7 +246,7 @@ class LongWAMMegakernel:
         put(
             ttnn.from_torch(
                 torch.zeros(C.VAE_IN_FRAMES * C.PATCH_H * C.PATCH_W, 32, dtype=torch.bfloat16),
-                dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
+                dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
             ),
             self.pix_in,
         )
@@ -257,6 +262,7 @@ class LongWAMMegakernel:
         a_tok = make_action_noise(seed=C.DEFAULT_INFERENCE_SEED)
         put(ttnn.from_torch(f_tok, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT), self.future_noise_in)
         put(ttnn.from_torch(a_tok, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT), self.action_noise_in)
+        self._resident_noise_seed = int(C.DEFAULT_INFERENCE_SEED)
         ttnn.synchronize_device(self.device)
 
         # 1. Eager compile ALL 4 stages BEFORE sealing!
@@ -331,11 +337,12 @@ class LongWAMMegakernel:
     def reset(self) -> None:
         """Reset per-episode visual history buffer (keeps cached UMT5 text embeddings!)."""
         self._frames.clear()
+        self._pix13_slot_ids = [0] * C.VAE_IN_FRAMES
         self._last_instruction = None
 
     def observe(self, agentview_rgb: ImageLike, wrist_rgb: ImageLike) -> None:
-        """Append one observed frame pair to the 49-tick rolling history buffer."""
-        fr = prepare_frame_pair(agentview_rgb, wrist_rgb)
+        """Append one pre-patchified frame pair to the 49-tick rolling history buffer."""
+        fr = prepare_frame_patchified_1(agentview_rgb, wrist_rgb)
         self._frames.append(fr)
 
     def _ensure_prompt_on_device(self, instruction: str) -> None:
@@ -394,10 +401,10 @@ class LongWAMMegakernel:
             self.reset()
         self._last_instruction = instruction
 
-        # 1. Preprocess cameras + history window + state
+        # 1. Preprocess cameras + incremental pre-patchified 13-frame history window + state
         t_pre0 = time.perf_counter()
         if not already_observed:
-            fr = prepare_frame_pair(images[0], images[1])
+            fr = prepare_frame_patchified_1(images[0], images[1])
             if len(self._frames) == 0:
                 self._frames.append(fr)
             else:
@@ -407,30 +414,37 @@ class LongWAMMegakernel:
                     self._frames.append(prev)
                 self._frames.append(fr)
         frames_13 = self._build_history_13()
-        _, pix13 = patchify_video_13(frames_13)
+        for idx_f, f_ten in enumerate(frames_13):
+            fid = id(f_ten)
+            if self._pix13_slot_ids[idx_f] != fid:
+                self._pix13_buf[idx_f].copy_(f_ten)
+                self._pix13_slot_ids[idx_f] = fid
+        pix13 = self._pix13_buf.view(C.VAE_IN_FRAMES * C.PATCH_H * C.PATCH_W, 32)
 
         snorm = normalize_state_minmax(state, self.weights.state_min, self.weights.state_max)
-        st_pad = torch.zeros(TILE, TILE, dtype=torch.bfloat16)
-        st_pad[0, : C.PROPRIO_DIM] = snorm.to(torch.bfloat16)
+        self._st_pad_buf[0, : C.PROPRIO_DIM] = snorm.to(torch.bfloat16)
         preprocess_ms = (time.perf_counter() - t_pre0) * 1e3
 
         # 2. Upload per-request dynamic inputs into sealed fixed-address DRAM buffers
         t_up0 = time.perf_counter()
         self._ensure_prompt_on_device(instruction)
         put = ttnn.copy_host_to_device_tensor
-        put(ttnn.from_torch(pix13, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT), self.pix_in)
-        put(ttnn.from_torch(st_pad, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), self.state_in)
+        put(ttnn.from_torch(pix13, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), self.pix_in)
+        put(ttnn.from_torch(self._st_pad_buf, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), self.state_in)
 
         if future_noise is not None or action_noise is not None:
             _, f_tok = make_future_noise_tokens(seed=seed, future_latent=future_noise)
             a_tok = make_action_noise(seed=seed, noise=action_noise)
             hf = ttnn.from_torch(f_tok, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
             ha = ttnn.from_torch(a_tok, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
-        else:
+            put(hf, self.future_noise_in)
+            put(ha, self.action_noise_in)
+            self._resident_noise_seed = None
+        elif seed is None or self._resident_noise_seed != int(seed):
             hf, ha = self._get_noise_host_tensors(seed)
-        put(hf, self.future_noise_in)
-        put(ha, self.action_noise_in)
-        ttnn.synchronize_device(self.device)
+            put(hf, self.future_noise_in)
+            put(ha, self.action_noise_in)
+            self._resident_noise_seed = None if seed is None else int(seed)
         upload_ms = (time.perf_counter() - t_up0) * 1e3
 
         # 3. Replay ONE sealed 4-stage Metal trace!

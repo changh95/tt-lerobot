@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Stage 2 (MOLMO_PREFIX) NCRISC (NoC 0):
-//   - Interleaved text/image embedding lookup + tilize (no scaling)
-//   - Weight feeders + MM receivers (MM_R and MM_S W_VDOWN, with fp32 residual reads for VO & VDOWN)
-//   - Pre-RMSNorm reads
-//   - Fused QK-Norm + RoPE reads (32 Q + 8 K heads, HD=4)
-//   - GQA 4:1 Attention Q/K/V/2D-mask multi-item reads
+// Stage 2 (MOLMO_PREFIX) NCRISC (NoC 0): ct=2 High-BW weight feeders (w_slots=6) + 1D row KV mcast!
 #include "api/dataflow/dataflow_api.h"
 #include "mp_defs.hpp"
 
@@ -57,7 +52,6 @@ FORCE_INLINE void mcast_flag(
     uint32_t val) {
     if (bytes) {
         noc_async_write_multicast(src, mcast_addr(x0, y0, x1, y1, dst), bytes, ndst, true);
-        noc_async_writes_flushed();
     }
     *s_ptr(src_w) = val;
     noc_semaphore_set_multicast(s_addr(src_w), mcast_addr(x0, y0, x1, y1, s_addr(flg_w)), ndst);
@@ -65,7 +59,7 @@ FORCE_INLINE void mcast_flag(
 }
 
 struct Core {
-    uint32_t x, y, lin, wfx, wfy, ifx, ify, hubx, huby, colx, rowy, rowx0, rowx1, gx0, gy0, gx1, gy1;
+    uint32_t x, y, lin, wfx, wfy, hubx, huby, colx, rowx0, rowx1, gx0, gy0, gx1, gy1;
     uint32_t nocy[GRID_Y];
 };
 
@@ -75,12 +69,9 @@ MO_OS void load_core(Core& c) {
     c.lin = rta(R_LIN);
     c.wfx = rta(R_WFX);
     c.wfy = rta(R_WFY);
-    c.ifx = rta(R_IFX);
-    c.ify = rta(R_IFY);
     c.hubx = rta(R_HUBX);
     c.huby = rta(R_HUBY);
     c.colx = rta(R_COLX);
-    c.rowy = rta(R_ROWY);
     c.rowx0 = rta(R_ROWX0);
     c.rowx1 = rta(R_ROWX1);
     c.gx0 = rta(R_GX0);
@@ -109,18 +100,39 @@ FORCE_INLINE void share_oplay(const Op& o, const Lay& L, uint32_t k) {
     *s_ptr(S_OPK) = k + 1;
 }
 
-MO_OS void read_res(const Op& o, uint32_t p, uint32_t r0) {
+MO_OS void issue_res(const Op& o, uint32_t p, uint32_t r0) {
     const uint32_t rp = o.rpb;
-    const uint32_t n32 = 2 * rp;
-    cb_reserve_back(CB_S32, n32);
-    uint32_t a32 = get_write_ptr(CB_S32);
+    const uint32_t nres = 2 * rp;
+    noc_async_read_set_trid(5);
+    cb_reserve_back(CB_RES16, nres);
+    uint32_t ares = get_write_ptr(CB_RES16);
     for (uint32_t r = 0; r < rp; ++r) {
-        rdp(C_X_V, T32, (r0 + r) * V_D + 2 * p + 0, a32);
-        rdp(C_X_V, T32, (r0 + r) * V_D + 2 * p + 1, a32 + T32);
-        a32 += 2 * T32;
+        rdp(C_X_V, T16, (r0 + r) * V_D + 2 * p + 0, ares);
+        rdp(C_X_V, T16, (r0 + r) * V_D + 2 * p + 1, ares + T16);
+        ares += 2 * T16;
     }
-    noc_async_read_barrier();
-    cb_push_back(CB_S32, n32);
+    noc_async_read_set_trid(0);
+}
+
+MO_OS void issue_qk_rope_side(const Op& o, uint32_t r0) {
+    const uint32_t rp = o.rpb;
+    const uint32_t n16 = 8 + 8 * rp;
+    noc_async_read_set_trid(5);
+    cb_reserve_back(CB_S16, n16);
+    const uint32_t a = get_write_ptr(CB_S16);
+    const uint32_t vbase = o.layer * VV_N;
+    for (uint32_t d = 0; d < V_HD; ++d) {
+        rdp(C_VVEC, T16, vbase + VV_QNORM + d, a + d * T16);
+        rdp(C_VVEC, T16, vbase + VV_KNORM + d, a + (4 + d) * T16);
+    }
+    for (uint32_t r = 0; r < rp; ++r) {
+        const uint32_t row = (r0 + r < PT) ? (r0 + r) : (PT - 1);
+        for (uint32_t d = 0; d < V_HD; ++d) {
+            rdp(C_COS, T16, row * V_HD + d, a + (8 + 8 * r + d) * T16);
+            rdp(C_SIN, T16, row * V_HD + d, a + (8 + 8 * r + 4 + d) * T16);
+        }
+    }
+    noc_async_read_set_trid(0);
 }
 
 MO_OS void mm_receive(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_t k) {
@@ -129,52 +141,61 @@ MO_OS void mm_receive(const Op& o, const Core& c, const Lay& L, uint32_t A, uint
         return;
     }
     const uint32_t rp = o.rpb, r0 = c.y * rp, nq = mm_nq(o);
-    const uint32_t wcb = o.wbf16 ? CB_W16 : CB_W8;
     const uint32_t pt = mm_page_tiles(o), wpages = np * nq, itiles = rp * o.piece;
-    cb_point(wcb, A + L.w, L.w_slots * pt, mm_wtile(o));
-    cb_point(CB_IN0, A + L.in0, (o.mode == MM_S ? IN0_SLOTS : nq) * itiles, T16);
+    cb_point(CB_W8, A + L.w, L.w_slots * pt, T8);
+    cb_point(CB_IN08, A + L.in0, nq * itiles, T8);
     const bool has_res = (o.epi == E_RES);
+    const bool has_qkr = (o.epi == E_QK_ROPE);
+    const uint32_t nres = has_res ? (2 * rp) : 0u;
+    const uint32_t n16 = has_qkr ? (8 + 8 * rp) : 0u;
     if (has_res) {
-        cb_point(CB_S32, A + L.s32, 4 * rp, T32);
+        cb_point(CB_RES16, A + L.s32, 4 * rp, T16);
+    }
+    if (has_qkr) {
+        cb_point(CB_S16, A + L.s16, n16, T16);
     }
     const uint32_t fl = k << 16;
-    const uint32_t spairs = has_res ? np : 0;
-    const uint32_t n32 = has_res ? (2 * rp) : 0;
-    uint32_t ic = 0, ip = 0, wc = 0, wp = 0, sp = 0;
-    while (ip < nq || wp < wpages || sp < spairs) {
-        if (o.mode == MM_R) {
-            if (ip < nq && s_read(S_IV0 + ip) >= fl + 1) {
-                cb_push_back(CB_IN0, itiles);
-                ++ip;
-            }
-        } else {
-            if (ic < nq && cb_free(CB_IN0) >= (ic - ip + 1) * itiles) {
-                inc_w(c.ifx, c.ify, S_I_RDY0 + c.x);
-                ++ic;
-            }
-            if (ip < ic && s_read(S_I_VAL) >= fl + ip + 1) {
-                cb_push_back(CB_IN0, itiles);
-                ++ip;
-            }
+    const uint32_t spairs = has_res ? np : (has_qkr ? 1u : 0u);
+    uint32_t ip = 0, wc = 0, wp = 0, sp_iss = 0, sp_done = 0;
+    bool side_inflight = false;
+    while (ip < nq || wp < wpages || sp_done < spairs) {
+        if (ip < nq && s_read(S_IV0 + ip) >= fl + 1) {
+            cb_push_back(CB_IN08, itiles);
+            ++ip;
         }
-        if (wc < wpages && cb_free(wcb) >= (wc - wp + 1) * pt) {
+        while (wc < wpages && cb_free(CB_W8) >= (wc - wp + 1) * pt) {
             inc_w(c.wfx, c.wfy, S_W_RDY0 + c.y);
             ++wc;
         }
         if (wp < wc && s_read(S_W_VAL) >= fl + wp + 1) {
-            cb_push_back(wcb, pt);
+            cb_push_back(CB_W8, pt);
             ++wp;
         }
-        if (sp < spairs && cb_free(CB_S32) >= n32) {
-            read_res(o, p0 + sp, r0);
-            ++sp;
+        if (side_inflight && ncrisc_noc_read_with_transaction_id_flushed(noc_index, 5)) {
+            invalidate_l1_cache();
+            if (has_res) cb_push_back(CB_RES16, nres);
+            if (has_qkr) cb_push_back(CB_S16, n16);
+            side_inflight = false;
+            ++sp_done;
+        }
+        if (!side_inflight && sp_iss < spairs) {
+            if (has_res && cb_free(CB_RES16) >= nres) {
+                issue_res(o, p0 + sp_iss, r0);
+                side_inflight = true;
+                ++sp_iss;
+            } else if (has_qkr) {
+                issue_qk_rope_side(o, r0);
+                side_inflight = true;
+                ++sp_iss;
+            }
         }
     }
 }
 
 struct NState {
-    uint32_t wbase[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t wbase[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
     uint32_t nr = 0;
+    uint32_t kvx = 0;
 };
 
 MO_OS void feed_w(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_t k, NState& st) {
@@ -183,29 +204,30 @@ MO_OS void feed_w(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_t
         return;
     }
     const uint32_t warena = cra((o.what == W_VQKV) ? (C_WV_QKV0 + o.layer) : (C_WV0 + o.layer));
-    const uint32_t off = mm_arena_off(o), p0 = mm_pair0(o, c.x);
+    const uint32_t off = mm_arena_off(o), g0 = mm_pair0(o, c.x) * nq;
     const uint32_t s0 = A + L.stage, dst = A + L.w;
     const uint32_t y0 = c.nocy[0], y1 = c.nocy[nr - 1];
+    constexpr uint32_t W_DEPTH = 8;
     auto issue = [&](uint32_t j) {
-        const uint32_t g = (o.mode == MM_S) ? ((p0 + (j % np)) * nq + (j / np)) : (p0 * nq + j);
-        noc_async_read_set_trid(1 + (j & 1));
+        const uint32_t g = g0 + j;
+        noc_async_read_set_trid(1 + (j & 7u));
         noc_async_read(
-            get_noc_addr_from_bank_id<true>(g % N_BANKS, warena + off + (g / N_BANKS) * pb), s0 + (j & 1) * pb, pb);
+            get_noc_addr_from_bank_id<true>(g % N_BANKS, warena + off + (g / N_BANKS) * pb), s0 + (j & 7u) * pb, pb);
     };
-    issue(0);
-    if (pages > 1) {
-        issue(1);
+    const uint32_t init_n = (pages < W_DEPTH) ? pages : W_DEPTH;
+    for (uint32_t j = 0; j < init_n; ++j) {
+        issue(j);
     }
     for (uint32_t j = 0; j < pages; ++j) {
-        while (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + (j & 1))) {
+        while (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + (j & 7u))) {
         }
         invalidate_l1_cache();
         wait_credits(S_W_RDY0, nr, st.wbase, j + 1);
         mcast_flag(
-            c.colx, y0, c.colx, y1, nr, s0 + (j & 1) * pb, dst + (j % L.w_slots) * pb, pb, S_SRC_W, S_W_VAL,
+            c.colx, y0, c.colx, y1, nr, s0 + (j & 7u) * pb, dst + (j % L.w_slots) * pb, pb, S_SRC_W, S_W_VAL,
             (k << 16) + j + 1);
-        if (j + 2 < pages) {
-            issue(j + 2);
+        if (j + W_DEPTH < pages) {
+            issue(j + W_DEPTH);
         }
     }
     noc_async_read_set_trid(0);
@@ -215,81 +237,95 @@ MO_OS void feed_w(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_t
 }
 
 MO_OS void norm_read(const Op& o, const Core& c, const Lay& L, uint32_t A, NState& st) {
-    cb_point(CB_X32, A + L.x32, V_NORM_K, T32);
+    cb_point(CB_X16, A + L.x32, V_NORM_K, T16);
     cb_point(CB_R, A + L.r, NCG_V, T32);
     const uint32_t r = c.lin / NCG_V, grp = c.lin % NCG_V, c0 = grp * V_NORM_K;
-    cb_reserve_back(CB_X32, V_NORM_K);
-    const uint32_t ax = get_write_ptr(CB_X32);
+    cb_reserve_back(CB_X16, V_NORM_K);
+    const uint32_t ax = get_write_ptr(CB_X16);
     for (uint32_t t = 0; t < V_NORM_K; ++t) {
-        rdp(C_X_V, T32, r * V_D + c0 + t, ax + t * T32);
+        rdp(C_X_V, T16, r * V_D + c0 + t, ax + t * T16);
     }
     noc_async_read_barrier();
-    cb_push_back(CB_X32, V_NORM_K);
+    cb_push_back(CB_X16, V_NORM_K);
     cb_reserve_back(CB_R, NCG_V);
     st.nr += NCG_V;
     wait_ge(S_NR, st.nr);
     cb_push_back(CB_R, NCG_V);
 }
 
-MO_OS void qk_rope_read(const Op& o, const Core& c, const Lay& L, uint32_t A) {
-    cb_point(CB_Q, A + L.q, V_HD, T16);
-    cb_point(CB_S16, A + L.s16, 3 * V_HD, T16);
-    const uint32_t k_layer_off = o.layer * MAX_PT * V_NKV;
-    constexpr uint32_t HS_TOT = V_HQ + V_HKV;  // 40
-    for (uint32_t it = c.lin; it < o.items; it += NCORES) {
-        const uint32_t r = it / HS_TOT;
-        const uint32_t hs = it % HS_TOT;
-        const bool is_q = (hs < V_HQ);
-        const uint32_t w_base = o.layer * VV_N + (is_q ? VV_QNORM : VV_KNORM);
-        cb_reserve_back(CB_Q, V_HD);
-        cb_reserve_back(CB_S16, 3 * V_HD);
-        const uint32_t aq = get_write_ptr(CB_Q);
-        const uint32_t as = get_write_ptr(CB_S16);
-        for (uint32_t d = 0; d < V_HD; ++d) {
-            if (is_q) {
-                rdp(C_Q_V, T16, (hs * MT + r) * V_HD + d, aq + d * T16);
-            } else {
-                const uint32_t kh = hs - V_HQ;
-                rdp(C_K_ALL, T16, k_layer_off + r * V_NKV + kh * V_HD + d, aq + d * T16);
-            }
-            rdp(C_VVEC, T16, w_base + d, as + d * T16);
-            rdp(C_COS, T16, r * V_HD + d, as + (V_HD + d) * T16);
-            rdp(C_SIN, T16, r * V_HD + d, as + (2 * V_HD + d) * T16);
-        }
-        noc_async_read_barrier();
-        cb_push_back(CB_Q, V_HD);
-        cb_push_back(CB_S16, 3 * V_HD);
+MO_OS void attn_read(const Op& o, const Core& c, const Lay& L, uint32_t A, NState& st) {
+    uint32_t c_idx = 0, g = 0;
+    if (!v_attn_map(c.x, c.y, c_idx, g)) {
+        return;
     }
-}
-
-MO_OS void attn_read(const Op& o, const Core& c, const Lay& L, uint32_t A) {
-    cb_point(CB_Q, A + L.q, V_GQA * V_HD, T16);
-    cb_point(CB_KV, A + L.kv, 2 * PT * V_HD, T16);
-    cb_point(CB_MSK, A + L.msk, PT, T16);
+    cb_point(CB_Q, A + L.q, 2 * V_GQA * V_HD, T8);
+    cb_point(CB_KV8, A + L.kv, 2 * PT * V_HD, T8);
+    cb_point(CB_MSK, A + L.msk, 2 * PT, T16);
     const uint32_t kv_layer_off = o.layer * MAX_PT * V_NKV;
-    for (uint32_t it = c.lin; it < o.items; it += NCORES) {
-        const uint32_t r = it / V_HKV, g = it % V_HKV;
-        cb_reserve_back(CB_Q, V_GQA * V_HD);
-        cb_reserve_back(CB_KV, 2 * PT * V_HD);
-        cb_reserve_back(CB_MSK, PT);
-        const uint32_t aq = get_write_ptr(CB_Q), akv = get_write_ptr(CB_KV), am = get_write_ptr(CB_MSK);
-        for (uint32_t hh = 0; hh < V_GQA; ++hh) {
-            const uint32_t h = g * V_GQA + hh;
+    const uint32_t r0 = 2 * c_idx;
+
+    cb_reserve_back(CB_Q, 2 * V_HD);
+    cb_reserve_back(CB_KV8, 2 * PT * V_HD);
+    cb_reserve_back(CB_MSK, 2 * PT);
+    const uint32_t aq0 = get_write_ptr(CB_Q);
+    const uint32_t akv = get_write_ptr(CB_KV8);
+    const uint32_t am = get_write_ptr(CB_MSK);
+
+    // Phase 1: read KV + MASK + Head 0 bfp8 Q so TRISC starts immediately while Heads 1..3 stream in!
+    for (uint32_t rr = 0; rr < 2; ++rr) {
+        const uint32_t t = r0 + rr;
+        for (uint32_t d = 0; d < V_HD; ++d) {
+            rdp(C_K_ALL, T8, kv_layer_off + t * V_NKV + g * V_HD + d, akv + (d * PT + t) * T8);
+            rdp(C_V_ALL, T8, kv_layer_off + t * V_NKV + g * V_HD + d, akv + ((PT + t) * V_HD + d) * T8);
+        }
+    }
+    for (uint32_t rr = 0; rr < 2; ++rr) {
+        for (uint32_t t = 0; t < PT; ++t) {
+            rdp(C_MASK, T16, (r0 + rr) * PT + t, am + (rr * PT + t) * T16);
+        }
+    }
+    {
+        const uint32_t h0 = g * V_GQA;
+        for (uint32_t rr = 0; rr < 2; ++rr) {
             for (uint32_t d = 0; d < V_HD; ++d) {
-                rdp(C_Q_V, T16, (h * MT + r) * V_HD + d, aq + (hh * V_HD + d) * T16);
+                rdp(C_Q_V, T8, (h0 * MT + r0 + rr) * V_HD + d, aq0 + (rr * V_HD + d) * T8);
             }
         }
-        for (uint32_t t = 0; t < PT; ++t) {
-            rdp(C_MASK, T16, r * PT + t, am + t * T16);
+    }
+    noc_async_read_barrier();
+
+    const uint32_t x0 = cra(C_NOCX0 + 0), x1 = cra(C_NOCX0 + ATT_COLS - 1), yg = c.nocy[g];
+    for (uint32_t d = 0; d < V_HD; ++d) {
+        const uint32_t k_off = (d * PT + r0) * T8;
+        noc_async_write_multicast(akv + k_off, mcast_addr(x0, yg, x1, yg, akv + k_off), 2 * T8, ATT_COLS - 1, false);
+    }
+    const uint32_t v_off = (PT + r0) * V_HD * T8;
+    noc_async_write_multicast(akv + v_off, mcast_addr(x0, yg, x1, yg, akv + v_off), 2 * V_HD * T8, ATT_COLS - 1, false);
+    noc_async_write_barrier();
+    for (uint32_t pc = 0; pc < ATT_COLS; ++pc) {
+        if (pc != c_idx) {
+            inc_w(cra(C_NOCX0 + pc), yg, S_KVX);
+        }
+    }
+    st.kvx += ATT_COLS - 1;
+    wait_ge(S_KVX, st.kvx);
+
+    cb_push_back(CB_KV8, 2 * PT * V_HD);
+    cb_push_back(CB_MSK, 2 * PT);
+    cb_push_back(CB_Q, 2 * V_HD);
+
+    // Phase 2: overlap Heads 1..3 bfp8 Q reads with TRISC computing Heads 0..2!
+    for (uint32_t hh = 1; hh < V_GQA; ++hh) {
+        const uint32_t h = g * V_GQA + hh;
+        cb_reserve_back(CB_Q, 2 * V_HD);
+        const uint32_t aq = get_write_ptr(CB_Q);
+        for (uint32_t rr = 0; rr < 2; ++rr) {
             for (uint32_t d = 0; d < V_HD; ++d) {
-                rdp(C_K_ALL, T16, kv_layer_off + t * V_NKV + g * V_HD + d, akv + (t * V_HD + d) * T16);
-                rdp(C_V_ALL, T16, kv_layer_off + t * V_NKV + g * V_HD + d, akv + ((PT + t) * V_HD + d) * T16);
+                rdp(C_Q_V, T8, (h * MT + r0 + rr) * V_HD + d, aq + (rr * V_HD + d) * T8);
             }
         }
         noc_async_read_barrier();
-        cb_push_back(CB_Q, V_GQA * V_HD);
-        cb_push_back(CB_KV, 2 * PT * V_HD);
-        cb_push_back(CB_MSK, PT);
+        cb_push_back(CB_Q, 2 * V_HD);
     }
 }
 
@@ -322,15 +358,16 @@ MO_OS void embed_read(const Op& o, const Core& c, const Lay& L, uint32_t A) {
     cb_reserve_back(CB_S16, 20);
     const uint32_t dst = get_write_ptr(CB_S16);
     for (uint32_t r = 0; r < 32; ++r) {
-        volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rm + r * 1280);
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(rm + r * 1280);
+        const uint32_t f_off = (r >> 4) * 1024u + (r & 15u) * 32u;
         for (uint32_t t = 0; t < 20; ++t) {
-            for (uint32_t h = 0; h < 2; ++h) {
-                volatile tt_l1_ptr uint32_t* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                    dst + t * T16 + (((r >> 4) * 2 + h) * 256 + (r & 15) * 16) * 2);
-                const uint32_t s0 = (t * 32 + h * 16) / 2;
-                for (uint32_t w = 0; w < 8; ++w) {
-                    d[w] = src[s0 + w];
-                }
+            uint32_t* d0 = reinterpret_cast<uint32_t*>(dst + t * T16 + f_off);
+            uint32_t* d1 = d0 + 128;
+            const uint32_t* s0 = src + t * 16;
+            const uint32_t* s1 = s0 + 8;
+            for (uint32_t w = 0; w < 8; ++w) {
+                d0[w] = s0[w];
+                d1[w] = s1[w];
             }
         }
     }
@@ -345,32 +382,35 @@ MO_OS void push_opd(const Op& o, const Lay& L, const Core& c, uint32_t A) {
         d[i] = 0;
     }
     uint32_t kind = K_NOP;
-    uint32_t nitems = 0;
     if (o.kind == K_MM) {
         kind = (c.y < o.nb && mm_pairs(o, c.x) > 0) ? K_MM : K_NOP;
-    } else if ((o.kind == K_QK_ROPE || o.kind == K_ATTN) && c.lin < o.items) {
-        kind = o.kind;
-        nitems = (o.items - c.lin + NCORES - 1) / NCORES;
+    } else if (o.kind == K_ATTN) {
+        uint32_t ci = 0, ag = 0;
+        if (v_attn_map(c.x, c.y, ci, ag)) {
+            kind = K_ATTN;
+        }
     } else if (o.kind != K_NOP && c.lin < o.items) {
         kind = o.kind;
     }
     d[OD_KIND] = kind;
     d[OD_WHAT] = o.what;
     d[OD_LAYER] = o.layer;
-    d[OD_MODE] = o.mode;
     d[OD_RPB] = o.rpb;
     d[OD_KT] = o.kt;
     d[OD_PIECE] = o.piece;
     if (o.kind == K_MM) {
         d[OD_NP] = mm_pairs(o, c.x);
         d[OD_P0] = mm_pair0(o, c.x);
+        if (o.what == W_VQKV) {
+            d[OD_QKN] = vqkv_qk_n(c.x);
+            d[OD_QK0] = vqkv_qk_0(c.x);
+            d[OD_VN] = vqkv_v_n(c.x);
+        }
     }
     d[OD_EPI] = o.epi;
-    d[OD_WBF16] = o.wbf16;
     d[OD_WSLOTS] = L.w_slots;
-    d[OD_NITEMS] = nitems;
-    const uint32_t off[OA_N] = {L.in0, L.w,   L.s16, L.s32, L.part, L.o16, L.o32, L.x32, L.scr, L.r,
-                                L.q,   L.kv,  L.msk, L.ss,  L.m,    L.pl,  L.op_, L.pm,  L.d};
+    const uint32_t off[OA_N] = {L.in0, L.w,   L.s16, L.s32, L.o16, L.o8, L.o32, L.x32, L.scr,
+                                L.r,   L.q,   L.kv,  L.msk, L.ss,  L.m,  L.pl,  L.op_, L.d};
     for (uint32_t i = 0; i < OA_N; ++i) {
         d[OD_A + i] = A + off[i];
     }
@@ -412,15 +452,8 @@ void kernel_main() {
                     norm_read(o, c, L, A, st);
                 }
                 break;
-            case K_QK_ROPE:
-                if (c.lin < o.items) {
-                    qk_rope_read(o, c, L, A);
-                }
-                break;
             case K_ATTN:
-                if (c.lin < o.items) {
-                    attn_read(o, c, L, A);
-                }
+                attn_read(o, c, L, A, st);
                 break;
             case K_EMBED:
                 if (c.lin < o.items) {

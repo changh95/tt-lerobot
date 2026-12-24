@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Host weight arena packing, RoPE table, causal masks, and FAST vocabulary LM head for Stage 3 (FAST_DECODE)."""
+"""Host weight arena packing, RoPE table, causal masks, and FAST vocabulary LM head for Stage 3 (FAST_DECODE) v3."""
 
 from __future__ import annotations
 
-from typing import List, Sequence, Tuple
+from typing import Optional, Sequence
 
 import torch
 
@@ -20,56 +20,105 @@ def _w_tiles(w: torch.Tensor) -> torch.Tensor:
     return w.reshape(k // T, T, n // T, T).permute(0, 2, 1, 3)
 
 
-def build_decode_layer_arenas(pp: PI0FastWeights, layer: int) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Pack ONE Gemma-2B layer into 8-bank direct-streaming arenas ``(w16 [8, 640, 32, 32], w8 [8, 12800, 32, 32])``.
+def build_decode_layer_arena(
+    pp: PI0FastWeights, layer: int, ncol: int = D.NCOL, bcols: Optional[D.BankColumns] = None
+) -> torch.Tensor:
+    """Pack ONE Gemma-2B layer into a 1-column-per-bank bfp8 arena ``[8, 13440, 32, 32]`` (840 pages/bank).
 
-    Per-layer arenas keep peak host RAM under 0.5 GB (vs 15 GB monolithic) and upload ~10x faster.
+    Per-core order matches ``dec_trisc.cpp`` exactly:
+      1. If ``DR_PAIR`` (y=0..4): QKV (8p = 128 tiles, interleaved [k, 2 col] for ROW_MOP ct=2, k_steps=8)
+      2. O_proj         (y=0..7): O   (4p =  64 tiles, [64 K] for ROW_MOP ct=1, k_steps=16)
+      3. Gate|Up        (y=0..7): UG  (64p = 1024 tiles, 8 h-tiles x [k, (up, gate)] for ROW_MOP ct=2, k_steps=8)
+      4. Down           (y=0..7): Dn  (32p =  512 tiles, 2 groups x [64 K, 4 N] interleaved for ROW_MOP ct=4, k_steps=4)
     """
-    plan = D.plan_decode_banks()
-    a16 = torch.zeros(D.N_BANKS, plan.tiles16_per_bank, T, T, dtype=torch.bfloat16)
+    roles = D.build_dec_roles(ncol, bcols)
+    plan = D.plan_decode_banks(ncol, bcols)
     a8 = torch.zeros(D.N_BANKS, plan.tiles8_per_bank, T, T, dtype=torch.float32)
 
     vp = pp.vlm[layer]
-    tq = _w_tiles(vp.wqkv).to(torch.bfloat16)  # [64, 80, 32, 32]
-    to = _w_tiles(vp.wo)  # [64, 64, 32, 32]
-    tu = _w_tiles(vp.wug)  # [64, 1024, 32, 32]
-    td = _w_tiles(vp.wd)  # [512, 64, 32, 32]
+    tq = _w_tiles(vp.wqkv)  # [64, 80, 32, 32]
+    to = _w_tiles(vp.wo)    # [64, 64, 32, 32]
+    tu = _w_tiles(vp.wug)   # [64, 1024, 32, 32]
+    td = _w_tiles(vp.wd)    # [512, 64, 32, 32]
 
-    # 1. QKV pair cores (0..9, 0..3)
-    for x in range(10):
-        for y in range(4):
-            xy = (x, y)
-            if x < 8:
-                c0, c1 = x * 8 + y, x * 8 + y + 4
-            elif x == 8:
-                c0, c1 = 64 + y, 64 + y + 4
+    for xy, r in roles.items():
+        if not r.has(D.DR_MAIN):
+            continue
+        b = plan.bank[xy]
+        p = plan.off8[xy] // D.T8
+        p_start = p
+
+        # 1. QKV (8 pages = 128 tiles)
+        if r.has(D.DR_PAIR):
+            if r.pkind == D.PK_Q:
+                c0, c1 = r.head * 8 + r.pj, r.head * 8 + r.pj + 4
+            elif r.pkind == D.PK_K:
+                c0, c1 = 64 + r.pj, 64 + r.pj + 4
             else:
-                c0, c1 = 72 + y, 72 + y + 4
-            b = plan.bank16[xy]
-            p = plan.off16[xy] // D.T16
-            a16[b, p : p + 128] = tq[:, [c0, c1]].reshape(128, T, T)
+                c0, c1 = 72 + r.pj, 72 + r.pj + 4
+            a8[b, p : p + 128] = tq[:, [c0, c1]].reshape(128, T, T)
+            p += 128
 
-    # 2. Main cores (0..7, 0..7): O_proj (64), Gate|Up (1024), Down (512)
-    for x in range(8):
-        for y in range(8):
-            xy = (x, y)
-            b = plan.bank8[xy]
-            p = plan.off8[xy] // D.T8
-            m = x * 8 + y
-            a8[b, p : p + 64] = to[:, m]
+        # 2. O_proj (4 pages = 64 tiles)
+        a8[b, p : p + 64] = to[:, r.owner_m]
+        p += 64
+
+        # 3. Gate|Up (64 pages = 1024 tiles): row y owns h = y*64 + ci*8 + 0..7
+        h0 = xy[1] * D.KG_H_TILES + r.ci * 8
+        for j in range(8):
+            h = h0 + j
+            a8[b, p : p + 128] = tu[:, [h, D.MLP_T + h]].reshape(128, T, T)
+            p += 128
+
+        # 4. Down (32 pages = 512 tiles): 2 groups of ct=4 targeting owners ci*8 + 0..7 (SAME COLUMN!)
+        k0 = xy[1] * D.KG_H_TILES
+        for grp in range(2):
+            n0 = r.ci * 8 + 4 * grp
+            # [64 K, 4 N, 32, 32] -> 16 pages of (4 K x 4 N = 16 tiles) for ROW_MOP ct=4, k_steps=4!
+            a8[b, p : p + 256] = td[k0 : k0 + D.KG_H_TILES, n0 : n0 + 4].reshape(256, T, T)
+            p += 256
+
+        assert (p - p_start) == plan.pages8[xy] * D.DPAGE_T, (xy, p - p_start, plan.pages8[xy])
+
+    return a8
+
+
+def build_lm_head_arena(
+    lm_head: "FastVocabLMHead", ncol: int = D.NCOL, bcols: Optional[D.BankColumns] = None
+) -> torch.Tensor:
+    """Pack folded FAST ``lm_head`` ``[2048, 2080]`` into 1-column-per-bank ``bf16`` arena ``[8, 576, 32, 32]``."""
+    roles = D.build_dec_roles(ncol, bcols)
+    plan = D.plan_decode_banks(ncol, bcols)
+    a16 = torch.zeros(D.N_BANKS, plan.tiles16_per_bank, T, T, dtype=torch.bfloat16)
+
+    if lm_head.weight_fast is None:
+        return a16
+
+    n_fast = int(lm_head.weight_fast.shape[0])
+    assert n_fast <= D.MAX_FAST_VOCAB_PAD, f"n_fast={n_fast} > {D.MAX_FAST_VOCAB_PAD}"
+    w_pad = torch.zeros(2048, D.MAX_FAST_VOCAB_PAD, dtype=torch.float32)
+    w_pad[:, :n_fast] = lm_head.weight_fast.T
+    tw = _w_tiles(w_pad).to(torch.bfloat16)  # [64 Kt, 65 Nt, 32, 32]
+
+    for xy, r in roles.items():
+        if not r.has(D.DR_MAIN):
+            continue
+        b = plan.bank[xy]
+        p = plan.off16[xy] // D.T16
+        for t in range(r.lm_tiles):
+            a16[b, p : p + 64] = tw[:, r.owner_m + t]
             p += 64
-            h0 = y * 64 + x * 8
-            for j in range(8):
-                h = h0 + j
-                a8[b, p : p + 128] = tu[:, [h, D.MLP_T + h]].reshape(128, T, T)
-                p += 128
-            k0 = y * 64
-            n0 = x * 8
-            for k_out in range(8):
-                a8[b, p : p + 64] = td[k0 : k0 + 64, n0 + k_out]
-                p += 64
 
-    return a16, a8
+    return a16
+
+
+def fast_vocab_id_table(lm_head: "FastVocabLMHead") -> torch.Tensor:
+    """``[1, 2080]`` int32 ROW_MAJOR lookup table mapping fast-vocab index -> PaliGemma token ID."""
+    out = torch.zeros(1, D.MAX_FAST_VOCAB_PAD, dtype=torch.int32)
+    if lm_head.token_ids is not None:
+        n = int(lm_head.token_ids.numel())
+        out[0, :n] = lm_head.token_ids.to(torch.int32)
+    return out
 
 
 def decode_rope_table(
@@ -78,7 +127,6 @@ def decode_rope_table(
     """``[max_pos, 1024]`` bf16 ROW_MAJOR: each row ``pos`` = ``[cosq(256) | sinq(256) | cosk(256) | sink(256)]``."""
     inv = 1.0 / (base ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
     if bf16_inv_freq:
-        # Matches LeRobot PI0FastPaliGemma.to_bfloat16_for_selected_params() which casts rotary_emb.inv_freq to bf16
         inv = inv.to(torch.bfloat16).float()
     ang = torch.outer(torch.arange(max_pos, dtype=torch.float32), inv)
     c, s = torch.cos(ang), torch.sin(ang)
@@ -94,19 +142,19 @@ def causal_row_masks() -> torch.Tensor:
         v = torch.full((T,), MASK_NEG, dtype=torch.float32)
         v[: r + 1] = 0.0
         tiles.append(v.reshape(1, T).expand(T, T))
-    return torch.cat(tiles, dim=1).contiguous()  # [32, 1024] -> 32 tiles along width!
+    return torch.cat(tiles, dim=1).contiguous()
 
 
 def decode_consts() -> torch.Tensor:
-    """``[32, 96]`` TILE_LAYOUT bf16: ``[ONES, IDENT, ZERO]``."""
-    return torch.cat([torch.ones(T, T), torch.eye(T), torch.zeros(T, T)], dim=1).contiguous()
+    """``[32, 128]`` TILE_LAYOUT bf16: ``[ONES, ONES/2048, IDENT, ZERO]``."""
+    ones = torch.ones(T, T)
+    return torch.cat([ones, ones / 2048.0, torch.eye(T), torch.zeros(T, T)], dim=1).contiguous()
 
 
 class FastVocabLMHead:
-    """Exact fp32 host ``lm_head`` over the FAST + Action prefix + stop vocabulary (~0.10 ms/token) OR full 257K vocab.
+    """Exact fp32 host ``lm_head`` over the FAST + Action prefix + stop vocabulary OR full 257K vocab.
 
-    Folds ``final_g = 1 + model.language_model.norm.weight`` into ``lm_head`` in fp32 so the megakernel outputs
-    unscaled ``x * rsqrt(mean(x^2) + eps)`` directly.
+    Folds ``final_g = 1 + model.language_model.norm.weight`` into ``lm_head`` in fp32.
     """
 
     def __init__(
@@ -124,20 +172,18 @@ class FastVocabLMHead:
         self.final_g = final_g.float().contiguous()
         if self.full_vocab:
             self.token_ids = None
-            # Keep bf16 for full vocab RAM efficiency, apply final_g to hidden vector
             self.weight_full = lm_head_bf16
             self.weight_fast = None
+            self.n_fast_vocab = 0
         else:
-            # Cover all FAST action tokens [vocab_size - 1 - skip - (action_vocab_size-1) .. vocab_size - 1 - skip]
-            # plus all prefix/control/stop tokens ("Action", ":", "▁", "|", EOS, BOS, PAD, "\n", etc.)
-            hi = vocab_size - fast_skip_tokens  # exclusive: 257024
-            lo = max(0, hi - action_vocab_size)  # 254976 (covers BOTH 1024- and 2048-vocab FAST tokenizers!)
+            hi = vocab_size - fast_skip_tokens
+            lo = max(0, hi - action_vocab_size)
             ids = sorted(set(special_token_ids) | set(range(lo, hi)))
             self.token_ids = torch.tensor(ids, dtype=torch.long)
-            # Fold final_g in fp32 into the compact [~2056, 2048] projection matrix (~16 MB -> fits L3 cache!)
             w_sub = lm_head_bf16[self.token_ids].float()
             self.weight_fast = (w_sub * self.final_g[None, :]).contiguous()
             self.weight_full = None
+            self.n_fast_vocab = int(self.token_ids.numel())
 
     def project_argmax(self, hidden_unscaled: torch.Tensor, temperature: float = 0.0) -> int:
         h = hidden_unscaled.float().reshape(2048)

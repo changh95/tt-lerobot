@@ -1,7 +1,8 @@
-"""Stage 2 (``C3N_GEN_DENOISE``) host driver: persistent multi-step UniPC/Euler Generation Denoising Loop."""
+"""Stage 2 (``C3N_GEN_DENOISE``) v2.1 host driver: 50/50 West/East bank-local DRAM + collision-free Dual-NoC."""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -16,8 +17,11 @@ from tt_lerobot.megakernel.common import (
 from . import config as C
 from .weights import (
     Cosmos3NanoWeightsHandle,
+    build_qkv_we_order,
+    discover_dram_halves,
     make_base_constants_tensor,
-    pack_pair_striped_arena,
+    pack_we_banklocal_8bank_arena,
+    permute_qkv_balanced_quads,
     row_bcast_tiles,
     w_tiles,
 )
@@ -25,13 +29,15 @@ from .weights import (
 KDIR = Path(__file__).resolve().parent / "kernels"
 CG_KERNELS = {r: str(KDIR / f"cg_{r}.cpp") for r in ("ncrisc", "brisc", "trisc")}
 
-# Must match cg_defs.hpp
-CB_IN0, CB_W8, CB_W16, CB_S16, CB_S32, CB_O16, CB_O32 = 0, 1, 2, 3, 4, 5, 6
-CB_X32, CB_SCR, CB_R, CB_Q, CB_KV, CB_MSK = 7, 8, 9, 10, 11, 12
-CB_SS, CB_M, CB_PL, CB_OP, CB_PM, CB_D = 13, 14, 15, 16, 17, 18
-CB_CONST, CB_SYNC, CB_OPD, CB_ARENA, CB_STAT, CB_CTRL = 19, 20, 21, 22, 23, 24
+# Must match cg_defs.hpp (0..28 < 32)
+CB_IN0, CB_IN08, CB_W8, CB_W16, CB_S16, CB_S32 = 0, 1, 2, 3, 4, 5
+CB_O8, CB_O16, CB_O32, CB_X32, CB_SCR, CB_R, CB_D, CB_STAT = 6, 7, 8, 9, 10, 11, 12, 13
+CB_Q, CB_KV, CB_SS, CB_P, CB_M, CB_OP, CB_ARENA = 14, 15, 16, 17, 18, 19, 20
+CB_CONST, CB_SYNC, CB_OPD, CB_CTRL, CB_ROPE, CB_MASK_G, CB_XRES_A, CB_XRES_B, CB_RSTD = 21, 22, 23, 24, 25, 26, 27, 28, 29
+
+ARENA_BYTES = 16 * 69_632  # 1,114,112 B (exact multiple of T8=1088, T16=2048, T32=4096)
 OPD_BYTES = 256
-SYNC_BYTES = 80 * 16
+SYNC_BYTES = 128 * 16
 CTRL_BYTES = C.CTRL_TOTAL_WORDS * 4
 T8, T16, T32 = 1088, 2048, 4096
 
@@ -43,7 +49,7 @@ def _pack_col_major_tiles(w_kn: torch.Tensor) -> torch.Tensor:
 
 
 class C3NGenWeightsOnDevice:
-    """Shared device weight arenas (streamed layer-by-layer), runtime schedule buffers, & scratch for Stage 2."""
+    """Shared device weight arenas (50/50 West/East bank-local), runtime schedule buffers, & flow state for Stage 2."""
 
     def __init__(
         self,
@@ -52,31 +58,40 @@ class C3NGenWeightsOnDevice:
         max_pt: int,
         registry: PersistentBufferRegistry,
         consts: Optional[Any] = None,
+        ncol: int = 11,
     ) -> None:
         import ttnn
 
         self.device = device
         self.weights = weights
         self.max_pt = int(max_pt)
+        self.ncol = int(ncol)
+        self.east_x, self.west_banks, self.east_banks = discover_dram_halves(device, ncol=self.ncol)
+        _, self.qkv_packed = build_qkv_we_order(ncol=self.ncol, east_x=self.east_x)
         dram = ttnn.DRAM_MEMORY_CONFIG
 
-        # Stream 36 bfp8 8-bank striped arenas: [QKV, O, GU, DOWN] per layer
+        # Stream 36 bfp8 8-bank West/East bank-local arenas: uniform 64-tile (68 KB) pages across ALL 4 matmuls!
         self.wg: List[Any] = []
         gvec_tiles: List[torch.Tensor] = []
         for l, lay in weights.iter_gen_layers():
-            arena = pack_pair_striped_arena(
+            w_qkv_bal = permute_qkv_balanced_quads(lay.w_qkv, ncol=self.ncol, east_x=self.east_x)
+            arena = pack_we_banklocal_8bank_arena(
                 [
-                    (lay.w_qkv, C.NQKV_T // 2, 16, 2),
-                    (lay.w_o, C.D_T // 4, 16, 4),
-                    (lay.w_gu, C.I_T // 2, 16, 4),
-                    (lay.w_down, C.D_T // 2, 48, 2),
-                ]
+                    (w_qkv_bal, 48, 16, 4),
+                    (lay.w_o, C.D_T // 2, 32, 2),
+                    (lay.w_gu, C.I_T // 4, 8, 8),
+                    (lay.w_down, C.D_T // 2, 32, 2),
+                ],
+                ncol=self.ncol,
+                east_x=self.east_x,
+                west_banks=self.west_banks,
+                east_banks=self.east_banks,
             )
             self.wg.append(
                 registry.register(f"cg/wg_{l}", upload_bank_striped_arena(device, arena, dtype=ttnn.bfloat8_b))
             )
             gvec_tiles.append(torch.cat([row_bcast_tiles(lay.q_norm_w_scaled), row_bcast_tiles(lay.k_norm_w)], dim=0))
-            del arena, lay
+            del arena, w_qkv_bal, lay
 
         def up_bf16(name: str, t: torch.Tensor):
             return registry.register(
@@ -105,7 +120,7 @@ class C3NGenWeightsOnDevice:
             consts if consts is not None else registry.register("cg/consts", make_base_constants_tensor(device))
         )
 
-        # Runtime mutable schedule & timestep embedding buffers (updated with ZERO recompile & ZERO recapture!)
+        # Runtime mutable schedule & timestep embedding buffers (ZERO recompile & ZERO recapture!)
         self.ctrl_sched = registry.register(
             "cg/ctrl_sched",
             ttnn.from_torch(
@@ -145,7 +160,7 @@ class C3NGenWeightsOnDevice:
                 ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dtype, ttnn.TILE_LAYOUT, device, dram),
             )
 
-        # Flow ODE state tensors (zero-initialized cleanly at boot)
+        # Flow ODE state tensors (ALL transformer scratch lives 100% in L1!)
         self.x_vid = scratch("cg/x_vid", [C.VID_TILES * TILE, C.PATCH_DIM], ttnn.float32, zero_init=True)
         self.xl_vid = scratch("cg/xl_vid", [C.VID_TILES * TILE, C.PATCH_DIM], ttnn.float32, zero_init=True)
         self.m0_vid = scratch("cg/m0_vid", [C.VID_TILES * TILE, C.PATCH_DIM], ttnn.float32, zero_init=True)
@@ -154,16 +169,16 @@ class C3NGenWeightsOnDevice:
         self.xl_act = scratch("cg/xl_act", [C.ACT_TILES * TILE, C.MAX_ACTION_DIM], ttnn.float32, zero_init=True)
         self.m0_act = scratch("cg/m0_act", [C.ACT_TILES * TILE, C.MAX_ACTION_DIM], ttnn.float32, zero_init=True)
         self.m1_act = scratch("cg/m1_act", [C.ACT_TILES * TILE, C.MAX_ACTION_DIM], ttnn.float32, zero_init=True)
-
-        # Transformer layer scratch
-        g_rows = C.GEN_TILES * TILE  # 288
-        self.x_g = scratch("cg/x_g", [g_rows, C.HIDDEN_SIZE], ttnn.float32)
-        self.xn_g = scratch("cg/xn_g", [g_rows, C.HIDDEN_SIZE], ttnn.bfloat16)
-        self.q_g = scratch("cg/q_g", [C.NUM_Q_HEADS * g_rows, C.HEAD_DIM], ttnn.bfloat16)
-        self.k_g = scratch("cg/k_g", [g_rows, C.NKV_T * TILE], ttnn.bfloat16)
-        self.v_g = scratch("cg/v_g", [g_rows, C.NKV_T * TILE], ttnn.bfloat16)
-        self.ctx_g = scratch("cg/ctx_g", [g_rows, C.HIDDEN_SIZE], ttnn.bfloat16)
-        self.h_g = scratch("cg/h_g", [g_rows, C.INTERMEDIATE_SIZE], ttnn.bfloat16)
+        self.prof = registry.register(
+            "cg/prof",
+            ttnn.from_torch(
+                torch.zeros(1, 1024, dtype=torch.int32),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=device,
+                memory_config=dram,
+            ),
+        )
 
     def upload_schedule(
         self,
@@ -191,7 +206,7 @@ class C3NGenWeightsOnDevice:
 
 
 class C3NGenProgram:
-    """Persistent ``C3N_GEN_DENOISE`` stage for one compiled prompt bucket & ANY runtime schedule."""
+    """Persistent ``C3N_GEN_DENOISE`` v2.1 stage for one compiled prompt bucket & ANY runtime schedule."""
 
     def __init__(
         self,
@@ -206,8 +221,16 @@ class C3NGenProgram:
         self.preset = preset
         self.ncol = preset.grid_x
         self.pt = preset.pt
-        # Worst L1 op: W_DOWN (768 KB in0 + 204 KB w + 16 KB s32 + 16 KB o32 = 1,004 KB)
-        self.arena_bytes = 1_048_576
+        self.nkt = self.pt + C.GEN_TILES
+        self.arena_bytes = ARENA_BYTES
+        self.east_x = getattr(shared, "east_x", None)
+        if self.east_x is None:
+            self.east_x, self.west_banks, self.east_banks = discover_dram_halves(device, ncol=self.ncol)
+            _, self.qkv_packed = build_qkv_we_order(ncol=self.ncol, east_x=self.east_x)
+        else:
+            self.west_banks = shared.west_banks
+            self.east_banks = shared.east_banks
+            self.qkv_packed = shared.qkv_packed
 
         self._noc: Dict[Tuple[int, int], Tuple[int, int]] = {}
         for x in range(self.ncol):
@@ -239,6 +262,7 @@ class C3NGenProgram:
             g[2],
             g[3],
             *[self._noc[(x, yy)][1] for yy in range(10)],
+            self.qkv_packed[x],
         ]
 
     def _common_args(self, k_all, v_all, mask_g, cos_g, sin_g) -> List[int]:
@@ -255,13 +279,6 @@ class C3NGenProgram:
             addr(sh.xl_act),
             addr(sh.m0_act),
             addr(sh.m1_act),
-            addr(sh.x_g),
-            addr(sh.xn_g),
-            addr(sh.q_g),
-            addr(sh.k_g),
-            addr(sh.v_g),
-            addr(sh.ctx_g),
-            addr(sh.h_g),
             addr(k_all),
             addr(v_all),
             addr(mask_g),
@@ -279,6 +296,7 @@ class C3NGenProgram:
             addr(sh.b_l2a),
             addr(sh.gvec),
             addr(sh.consts),
+            addr(sh.prof),
             *[addr(t) for t in sh.wg],
             *[self._noc[(x, 0)][0] for x in range(self.ncol)],
         ]
@@ -287,6 +305,32 @@ class C3NGenProgram:
         import ttnn
 
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(self.ncol - 1, 9))])
+        bf16, bfp8, fp32 = ttnn.bfloat16, ttnn.bfloat8_b, ttnn.float32
+
+        arena_fds = [
+            ttnn.CBFormatDescriptor(buffer_index=CB_IN0, data_format=bf16, page_size=T16),
+            ttnn.CBFormatDescriptor(buffer_index=CB_IN08, data_format=bfp8, page_size=T8),
+            ttnn.CBFormatDescriptor(buffer_index=CB_W8, data_format=bfp8, page_size=T8),
+            ttnn.CBFormatDescriptor(buffer_index=CB_W16, data_format=bf16, page_size=T16),
+            ttnn.CBFormatDescriptor(buffer_index=CB_S16, data_format=bf16, page_size=T16),
+            ttnn.CBFormatDescriptor(buffer_index=CB_S32, data_format=fp32, page_size=T32),
+            ttnn.CBFormatDescriptor(buffer_index=CB_O8, data_format=bfp8, page_size=T8),
+            ttnn.CBFormatDescriptor(buffer_index=CB_O16, data_format=bf16, page_size=T16),
+            ttnn.CBFormatDescriptor(buffer_index=CB_O32, data_format=fp32, page_size=T32),
+            ttnn.CBFormatDescriptor(buffer_index=CB_X32, data_format=fp32, page_size=T32),
+            ttnn.CBFormatDescriptor(buffer_index=CB_SCR, data_format=fp32, page_size=T32),
+            ttnn.CBFormatDescriptor(buffer_index=CB_R, data_format=fp32, page_size=T32),
+            ttnn.CBFormatDescriptor(buffer_index=CB_D, data_format=fp32, page_size=T32),
+            ttnn.CBFormatDescriptor(buffer_index=CB_STAT, data_format=fp32, page_size=T32),
+            ttnn.CBFormatDescriptor(buffer_index=CB_Q, data_format=bf16, page_size=T16),
+            ttnn.CBFormatDescriptor(buffer_index=CB_KV, data_format=bf16, page_size=T16),
+            ttnn.CBFormatDescriptor(buffer_index=CB_SS, data_format=bf16, page_size=T16),
+            ttnn.CBFormatDescriptor(buffer_index=CB_P, data_format=bf16, page_size=T16),
+            ttnn.CBFormatDescriptor(buffer_index=CB_M, data_format=bf16, page_size=T16),
+            ttnn.CBFormatDescriptor(buffer_index=CB_OP, data_format=bf16, page_size=T16),
+            ttnn.CBFormatDescriptor(buffer_index=CB_RSTD, data_format=fp32, page_size=T32),
+            ttnn.CBFormatDescriptor(buffer_index=CB_ARENA, data_format=bf16, page_size=self.arena_bytes),
+        ]
 
         def cbd(total, idx, fmt, page):
             return ttnn.CBDescriptor(
@@ -295,20 +339,17 @@ class C3NGenProgram:
                 format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=fmt, page_size=page)],
             )
 
-        bf16, bfp8, fp32 = ttnn.bfloat16, ttnn.bfloat8_b, ttnn.float32
-        cbs = [
+        return [
+            ttnn.CBDescriptor(total_size=self.arena_bytes, core_ranges=cores, format_descriptors=arena_fds),
             cbd(3 * T16, CB_CONST, bf16, T16),
             cbd(SYNC_BYTES, CB_SYNC, bf16, SYNC_BYTES),
             cbd(2 * OPD_BYTES, CB_OPD, bf16, OPD_BYTES),
             cbd(CTRL_BYTES, CB_CTRL, bf16, CTRL_BYTES),
-            cbd(T8, CB_W8, bfp8, T8),
+            cbd(2 * C.HD_T * T16, CB_ROPE, bf16, T16),
+            cbd(self.nkt * T16, CB_MASK_G, bf16, T16),
+            cbd(16 * T32, CB_XRES_A, fp32, T32),
+            cbd(16 * T32, CB_XRES_B, fp32, T32),
         ]
-        for idx in (CB_IN0, CB_W16, CB_S16, CB_O16, CB_Q, CB_KV, CB_MSK, CB_SS, CB_M, CB_OP, CB_PM):
-            cbs.append(cbd(T16, idx, bf16, T16))
-        for idx in (CB_S32, CB_O32, CB_X32, CB_SCR, CB_R, CB_PL, CB_D, CB_STAT):
-            cbs.append(cbd(T32, idx, fp32, T32))
-        cbs.append(cbd(self.arena_bytes, CB_ARENA, bf16, self.arena_bytes))
-        return cbs
 
     def program(self, k_all, v_all, mask_g, cos_g, sin_g):
         import ttnn
@@ -321,7 +362,10 @@ class C3NGenProgram:
             f32_bits(1.0 / float(C.HIDDEN_SIZE)),
             f32_bits(1.0 / float(C.HEAD_DIM)),
             self.arena_bytes,
-            *ttnn.TensorAccessorArgs(self.shared.x_g).get_compile_time_args(),
+            int(self.east_x),
+            *[int(b) for b in self.west_banks],
+            *[int(b) for b in self.east_banks],
+            *ttnn.TensorAccessorArgs(self.shared.x_vid).get_compile_time_args(),
         ]
         common = self._common_args(k_all, v_all, mask_g, cos_g, sin_g)
         rt = ttnn.RuntimeArgs()
@@ -329,10 +373,10 @@ class C3NGenProgram:
         for x in range(self.ncol):
             for y in range(10):
                 rt[x][y] = self._core_args(x, y)
-                rt_t[x][y] = [y * self.ncol + x]
+                rt_t[x][y] = [x, y, self.qkv_packed[x]]
 
         modes = [ttnn.UnpackToDestMode.Default] * 64
-        for idx in (CB_S32, CB_PL):
+        for idx in (CB_S32, CB_RSTD, CB_XRES_A, CB_XRES_B):
             modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cc = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi2,
@@ -346,7 +390,18 @@ class C3NGenProgram:
             ("C3N_NCOL", str(self.ncol)),
             ("C3N_MM_FID", str(self.preset.mm_fidelity)),
             ("C3N_ATT_FID", str(self.preset.att_fidelity)),
+            ("C3N_GEN_LOFI", os.environ.get("C3N_GEN_LOFI", "1")),
+            ("C3N_QKV_LOFI", os.environ.get("C3N_QKV_LOFI", "1")),
         ]
+        if os.environ.get("C3N_PROF", "0") == "1":
+            defines.append(("C3N_PROF", "1"))
+        if os.environ.get("C3N_NO_DRAM", "0") == "1":
+            defines.append(("C3N_NO_DRAM", "1"))
+        if os.environ.get("C3N_NO_MATH", "0") == "1":
+            defines.append(("C3N_NO_MATH", "1"))
+        if os.environ.get("C3N_MAX_OPS"):
+            defines.append(("C3N_MAX_OPS", os.environ["C3N_MAX_OPS"]))
+
         fp = ttnn.KernelDescriptor.SourceType.FILE_PATH
         dm = ttnn.DataMovementConfigDescriptor
         kernels = [
@@ -402,13 +457,6 @@ class C3NGenProgram:
             sh.xl_act,
             sh.m0_act,
             sh.m1_act,
-            sh.x_g,
-            sh.xn_g,
-            sh.q_g,
-            sh.k_g,
-            sh.v_g,
-            sh.ctx_g,
-            sh.h_g,
             sh.vmask,
             sh.amask,
             sh.w_v2l,
@@ -421,6 +469,7 @@ class C3NGenProgram:
             sh.b_l2a,
             sh.gvec,
             sh.consts,
+            sh.prof,
             *sh.wg,
         ]
 

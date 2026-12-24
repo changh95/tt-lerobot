@@ -20,23 +20,23 @@ Audited directly against installed `lerobot==0.7.1` (31 registered policies, 4 r
 
 ### 1. Modular Persistent Megakernel Catalog (13 VLA & World/Video Action Models on HF)
 
-All 13 packages separate **compiled preset geometry** (`CompiledPreset`: worker grid, cameras, prompt/action buckets) from **runtime parameters** (`RuntimeRequest`: fixed-address buffers, `num_steps`, `dt`, `CTRL_BUF`), replay from sealed **Metal traces** (`PersistentBufferRegistry.seal()`), and are verified closed-loop in MuJoCo LIBERO on 1 Blackhole chip (`11 × 10` scalable grid).
+All 13 packages separate **compiled preset geometry** (`CompiledPreset`: worker grid, cameras, prompt/action buckets) from **runtime parameters** (`RuntimeRequest`: fixed-address buffers, `num_steps`, `dt`, `CTRL_BUF`), replay from sealed **Metal traces** (`PersistentBufferRegistry.seal()`), run 100% on-device (including Blackhole Wan2.2 2D/3D VAE encoders for all WAM models), and are verified closed-loop in MuJoCo LIBERO on 1 Blackhole chip (`11 × 10` scalable grid) — **246 / 260 (`94.6%`) combined**. All 13 models are curated in the [Robotics Hugging Face Collection](https://huggingface.co/collections/changh95/robotics-6ab25a56189fd0c363cb8b7d).
 
-| Policy | Family | Hugging Face Package | Persistent `generic_op` Stages | Closed-Loop LIBERO Result | Live Median Latency |
+| Policy | Family | Hugging Face Package | Persistent `generic_op` Stages | Closed-Loop LIBERO Result | Device / True E2E Latency |
 | :--- | :---: | :--- | :--- | :---: | :---: |
-| `pi0` | VLA | [`changh95/pi0-base-p150`](https://huggingface.co/changh95/pi0-base-p150) | `VISION`, `PREFIX`, `PI0_EXPERT` | **16/20 (`80.0%`)** Spatial | **`55.41 ms`** |
-| `smolvla` | VLA | [`changh95/smolvla-base-p150`](https://huggingface.co/changh95/smolvla-base-p150) | `SMOL_VISION`, `SMOL_PREFIX`, `SMOL_EXPERT` | **17/20 (`85.0%`)** Spatial | **`28.70 ms`** |
-| `pi0_fast` | VLA | [`changh95/pi0-fast-base-p150`](https://huggingface.co/changh95/pi0-fast-base-p150) | `VISION`, `PREFIX`, `FAST_DECODE` | **19/20 (`95.0%`)** Spatial | **`309.75 ms`** (`7.77 ms/tok`) |
-| `evo1` | VLA | [`changh95/evo1-base-p150`](https://huggingface.co/changh95/evo1-base-p150) | `EVO_VISION`, `EVO_PREFIX`, `EVO_EXPERT` | **20/20 (`100.0%`)** Spatial | **`100.21 ms`** (`58.3 ms` @ N=10) |
-| `dm05` | VLA | [`changh95/dm05-base-p150`](https://huggingface.co/changh95/dm05-base-p150) | `DM05_VISION`, `DM05_PREFIX`, `DM05_EXPERT` | **20/20 (`100.0%`)** Spatial | **`159.29 ms`** |
-| `g05` | VLA | [`changh95/g05-base-p150`](https://huggingface.co/changh95/g05-base-p150) | `G05_VISION`, `G05_PREFIX` (GatedDeltaNet), `G05_EXPERT` | **20/20 (`100.0%`)** Spatial | **`56.24 ms`** |
-| `molmoact2` | VLA | [`changh95/molmoact2-base-p150`](https://huggingface.co/changh95/molmoact2-base-p150) | `MOLMO_VISION`, `MOLMO_PREFIX`, `MOLMO_EXPERT` | **20/20 (`100.0%`)** Spatial | **`123.10 ms`** |
-| `lawam` | WAM | [`changh95/lawam-base-p150`](https://huggingface.co/changh95/lawam-base-p150) | `Vision`, `Prefix`, `DINOv3`, `LAMDec`, `DiTPrep`, `DiTLoop` | **19/20 (`95.0%`)** Spatial | **`34.76 ms`** |
-| `lingbot_va` | WAM | [`changh95/lingbot-va-base-p150`](https://huggingface.co/changh95/lingbot-va-base-p150) | `VIDEO_LOOP`, `ACTION_LOOP`, `VID/ACT_COMMIT` | **20/20 (`100.0%`)** LIBERO-10 | **`565.29 ms`** (`35.3 ms/act`) |
-| `cosmos3_edge` | WAM | [`changh95/cosmos3-edge-base-p150`](https://huggingface.co/changh95/cosmos3-edge-base-p150) | `C3E_PREFIX`, `C3E_GEN_DENOISE` (UniPC) | **19/20 (`95.0%`)** (`10/10` @ N=10) | **`362.39 ms`** (`120.9 ms` @ N=10) |
-| `fastwam` | WAM | [`changh95/fastwam-base-p150`](https://huggingface.co/changh95/fastwam-base-p150) | `VAE_ENC`, `VIDEO_PREFILL`, `ACTION_LOOP` | **17/20 (`85.0%`)** Spatial | **`158.93 ms`** (`4.97 ms/act`) |
-| `longwam` | WAM | [`changh95/longwam-base-p150`](https://huggingface.co/changh95/longwam-base-p150) | `VAE_ENC` (`T=13`), `CLEAN_PREFILL`, `IMAGINE`, `ACTION_LOOP` | **18/20 (`90.0%`)** Spatial | **`937.74 ms`** |
-| `cosmos3_nano` | WAM | [`changh95/cosmos3-nano-base-p150`](https://huggingface.co/changh95/cosmos3-nano-base-p150) | `C3N_PREFIX`, `C3N_GEN_DENOISE` (16.45B MoT) | **19/20 (`95.0%`)** Spatial | **`1271.57 ms`** (`443.9 ms` @ N=10) |
+| `smolvla` | VLA | [`changh95/smolvla-base-p150`](https://huggingface.co/changh95/smolvla-base-p150) | `SMOL_VISION`, `SMOL_PREFIX`, `SMOL_EXPERT` | **18/20 (`90.0%`)** Spatial | **`11.45 ms`** / `13.89 ms` E2E (`307.8 GB/s`) |
+| `lawam` | WAM | [`changh95/lawam-base-p150`](https://huggingface.co/changh95/lawam-base-p150) | `Vision`, `Prefix`, `DINOv3`, `LAMDec`, `DiTPrep`, `DiTLoop` | **20/20 (`100.0%`)** Spatial | **`16.84 ms`** / `17.89 ms` E2E (`336.5 GB/s`) |
+| `g05` | VLA | [`changh95/g05-base-p150`](https://huggingface.co/changh95/g05-base-p150) | `G05_VISION`, `G05_PREFIX` (GatedDeltaNet), `G05_EXPERT` | **19/20 (`95.0%`)** Spatial | **`26.55 ms`** / `28.45 ms` E2E (`362.3 GB/s`) |
+| `pi0` | VLA | [`changh95/pi0-base-p150`](https://huggingface.co/changh95/pi0-base-p150) | `VISION`, `PREFIX`, `PI0_EXPERT` | **17/20 (`85.0%`)** Spatial | **`28.16 ms`** (`27.03` s32) / `29.12 ms` E2E (`330–360 GB/s`) |
+| `evo1` | VLA | [`changh95/evo1-base-p150`](https://huggingface.co/changh95/evo1-base-p150) | `EVO_VISION`, `EVO_PREFIX`, `EVO_EXPERT` | **20/20 (`100.0%`)** Spatial | **`35.83 ms`** (`22.12 ms` @ N=10) / `38.54 ms` E2E |
+| `molmoact2` | VLA | [`changh95/molmoact2-base-p150`](https://huggingface.co/changh95/molmoact2-base-p150) | `MOLMO_VISION`, `MOLMO_PREFIX`, `MOLMO_EXPERT` | **19/20 (`95.0%`)** Spatial | **`50.07 ms`** / `52.54 ms` E2E (`274.6 GB/s`) |
+| `dm05` | VLA | [`changh95/dm05-base-p150`](https://huggingface.co/changh95/dm05-base-p150) | `DM05_VISION`, `DM05_PREFIX`, `DM05_EXPERT` | **20/20 (`100.0%`)** Spatial | **`58.97 ms`** / `61.36 ms` E2E (`351.3 GB/s`) |
+| `fastwam` | WAM | [`changh95/fastwam-base-p150`](https://huggingface.co/changh95/fastwam-base-p150) | `VAE_ENC` (`5.26 ms`), `VIDEO_PREFILL`, `ACTION_LOOP` | **17/20 (`85.0%`)** Spatial | **`61.73 ms`** / `62.92 ms` E2E (`1.97 ms/act`) |
+| `cosmos3_edge` | WAM | [`changh95/cosmos3-edge-base-p150`](https://huggingface.co/changh95/cosmos3-edge-base-p150) | `C3E_VAE_ENC` (`4.17 ms`), `C3E_PREFIX`, `C3E_GEN_DENOISE` | **19/20 (`95.0%`)** Spatial | **`170.34 ms`** (`59.1` @ N=10) / `173.09 ms` E2E (`391–405 GB/s`) |
+| `pi0_fast` | VLA | [`changh95/pi0-fast-base-p150`](https://huggingface.co/changh95/pi0-fast-base-p150) | `VISION`, `PREFIX`, `FAST_DECODE` (on-device `lm_head`) | **19/20 (`95.0%`)** Spatial | **`188.47 ms`** (`4.93 ms/tok`, `428.7 GB/s`) / `190.26 ms` E2E |
+| `longwam` | WAM | [`changh95/longwam-base-p150`](https://huggingface.co/changh95/longwam-base-p150) | `LW_VAE_ENC` (`T=13`, `40.7 ms`), `CLEAN_PREFILL`, `IMAGINE`, `ACTION_LOOP` | **19/20 (`95.0%`)** Spatial | **`279.11 ms`** (`165.9` v0) / `286.85 ms` E2E |
+| `lingbot_va` | WAM | [`changh95/lingbot-va-base-p150`](https://huggingface.co/changh95/lingbot-va-base-p150) | `LVA_VAE_ENC` (`35.3 ms`), `VIDEO_LOOP`, `ACTION_LOOP`, `VID/ACT_COMMIT` | **20/20 (`100.0%`)** LIBERO-10 | **`340–404.5 ms`** / `411.69 ms` E2E (`25.7 ms/act`) |
+| `cosmos3_nano` | WAM | [`changh95/cosmos3-nano-base-p150`](https://huggingface.co/changh95/cosmos3-nano-base-p150) | `C3N_VAE_ENC` (`4.26 ms`), `C3N_PREFIX`, `C3N_GEN_DENOISE` (16.45B MoT) | **19/20 (`95.0%`)** Spatial | **`713.62 ms`** (`235.0` @ N=10) / `716.67 ms` E2E (`177 TF`) |
 
 Companion standalone Blackhole packages published previously: [`changh95/pi05-base-p150`](https://huggingface.co/changh95/pi05-base-p150) (`pi05`), [`changh95/xvla-base-p150`](https://huggingface.co/changh95/xvla-base-p150) (`xvla`), [`changh95/vla-jepa-base-p150`](https://huggingface.co/changh95/vla-jepa-base-p150) (`vla_jepa`), [`changh95/GR00T-N1.7-3B-p150`](https://huggingface.co/changh95/GR00T-N1.7-3B-p150) (`groot`).
 
@@ -47,7 +47,7 @@ Companion standalone Blackhole packages published previously: [`changh95/pi05-ba
 | Category | Policy (`--policy.type`) | Train (`ttml`) | Inference (Blackhole) | Multi-Chip | Status |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **Imitation (4/4)** | `act`, `diffusion`, `vqbet`, `multi_task_dit` | Done | Done (`ttml`) | 4-chip DDP + FSDP | Done |
-| **VLA — Train + Megakernel (3)** | `smolvla`, `pi0`, `pi05` | Done | Done (`28.7 / 55.4 / 49.3 ms` MK + `ttml` RTC) | 4-chip DDP + FSDP | Done |
+| **VLA — Train + Megakernel (3)** | `smolvla`, `pi0`, `pi05` | Done | Done (`11.5 / 28.2 / 49.3 ms` MK + `ttml` RTC) | 4-chip DDP + FSDP | Done |
 | **VLA — Persistent Megakernel (5)** | `pi0_fast`, `evo1`, `dm05`, `g05`, `molmoact2` | Not Ported | Done (`ttnn.generic_op`, LIBERO `95–100%`) | 1-chip `11×10` | Done (Inference) |
 | **VLA — Standalone HF Package (3)** | `xvla`, `vla_jepa`, `groot` | Not Ported | Done (standalone `changh95/*-p150`) | 1-chip `p150` | External Package |
 | **WAM — Persistent Megakernel (6/7)** | `lawam`, `lingbot_va`, `cosmos3_edge`, `fastwam`, `longwam`, `cosmos3_nano` | Not Ported | Done (`ttnn.generic_op`, LIBERO `85–100%`) | 1-chip `11×10` | Done (Inference) |
@@ -112,7 +112,7 @@ Companion standalone Blackhole packages published previously: [`changh95/pi05-ba
 source scripts/tt_env.sh 1chip 0
 export PI05_DISPATCH=tensix
 
-# Example: SmolVLA (28.7 ms), G0.5 (56.2 ms), LaWAM (34.8 ms), MolmoAct2 (123.1 ms), Cosmos3-Edge, etc.:
+# Example: SmolVLA (11.5 ms), LaWAM (16.8 ms), G0.5 (26.6 ms), Pi-0 (28.2 ms), MolmoAct2 (50.1 ms), Cosmos3-Edge, etc.:
 .venv/bin/python -m tt_lerobot.megakernel.smolvla.server --weights lerobot/smolvla_libero --port 20000
 curl -s http://127.0.0.1:20000/health
 curl -s http://127.0.0.1:20000/info

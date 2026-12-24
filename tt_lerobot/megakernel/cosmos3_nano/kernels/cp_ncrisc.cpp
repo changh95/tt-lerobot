@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Stage 1 (C3N_PREFIX) NCRISC (NoC 0):
-//   - Token embedding lookup + tilize (8 col groups of 16 tiles = 4096)
-//   - Weight feeder (WF_Y = 9) + MM receivers (MM_R with double-buffered streamed fp32 residual load)
-//   - RMSNorm reads, QK-Norm+M-RoPE reads (32 Q + 8 K heads), single-chunk GQA 4:1 Attention reads
+// Stage 1 (C3N_PREFIX) v2 NCRISC (NoC 0):
+//   - Boot-loads CB_CONST, static CB_ROPE (cos_p/sin_p[y]), & static CB_MASK_P (mask_2d[y, 0..PT-1])
+//   - W_EMBED lookup + tilize directly for n_own = 10/12/14 tiles + fused L0 RMSNorm ring!
+//   - Dual-NoC WF_Y=9: 50/50 West/East bank-local depth-8 trid DRAM reader (~414 GB/s!)
+//   - Zero-DRAM L1->L1 Dual-NoC bidirectional 1-hop rings for XN_U, CTX_U, H_U, K_U, V_U + DRAM dump of V_ALL!
 #include "api/dataflow/dataflow_api.h"
 #include "cp_defs.hpp"
 
@@ -17,6 +18,9 @@ constexpr auto acc_dram = TensorAccessorArgs<CT_ACC>();
 FORCE_INLINE auto dram(uint32_t arg, uint32_t page) { return TensorAccessor(acc_dram, cra(arg), page); }
 C3_NOINL void rdp(uint32_t arg, uint32_t z, uint32_t page, uint32_t l1) {
     noc_async_read_page(page, dram(arg, z), l1);
+}
+C3_NOINL void wrp(uint32_t arg, uint32_t z, uint32_t page, uint32_t l1) {
+    noc_async_write_page(page, dram(arg, z), l1);
 }
 
 FORCE_INLINE uint32_t s_addr(uint32_t w) { return cbase(CB_SYNC) + w * STRIDE; }
@@ -35,36 +39,12 @@ FORCE_INLINE void wait_ge(uint32_t w, uint32_t v) {
     while (s_read(w) < v) {
     }
 }
-FORCE_INLINE void wait_credits(uint32_t word0, uint32_t n, const uint32_t* base, uint32_t add) {
-    for (uint32_t r = 0; r < n; ++r) {
-        while (s_read(word0 + r) < base[r] + add) {
-        }
-    }
-}
-FORCE_INLINE void mcast_flag(
-    uint32_t x0,
-    uint32_t y0,
-    uint32_t x1,
-    uint32_t y1,
-    uint32_t ndst,
-    uint32_t src,
-    uint32_t dst,
-    uint32_t bytes,
-    uint32_t src_w,
-    uint32_t flg_w,
-    uint32_t val) {
-    if (bytes) {
-        noc_async_write_multicast(src, mcast_addr(x0, y0, x1, y1, dst), bytes, ndst, true);
-        noc_async_writes_flushed();
-    }
-    *s_ptr(src_w) = val;
-    noc_semaphore_set_multicast(s_addr(src_w), mcast_addr(x0, y0, x1, y1, s_addr(flg_w)), ndst);
-    noc_async_writes_flushed();
-}
 
 struct Core {
     uint32_t x, y, lin, wfx, wfy, hubx, huby, colx, rowx0, rowx1, gx0, gy0, gx1, gy1;
     uint32_t nocy[GRID_Y];
+    uint32_t qkv_pack;
+    uint32_t nx_pos;
 };
 
 C3_OS void load_core(Core& c) {
@@ -85,12 +65,15 @@ C3_OS void load_core(Core& c) {
     for (uint32_t i = 0; i < GRID_Y; ++i) {
         c.nocy[i] = rta(R_NOCY0 + i);
     }
+    c.qkv_pack = rta(R_QKV_PACK);
+    c.nx_pos = cra(C_NOCX0 + ((c.x + 1 == NCOL) ? 0u : (c.x + 1)));
 }
 
 constexpr uint32_t OP_WORDS = sizeof(Op) / 4;
 constexpr uint32_t LAY_WORDS = sizeof(Lay) / 4;
+static_assert(OP_WORDS + LAY_WORDS <= S_WORDS - S_SHARE, "S_SHARE overflow");
 
-FORCE_INLINE void share_oplay(const Op& o, const Lay& L, uint32_t k) {
+FORCE_INLINE void share_oplay(const Op& o, const Lay& L, uint32_t op) {
     volatile tt_l1_ptr uint32_t* d = s_ptr(S_SHARE);
     const uint32_t* s = reinterpret_cast<const uint32_t*>(&o);
     for (uint32_t i = 0; i < OP_WORDS; ++i) {
@@ -101,31 +84,136 @@ FORCE_INLINE void share_oplay(const Op& o, const Lay& L, uint32_t k) {
         d[OP_WORDS + i] = s[i];
     }
     asm volatile("fence" ::: "memory");
-    *s_ptr(S_OPK) = k + 1;
+    *s_ptr(S_OPK) = op + 1;
 }
 
-C3_OS void mm_receive(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_t k) {
+C3_OS void ring_pos_x(uint32_t seg_mode, const Core& c, uint32_t buf_base, uint32_t& rtag) {
+    const uint32_t tag = ++rtag;
+    wait_ge(S_RING_GO, tag);
+    const uint32_t ry = c.nocy[c.y];
+    const uint32_t dst_x = c.nx_pos;
+    const uint32_t tbase = tag << 4;
+    for (uint32_t r = 0; r < RING_POS; ++r) {
+        if (r > 0) {
+            wait_ge(S_RP0 + r, tbase + r);
+        }
+        const uint32_t seg = (c.x + NCOL - r) % NCOL;
+        uint32_t off = 0, bytes = 0;
+        if (seg_mode == 0) {
+            off = seg * T32;
+            bytes = T32;
+        } else if (seg_mode == 1) {
+            off = (2 * split_we_0(D_T / 2, seg)) * T16;
+            bytes = (2 * split_we_n(D_T / 2, seg)) * T16;
+        } else if (seg_mode == 2) {
+            off = (4 * split_we_0(I_T / 4, seg)) * T8;
+            bytes = (4 * split_we_n(I_T / 4, seg)) * T8;
+        } else if (seg < H_KV) {
+            off = (seg * GQA * HD_T) * T16;
+            bytes = (GQA * HD_T) * T16;
+        }
+        if (bytes) {
+            noc_async_write(buf_base + off, get_noc_addr(dst_x, ry, buf_base + off), bytes);
+            noc_async_writes_flushed();
+        }
+        *s_ptr(S_SRC_RP) = tbase + r + 1;
+        noc_async_write(s_addr(S_SRC_RP), get_noc_addr(dst_x, ry, s_addr(S_RP0 + r + 1)), 4);
+        noc_async_writes_flushed();
+    }
+    wait_ge(S_RP0 + RING_POS, tbase + RING_POS);
+}
+
+C3_OS void fused_rms_ncrisc(const Core& c, const Lay& L, uint32_t A, uint32_t& rtag) {
+    cb_point(CB_R, A + L.r, NCOL, T32);
+    cb_reserve_back(CB_R, NCOL);
+    const uint32_t t1 = rtag + 1;
+    ring_pos_x(0, c, A + L.r, rtag);
+    wait_ge(S_RN0 + RING_NEG, (t1 << 4) + RING_NEG);
+    cb_push_back(CB_R, NCOL);
+    ring_pos_x(1, c, A + L1_IN0_D, rtag);
+}
+
+// W_QKV post-mbar NCRISC: write V heads to DRAM V_ALL + L1 (g, c.y), then +Y vertical ring on layers 0..34!
+C3_HOT void qkv_ring_ncrisc(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_t& rtag) {
+    const uint32_t tag = ++rtag;
+    wait_ge(S_RING_GO, tag);
+    const uint32_t np = mm_pairs(o, c.x);
+    const uint32_t ry = c.nocy[c.y];
+    const uint32_t base_l1 = A + L.o16;
+    const uint32_t kv_layer_off = o.layer * MAX_PT * NKV_T;
+    const bool is_l35 = (o.layer == N_LAYERS - 1);
+
+    for (uint32_t s = 0; s < np; ++s) {
+        const uint32_t code = (c.qkv_pack >> (6 * s)) & 63u;
+        if (code >= 40u) {
+            const uint32_t g = code - 40u;
+            const uint32_t l1 = base_l1 + (4 * s) * T16;
+            // Write V to DRAM C_V_ALL for Stage 2!
+            for (uint32_t d = 0; d < HD_T; ++d) {
+                wrp(C_V_ALL, T16, kv_layer_off + c.y * NKV_T + g * HD_T + d, l1 + d * T16);
+            }
+            if (!is_l35) {
+                const uint32_t gx = cra(C_NOCX0 + g);
+                const uint32_t dstv = A + L1_KV + (PT * HD_T + c.y * HD_T) * T16;
+                noc_async_write(l1, get_noc_addr(gx, ry, dstv), HD_T * T16);
+                noc_async_writes_flushed();
+                *s_ptr(S_SRC_RP) = tag;
+                noc_async_write(s_addr(S_SRC_RP), get_noc_addr(gx, ry, s_addr(S_KV_ARR_V)), 4);
+                noc_async_writes_flushed();
+            }
+        }
+    }
+
+    if (!is_l35 && c.x < H_KV) {
+        wait_ge(S_KV_ARR_K, tag);
+        wait_ge(S_KV_ARR_V, tag);
+        const uint32_t dst_y = c.nocy[(c.y + 1 == PT) ? 0u : (c.y + 1)];
+        const uint32_t tbase = tag << 4;
+        for (uint32_t r = 0; r < VRING_POS; ++r) {
+            if (r > 0) {
+                wait_ge(S_RP0 + r, tbase + r);
+            }
+            const uint32_t seg = (c.y + PT - r) % PT;
+            for (uint32_t d = 0; d < HD_T; ++d) {
+                const uint32_t koff = A + L1_KV + (d * PT + seg) * T16;
+                noc_async_write(koff, get_noc_addr(c.colx, dst_y, koff), T16);
+            }
+            const uint32_t voff = A + L1_KV + (PT * HD_T + seg * HD_T) * T16;
+            noc_async_write(voff, get_noc_addr(c.colx, dst_y, voff), HD_T * T16);
+            noc_async_writes_flushed();
+            *s_ptr(S_SRC_RP) = tbase + r + 1;
+            noc_async_write(s_addr(S_SRC_RP), get_noc_addr(c.colx, dst_y, s_addr(S_RP0 + r + 1)), 4);
+            noc_async_writes_flushed();
+        }
+        wait_ge(S_RP0 + VRING_POS, tbase + VRING_POS);
+    }
+}
+
+C3_HOT void mm_receive(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_t op, uint32_t& rtag) {
     const uint32_t np = mm_pairs(o, c.x);
     if (np == 0) {
         return;
     }
-    const uint32_t p0 = mm_pair0(o, c.x);
     const uint32_t nq = mm_nq(o);
-    const uint32_t pt = mm_page_tiles(o), wpages = np * nq, itiles = o.piece, ct = o.ct;
+    const uint32_t pt = W_PAGE_TILES;
+    const uint32_t wpages = np * nq;
+    const uint32_t icb = o.in0_8 ? CB_IN08 : CB_IN0;
+    const uint32_t itb = o.in0_8 ? T8 : T16;
+
+    cb_point(icb, A + L.in0, o.kt, itb);
+    cb_push_back(icb, o.kt);
+
     cb_point(CB_W8, A + L.w, L.w_slots * pt, T8);
-    cb_point(CB_IN0, A + L.in0, nq * itiles, T16);
-    const bool has_res = (o.res != 0);
-    if (has_res) {
-        cb_point(CB_S32, A + L.s32, 2 * ct, T32);
+    bool wait_gvec = (o.what == W_QKV);
+    if (wait_gvec) {
+        cb_point(CB_S16, A + L.s16, 8, T16);
     }
-    const uint32_t fl = k << 16;
-    const uint32_t spairs = has_res ? np : 0;
-    uint32_t ip = 0, wc = 0, wp = 0, sp = 0;
-    while (ip < nq || wp < wpages || sp < spairs) {
-        if (ip < nq && s_read(S_IV0 + ip) >= fl + 1) {
-            cb_push_back(CB_IN0, itiles);
-            ++ip;
-        }
+
+    const uint32_t fl = op << 16;
+    const uint32_t init_c = (L.w_slots < wpages) ? L.w_slots : wpages;
+    if (init_c > 0) inc_w(c.wfx, c.wfy, S_W_RDY0 + c.y, init_c);
+    uint32_t wc = init_c, wp = 0;
+    while (wp < wpages || wait_gvec) {
         if (wc < wpages && cb_free(CB_W8) >= (wc - wp + 1) * pt) {
             inc_w(c.wfx, c.wfy, S_W_RDY0 + c.y);
             ++wc;
@@ -134,163 +222,137 @@ C3_OS void mm_receive(const Op& o, const Core& c, const Lay& L, uint32_t A, uint
             cb_push_back(CB_W8, pt);
             ++wp;
         }
-        if (sp < spairs && cb_free(CB_S32) >= ct) {
-            cb_reserve_back(CB_S32, ct);
-            const uint32_t as = get_write_ptr(CB_S32);
-            const uint32_t p = p0 + sp;
-            for (uint32_t t = 0; t < ct; ++t) {
-                rdp(C_X_U, T32, c.y * D_T + ct * p + t, as + t * T32);
-            }
-            noc_async_read_barrier();
-            cb_push_back(CB_S32, ct);
-            ++sp;
+        if (wait_gvec && s_read(S_GVEC) >= fl + 1) {
+            cb_push_back(CB_S16, 8);
+            wait_gvec = false;
         }
+    }
+
+    if (o.what == W_O || o.what == W_DOWN) {
+        fused_rms_ncrisc(c, L, A, rtag);
+    } else if (o.what == W_GU) {
+        ring_pos_x(2, c, A + L1_HG, rtag);
+    } else if (o.what == W_QKV) {
+        qkv_ring_ncrisc(o, c, L, A, rtag);
     }
 }
 
-struct NState {
-    uint32_t wbase[10] = {};
-    uint32_t nr = 0;
-};
+C3_HOT uint32_t prefetch_w_issue(const Op& o, const Core& c, uint32_t A) {
+    const uint32_t nq = mm_nq(o), np = mm_pairs(o, c.x), pages = np * nq;
+    const uint32_t n_pre = (pages < W_DEPTH) ? pages : W_DEPTH;
+    if (n_pre == 0) {
+        return 0;
+    }
+    const uint32_t warena = cra(C_WU0 + o.layer);
+    const uint32_t off = mm_arena_off(o);
+    const bool is_west = (c.x < EAST_X);
+    const uint32_t lx = is_west ? c.x : (c.x - EAST_X);
+    const uint32_t p0 = mm_pair0(o, c.x);
+    const uint32_t local_p0 = is_west ? p0 : (p0 - (o.np >> 1));
+    const uint32_t slot0 = local_p0 * (nq >> 2);
+    constexpr uint32_t BANKS[8] = {
+        get_compile_time_arg_val(CT_B0 + 0), get_compile_time_arg_val(CT_B0 + 1),
+        get_compile_time_arg_val(CT_B0 + 2), get_compile_time_arg_val(CT_B0 + 3),
+        get_compile_time_arg_val(CT_B4 + 0), get_compile_time_arg_val(CT_B4 + 1),
+        get_compile_time_arg_val(CT_B4 + 2), get_compile_time_arg_val(CT_B4 + 3),
+    };
+    const uint32_t b_base = is_west ? 0u : 4u;
+    for (uint32_t i = 0; i < n_pre; ++i) {
+        const uint32_t bank = BANKS[b_base + ((lx + i) & 3u)];
+        const uint32_t slot = slot0 + (i >> 2);
+        noc_async_read_set_trid(1 + (i & 7u));
+        noc_async_read(
+            get_noc_addr_from_bank_id<true>(bank, warena + off + slot * W_PAGE_BYTES),
+            A + (i & 7u) * W_PAGE_BYTES, W_PAGE_BYTES);
+    }
+    noc_async_read_set_trid(0);
+    return n_pre;
+}
 
-C3_OS void feed_w(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_t k, NState& st) {
-    const uint32_t nq = mm_nq(o), np = mm_pairs(o, c.x), pages = np * nq, pb = mm_page_bytes(o), nr = o.nb;
+C3_HOT void feed_w_read(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_t& wf_base, uint32_t pre_issued) {
+    const uint32_t nq = mm_nq(o), np = mm_pairs(o, c.x), pages = np * nq;
     if (pages == 0) {
         return;
     }
     const uint32_t warena = cra(C_WU0 + o.layer);
-    const uint32_t off = mm_arena_off(o), p0 = mm_pair0(o, c.x);
-    const uint32_t s0 = A + L.stage, dst = A + L.w;
-    const uint32_t y0 = c.nocy[0], y1 = c.nocy[nr - 1];
-    auto issue = [&](uint32_t j) {
-        const uint32_t g = p0 * nq + j;
-        noc_async_read_set_trid(1 + (j & 1));
-        noc_async_read(
-            get_noc_addr_from_bank_id<true>(g % N_BANKS, warena + off + (g / N_BANKS) * pb), s0 + (j & 1) * pb, pb);
+    const uint32_t off = mm_arena_off(o);
+    const bool is_west = (c.x < EAST_X);
+    const uint32_t lx = is_west ? c.x : (c.x - EAST_X);
+    const uint32_t p0 = mm_pair0(o, c.x);
+    const uint32_t local_p0 = is_west ? p0 : (p0 - (o.np >> 1));
+    const uint32_t slot0 = local_p0 * (nq >> 2);
+    constexpr uint32_t BANKS[8] = {
+        get_compile_time_arg_val(CT_B0 + 0), get_compile_time_arg_val(CT_B0 + 1),
+        get_compile_time_arg_val(CT_B0 + 2), get_compile_time_arg_val(CT_B0 + 3),
+        get_compile_time_arg_val(CT_B4 + 0), get_compile_time_arg_val(CT_B4 + 1),
+        get_compile_time_arg_val(CT_B4 + 2), get_compile_time_arg_val(CT_B4 + 3),
     };
-    issue(0);
-    if (pages > 1) {
-        issue(1);
-    }
-    for (uint32_t j = 0; j < pages; ++j) {
-        while (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + (j & 1))) {
+    const uint32_t b_base = is_west ? 0u : 4u;
+    const uint32_t s0 = A + L.stage;
+
+    uint32_t issued = pre_issued, completed = 0;
+    while (completed < pages) {
+        while (issued < pages && (issued - completed) < W_DEPTH &&
+               (issued < W_DEPTH || s_read(S_WF_CONS) >= wf_base + issued + 1 - W_DEPTH)) {
+            const uint32_t bank = BANKS[b_base + ((lx + issued) & 3u)];
+            const uint32_t slot = slot0 + (issued >> 2);
+            noc_async_read_set_trid(1 + (issued & 7u));
+            noc_async_read(
+                get_noc_addr_from_bank_id<true>(bank, warena + off + slot * W_PAGE_BYTES),
+                s0 + (issued & 7u) * W_PAGE_BYTES, W_PAGE_BYTES);
+            ++issued;
         }
-        invalidate_l1_cache();
-        wait_credits(S_W_RDY0, nr, st.wbase, j + 1);
-        mcast_flag(
-            c.colx, y0, c.colx, y1, nr, s0 + (j & 1) * pb, dst + (j % L.w_slots) * pb, pb, S_SRC_W, S_W_VAL,
-            (k << 16) + j + 1);
-        if (j + 2 < pages) {
-            issue(j + 2);
+        if (completed < issued && ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + (completed & 7u))) {
+            invalidate_l1_cache();
+            asm volatile("fence" ::: "memory");
+            *s_ptr(S_WF_PROD) = wf_base + completed + 1;
+            ++completed;
         }
     }
     noc_async_read_set_trid(0);
-    for (uint32_t r = 0; r < nr; ++r) {
-        st.wbase[r] += pages;
-    }
+    wf_base += pages;
 }
 
-C3_OS void norm_read(const Op& o, const Core& c, const Lay& L, uint32_t A, NState& st) {
-    cb_point(CB_X32, A + L.x32, NORM_K, T32);
-    cb_point(CB_R, A + L.r, NCG, T32);
-    const uint32_t r = c.lin / NCG, grp = c.lin % NCG, c0 = grp * NORM_K;
-    cb_reserve_back(CB_X32, NORM_K);
-    const uint32_t ax = get_write_ptr(CB_X32);
-    for (uint32_t t = 0; t < NORM_K; ++t) {
-        rdp(C_X_U, T32, r * D_T + c0 + t, ax + t * T32);
+// W_ATTN NCRISC: Q and K|V are ALREADY 100% in L1! Push CB_Q/CB_KV -> participate in Dual-NoC CTX_U ring!
+C3_HOT void attn_read(const Core& c, const Lay& L, uint32_t A, uint32_t& rtag) {
+    if (c.x < H_KV) {
+        cb_point(CB_Q, A + L.q, GQA * HD_T, T16);
+        cb_point(CB_KV, A + L.kv, 2 * PT * HD_T, T16);
+        cb_push_back(CB_Q, GQA * HD_T);
+        cb_push_back(CB_KV, 2 * PT * HD_T);
     }
-    noc_async_read_barrier();
-    cb_push_back(CB_X32, NORM_K);
-    cb_reserve_back(CB_R, NCG);
-    st.nr += NCG;
-    wait_ge(S_NR, st.nr);
-    cb_push_back(CB_R, NCG);
+    ring_pos_x(3, c, A + L1_IN0_D, rtag);
 }
 
-C3_OS void qk_rope_read(const Op& o, const Core& c, const Lay& L, uint32_t A) {
-    cb_point(CB_Q, A + L.q, HD_T, T16);
-    cb_point(CB_S16, A + L.s16, 3 * HD_T, T16);
-    const uint32_t k_layer_off = o.layer * MAX_PT * NKV_T;
-    constexpr uint32_t HS_TOT = H_Q + H_KV;
-    for (uint32_t it = c.lin; it < o.items; it += NCORES) {
-        const uint32_t r = it / HS_TOT;
-        const uint32_t hs = it % HS_TOT;
-        const bool is_q = (hs < H_Q);
-        const uint32_t w_base = o.layer * (2 * HD_T) + (is_q ? 0u : HD_T);
-        cb_reserve_back(CB_Q, HD_T);
-        cb_reserve_back(CB_S16, 3 * HD_T);
-        const uint32_t aq = get_write_ptr(CB_Q);
-        const uint32_t as = get_write_ptr(CB_S16);
-        for (uint32_t d = 0; d < HD_T; ++d) {
-            if (is_q) {
-                rdp(C_Q_U, T16, (hs * PT + r) * HD_T + d, aq + d * T16);
-            } else {
-                const uint32_t kh = hs - H_Q;
-                rdp(C_K_ALL, T16, k_layer_off + r * NKV_T + kh * HD_T + d, aq + d * T16);
-            }
-            rdp(C_PVEC, T16, w_base + d, as + d * T16);
-            rdp(C_COS_P, T16, r * HD_T + d, as + (HD_T + d) * T16);
-            rdp(C_SIN_P, T16, r * HD_T + d, as + (2 * HD_T + d) * T16);
-        }
-        noc_async_read_barrier();
-        cb_push_back(CB_Q, HD_T);
-        cb_push_back(CB_S16, 3 * HD_T);
-    }
-}
+// W_EMBED on PT * NCOL cores: each core (x, y) loads & tilizes its n_own = 10/12/14 tiles + fused L0 RMSNorm ring!
+C3_OS void embed_read(const Core& c, const Lay& L, uint32_t A, uint32_t& rtag) {
+    const uint32_t n_own = 2 * split_we_n(D_T / 2, c.x);  // 10, 12, or 14 tiles
+    const uint32_t c0 = 2 * split_we_0(D_T / 2, c.x);
+    const uint32_t row_bytes = n_own * 64u;               // 640, 768, or 896 B (all 128B aligned!)
+    const uint32_t byte_off = c0 * 64u;
 
-C3_OS void attn_read(const Op& o, const Core& c, const Lay& L, uint32_t A) {
-    cb_point(CB_Q, A + L.q, GQA * HD_T, T16);
-    cb_point(CB_KV, A + L.kv, 2 * PT * HD_T, T16);
-    cb_point(CB_MSK, A + L.msk, PT, T16);
-    const uint32_t r = c.lin / H_KV, g = c.lin % H_KV;
-    const uint32_t kv_layer_off = o.layer * MAX_PT * NKV_T;
-    cb_reserve_back(CB_Q, GQA * HD_T);
-    cb_reserve_back(CB_KV, 2 * PT * HD_T);
-    cb_reserve_back(CB_MSK, PT);
-    const uint32_t aq = get_write_ptr(CB_Q), akv = get_write_ptr(CB_KV), am = get_write_ptr(CB_MSK);
-    for (uint32_t hh = 0; hh < GQA; ++hh) {
-        const uint32_t h = g * GQA + hh;
-        for (uint32_t d = 0; d < HD_T; ++d) {
-            rdp(C_Q_U, T16, (h * PT + r) * HD_T + d, aq + (hh * HD_T + d) * T16);
-        }
-    }
-    for (uint32_t t = 0; t < PT; ++t) {
-        rdp(C_MASK, T16, r * PT + t, am + t * T16);
-        for (uint32_t d = 0; d < HD_T; ++d) {
-            rdp(C_K_ALL, T16, kv_layer_off + t * NKV_T + g * HD_T + d, akv + (t * HD_T + d) * T16);
-            rdp(C_V_ALL, T16, kv_layer_off + t * NKV_T + g * HD_T + d, akv + ((PT + t) * HD_T + d) * T16);
-        }
-    }
-    noc_async_read_barrier();
-    cb_push_back(CB_Q, GQA * HD_T);
-    cb_push_back(CB_KV, 2 * PT * HD_T);
-    cb_push_back(CB_MSK, PT);
-}
-
-C3_OS void embed_read(const Op& o, const Core& c, const Lay& L, uint32_t A) {
-    cb_point(CB_S16, A + L.s16, NORM_K, T16);
+    cb_point(CB_S16, A + L.s16, n_own, T16);
     const uint32_t ids = A + L.tok;
     const uint32_t rm = A + L.rm;
     rdp(C_TOK, P_TOK * 4, 0, ids);
     noc_async_read_barrier();
     invalidate_l1_cache();
 
-    const uint32_t rt = c.lin / NCG, grp = c.lin % NCG;
     const auto emb = dram(C_EMB, 4096 * 2);
     volatile tt_l1_ptr uint32_t* tok = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ids);
     for (uint32_t i = 0; i < 32; ++i) {
-        const uint32_t pos = rt * 32 + i;
+        const uint32_t pos = c.y * 32 + i;
         const uint32_t tk = (pos < P_TOK) ? tok[pos] : 0u;
-        noc_async_read(emb.get_noc_addr(tk, grp * 1024), rm + i * 1024, 1024);
+        noc_async_read(emb.get_noc_addr(tk, byte_off), rm + i * row_bytes, row_bytes);
     }
     noc_async_read_barrier();
     invalidate_l1_cache();
 
-    cb_reserve_back(CB_S16, NORM_K);
+    cb_reserve_back(CB_S16, n_own);
     const uint32_t dst = get_write_ptr(CB_S16);
     for (uint32_t r = 0; r < 32; ++r) {
-        volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rm + r * 1024);
-        for (uint32_t t = 0; t < NORM_K; ++t) {
+        volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rm + r * row_bytes);
+        for (uint32_t t = 0; t < n_own; ++t) {
             for (uint32_t h = 0; h < 2; ++h) {
                 volatile tt_l1_ptr uint32_t* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
                     dst + t * T16 + (((r >> 4) * 2 + h) * 256 + (r & 15) * 16) * 2);
@@ -302,7 +364,9 @@ C3_OS void embed_read(const Op& o, const Core& c, const Lay& L, uint32_t A) {
         }
     }
     asm volatile("fence" ::: "memory");
-    cb_push_back(CB_S16, NORM_K);
+    cb_push_back(CB_S16, n_own);
+
+    fused_rms_ncrisc(c, L, A, rtag);
 }
 
 C3_OS void push_opd(const Op& o, const Lay& L, const Core& c, uint32_t A) {
@@ -312,14 +376,12 @@ C3_OS void push_opd(const Op& o, const Lay& L, const Core& c, uint32_t A) {
         d[i] = 0;
     }
     uint32_t kind = K_NOP;
-    uint32_t nitems = 0;
     if (o.kind == K_MM) {
-        kind = (c.y < o.nb && mm_pairs(o, c.x) > 0) ? K_MM : K_NOP;
-    } else if (o.kind == K_QK_ROPE && c.lin < o.items) {
-        kind = K_QK_ROPE;
-        nitems = (o.items - c.lin + NCORES - 1) / NCORES;
-    } else if (o.kind != K_NOP && c.lin < o.items) {
-        kind = o.kind;
+        kind = (c.y < PT && mm_pairs(o, c.x) > 0) ? K_MM : K_NOP;
+    } else if (o.kind == K_EMBED) {
+        kind = (c.y < PT) ? K_EMBED : K_NOP;
+    } else if (o.kind == K_ATTN) {
+        kind = (c.y < PT && c.x < H_KV) ? K_ATTN : K_NOP;
     }
     d[OD_KIND] = kind;
     d[OD_WHAT] = o.what;
@@ -331,12 +393,15 @@ C3_OS void push_opd(const Op& o, const Lay& L, const Core& c, uint32_t A) {
         d[OD_P0] = mm_pair0(o, c.x);
     }
     d[OD_EPI] = o.epi;
-    d[OD_RES] = o.res;
     d[OD_CT] = o.ct;
     d[OD_WSLOTS] = L.w_slots;
-    d[OD_NITEMS] = nitems;
-    const uint32_t off[OA_N] = {L.in0, L.w,  L.s16, L.s32, L.o16, L.o32, L.x32, L.scr,
-                                L.r,   L.q,  L.kv,  L.msk, L.ss,  L.m,   L.d};
+    uint32_t flags = o.in0_8 ? 1u : 0u;
+    if (o.what == W_DOWN) flags |= 2u;
+    if (o.what == W_DOWN && o.layer == N_LAYERS - 2) flags |= 4u;  // pop XRES_A on layer 34!
+    if (o.what == W_QKV && o.layer == N_LAYERS - 1) flags |= 8u;   // layer 35 QKV!
+    d[OD_FLAGS] = flags;
+    const uint32_t off[OA_N] = {L.in0, L.w, L.s16, L.s32, L.o8, L.o16, L.scr, L.r,
+                                L.d,   L.q, L.kv,  L.ss,  L.p,  L.m,   L.op_};
     for (uint32_t i = 0; i < OA_N; ++i) {
         d[OD_A + i] = A + off[i];
     }
@@ -351,15 +416,50 @@ void kernel_main() {
     Core c;
     load_core(c);
     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);
+
     cb_reserve_back(CB_CONST, CST_N);
     for (uint32_t i = 0; i < CST_N; ++i) {
         rdp(C_CONST, T16, i, get_write_ptr(CB_CONST) + i * T16);
     }
+    if (c.y < PT) {
+        cb_reserve_back(CB_ROPE, 2 * HD_T);
+        const uint32_t ar = get_write_ptr(CB_ROPE);
+        for (uint32_t d = 0; d < HD_T; ++d) {
+            rdp(C_COS_P, T16, c.y * HD_T + d, ar + d * T16);
+            rdp(C_SIN_P, T16, c.y * HD_T + d, ar + (HD_T + d) * T16);
+        }
+        if (c.x < H_KV) {
+            cb_reserve_back(CB_MASK_P, PT);
+            const uint32_t am = get_write_ptr(CB_MASK_P);
+            for (uint32_t t = 0; t < PT; ++t) {
+                rdp(C_MASK, T16, c.y * PT + t, am + t * T16);
+            }
+        }
+    }
     noc_async_read_barrier();
     cb_push_back(CB_CONST, CST_N);
+    if (c.y < PT) {
+        cb_push_back(CB_ROPE, 2 * HD_T);
+        if (c.x < H_KV) {
+            cb_push_back(CB_MASK_P, PT);
+        }
+    }
 
     const uint32_t A = cbase(CB_ARENA);
-    NState st;
+    uint32_t wf_base = 0;
+    uint32_t pre_issued = 0;
+    uint32_t rtag = 0;
+    auto find_next_mm = [&](uint32_t cur_op, Op& nxt) -> bool {
+        for (uint32_t nop = cur_op + 1; nop < N_OPS; ++nop) {
+            Op cand = describe(nop);
+            if (cand.kind == K_MM) {
+                nxt = cand;
+                return true;
+            }
+        }
+        return false;
+    };
+
     for (uint32_t op = 0; op < N_OPS; ++op) {
         const Op o = describe(op);
         const Lay L = layout(o);
@@ -367,30 +467,31 @@ void kernel_main() {
         push_opd(o, L, c, A);
         switch (o.kind) {
             case K_MM:
-                if (c.y < o.nb) {
-                    mm_receive(o, c, L, A, op);
+                if (c.y < PT) {
+                    mm_receive(o, c, L, A, op, rtag);
                 } else if (c.y == WF_Y) {
-                    feed_w(o, c, L, A, op, st);
-                }
-                break;
-            case K_NORM:
-                if (c.lin < o.items) {
-                    norm_read(o, c, L, A, st);
-                }
-                break;
-            case K_QK_ROPE:
-                if (c.lin < o.items) {
-                    qk_rope_read(o, c, L, A);
+                    feed_w_read(o, c, L, A, wf_base, pre_issued);
+                    pre_issued = 0;
+                    wait_ge(S_WF_CONS, wf_base);
+                    Op nxt;
+                    if (find_next_mm(op, nxt)) {
+                        pre_issued = prefetch_w_issue(nxt, c, A);
+                    }
                 }
                 break;
             case K_ATTN:
-                if (c.lin < o.items) {
-                    attn_read(o, c, L, A);
+                if (c.y < PT) {
+                    attn_read(c, L, A, rtag);
                 }
                 break;
             case K_EMBED:
-                if (c.lin < o.items) {
-                    embed_read(o, c, L, A);
+                if (c.y < PT) {
+                    embed_read(c, L, A, rtag);
+                } else if (c.y == WF_Y && pre_issued == 0) {
+                    Op nxt;
+                    if (find_next_mm(op, nxt)) {
+                        pre_issued = prefetch_w_issue(nxt, c, A);
+                    }
                 }
                 break;
             default: break;

@@ -57,15 +57,15 @@ def main() -> None:
         stages_summary=[
             (
                 "VAE_ENC (`FastWAMVAEEncProgram`)",
-                "2D-collapsed Wan2.2 VAE Encoder (T=1 causal Conv3d + AvgDown3D + 392-token mid-attention) + algebraically folded `quant_conv` + `(mu-mean)/std` + `patch_embedding` (2 cameras 224x224 -> 98 x 3072 video tokens; `47.99 ms`, PCC `0.999985`)",
+                "Row-Aligned `TILE_LAYOUT` 2D-collapsed Wan2.2 VAE Encoder (associative FPU horizontal shift & stride-2 decimation, 8-bank `bfloat8_b` weight multicast, 100% FPU `AvgDown3D`, 392-token mid-attention) + folded `quant_conv` + `(mu-mean)/std` + `patch_embedding` (`5.26 ms`, `9.14x` speedup, PCC `0.999938`)",
             ),
             (
                 "VIDEO_PREFILL (`FastWAMVideoPrefillProgram`)",
-                "Proprio encoder + Video/Action `text_embedding` + 30-layer Action cross-attention K/V prefill + 30-layer Wan2.2-TI2V-5B Video DiT (8-bank striped `bfloat8_b`, precomputed `t=0` AdaLN, EO-permuted half-split 3D RoPE, Case B FFN.2 `K_t=448` with L1 fp32 ping-pong partials; `38.51 ms`, `~138 GB/s` DRAM, PCC `0.9998–1.0000`)",
+                "Dual-Group 88-core + 22 Dual-NoC swizzled 8-bank weight-feeder pipeline (Proprio encoder + Video/Action `text_embedding` + 30L Action cross-attention K/V prefill + 30L Wan2.2-TI2V-5B Video DiT, 100% DST-resident Case B FFN.2, L1 `CB_OPTAB`, 4x vertical KV multicast; `26.22 ms`, `273.7 GB/s` total DRAM)",
             ),
             (
                 "ACTION_LOOP (`FastWAMActionLoopProgram`)",
-                "30-layer ActionDiT (`D=1024, 24h x 128, F=4096`) x runtime `N` Euler flow-matching steps (`1..16`, non-uniform `shift=5.0` deltas, `M=1` tile / 32 action tokens, permanent L1-resident fp32 residual `CB_XRES`, Hub-multicast activations, 8-bank `bfloat8_b`; `7.25 / 28.87 / 72.16 ms` for `N = 1 / 4 / 10`, E2E PCC `0.999972`, postprocessed PCC `0.999983`, `100.0%` exact gripper match)",
+                "Zero-global-barrier 3-Band Disjoint Linked Multi-Hub 30L ActionDiT (`D=1024, 24h x 128, F=4096`) x runtime `N` Euler steps (`1..16` via sealed 128B `fa/ctrl` in ONE unified Metal trace, continuous depth-4 `trid` 8-bank `bfloat8_b` streaming, distributed L1-resident 30L `bfp8` KV cache, L1 compact 1-row `VEC`/`step_mod`; `3.52 / 12.45 / 30.33 ms` for `N = 1 / 4 / 10`, `286.5 GB/s`, postprocessed PCC `0.999907`)",
             ),
         ],
         compiled_params=[
@@ -76,7 +76,7 @@ def main() -> None:
             ("video_layers", "FastWAMCompiledPreset.video_layers", "30 (Wan2.2-TI2V-5B Video DiT, `bfloat8_b`)", "30"),
             ("action_layers", "FastWAMCompiledPreset.action_layers", "30 (ActionDiT MoT expert, `bfloat8_b`)", "30"),
             ("action_horizon", "FastWAMCompiledPreset.action_horizon", "32 action tokens (exact `M=1` tile)", "32"),
-            ("mm_fidelity", "FastWAMCompiledPreset.mm_fidelity", "HiFi3 (`bfloat8_b` 8-bank arenas, ~6.6 GB DRAM)", "HiFi3"),
+            ("mm_fidelity", "FastWAMCompiledPreset.mm_fidelity", "HiFi2 (`bfloat8_b` 8-bank arenas; HiFi4 on norm/attn reductions)", "HiFi2"),
         ],
         runtime_params=[
             ("num_steps", "FastWAMRuntimeRequest.num_steps / POST /predict", "`1..16` (no kernel recompile)", "10"),

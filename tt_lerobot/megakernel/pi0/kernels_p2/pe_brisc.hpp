@@ -35,17 +35,17 @@ PE_OS void write_pair(const Op& o, uint32_t p, uint32_t r0) {
         switch (o.what) {
             case W_PATCH:
             case W_SO:
-            case W_SFC2: noc_async_write_page(row * S_D + col, bdram(PA_X_S, T32), src); break;
-            case W_SQKV: noc_async_write_page(row * S_NQKV + col, bdram(PA_QKV_S, T16), src); break;
-            case W_SFC1: noc_async_write_page(row * S_I + col, bdram(PA_H_S, T16), src); break;
+            case W_SFC2: noc_async_write_page(row * S_D + col, bdram(PA_X_S, T16), src); break;
+            case W_SQKV: noc_async_write_page(row * S_NQKV + col, bdram(PA_QKV_S, T8), src); break;
+            case W_SFC1: noc_async_write_page(row * S_I + col, bdram(PA_H_S, T8), src); break;
             case W_PROJ:
             case W_VO:
-            case W_VDOWN: noc_async_write_page(row * V_D + col, bdram(PA_X_V, T32), src); break;
+            case W_VDOWN: noc_async_write_page(row * V_D + col, bdram(PA_X_V, T16), src); break;
             case W_VGU: noc_async_write_page(row * V_I + p, bdram(PA_H_V, T8), src); break;
             case W_VQKV: {
                 if (p < 32) {
                     const uint32_t h = p / 4, d = p % 4 + 4 * t;
-                    noc_async_write_page((h * MT + row) * V_DH + d, bdram(PA_Q_V, T16), src);
+                    noc_async_write_page((h * MT + row) * V_DH + d, bdram(PA_Q_V, T8), src);
                 } else if (row < PTV) {  // pad query rows never become keys
                     const uint32_t d = (p - 32) % 4 + 4 * t;
                     const uint32_t arg = (p < 36 ? mk::C_K_ADDR : mk::C_V_ADDR) + o.layer;
@@ -97,11 +97,9 @@ constexpr uint32_t IN0_LAG = 1;
 #endif
 PE_OS void in0_source(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_t k) {
     const uint32_t rp = o.rpb, kt = o.kt, pc = o.piece, q = c.x, r0 = c.y * rp;
-    const auto src = bdram(in0_arg(o), T16);
+    const uint32_t tb = in0_is_bfp8(o.what) ? T8 : T16;
+    const auto src = bdram(in0_arg(o), tb);
     const uint32_t dst = A + L.in0, y = c.nocy[c.y];
-    // every source reads its piece at once; only the multicasts are staggered (piece q after piece q - IN0_LAG
-    // landed), so the row's pieces arrive in K order without serialising the DRAM reads (arm PE_IN0_READ_STAGGER:
-    // the read waits too, as before)
 #ifdef PE_IN0_READ_STAGGER
     if (q >= IN0_LAG) {
         PWAIT_GE(PS_IV0 + q - IN0_LAG, (k << 16) + 1, "PIVS");
@@ -109,7 +107,7 @@ PE_OS void in0_source(const Op& o, const Core& c, const Lay& L, uint32_t A, uint
 #endif
     for (uint32_t r = 0; r < rp; ++r) {
         for (uint32_t kk = 0; kk < pc; ++kk) {
-            noc_async_read_page((r0 + r) * kt + q * pc + kk, src, dst + (r * kt + q * pc + kk) * T16);
+            noc_async_read_page((r0 + r) * kt + q * pc + kk, src, dst + (r * kt + q * pc + kk) * tb);
         }
     }
     noc_async_read_barrier();
@@ -119,21 +117,23 @@ PE_OS void in0_source(const Op& o, const Core& c, const Lay& L, uint32_t A, uint
     }
 #endif
     for (uint32_t r = 0; r < rp; ++r) {
-        const uint32_t a = dst + (r * kt + q * pc) * T16;
-        noc_async_write_multicast(a, pmcast(c.rowx0, y, c.rowx1, y, a), pc * T16, NCOL - 1, false);
+        const uint32_t a = dst + (r * kt + q * pc) * tb;
+        noc_async_write_multicast(a, pmcast(c.rowx0, y, c.rowx1, y, a), pc * tb, NCOL - 1, true);
     }
-    noc_async_write_barrier();  // landed on every core of the row before the flag
+    noc_async_writes_flushed();  // linked mcast guarantees data arrives before flag on the same VC
     *ps_ptr(PS_IV0 + q) = (k << 16) + 1;
     mcast_flag(c.rowx0, y, c.rowx1, y, NCOL - 1, 0, 0, 0, PS_SRC_I, PS_IV0 + q, (k << 16) + 1);
 }
 
 PE_OS void feed_in0(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_t k, BState& st) {
     const uint32_t rp = o.rpb, r0 = c.x * rp, kt = o.kt, nr = NCOL;
+    const uint32_t islots = mm_in0_slots(rp);
     const uint32_t s0 = A + L.stage, dst = A + L.in0;
     const uint32_t x0 = c.rowx0, x1 = c.rowx1, y = c.rowy;
     const auto src = bdram(in0_arg(o), T8);
     const uint32_t pc = o.piece, nq = kt / pc, pt = rp * pc, pb = pt * T8;
-    auto read_page = [&](uint32_t j) {
+    auto issue = [&](uint32_t j) {
+        noc_async_read_set_trid(1 + (j & 1));
         const uint32_t buf = s0 + (j & 1) * pb;
         for (uint32_t r = 0; r < rp; ++r) {
             for (uint32_t kk = 0; kk < pc; ++kk) {
@@ -141,19 +141,25 @@ PE_OS void feed_in0(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32
             }
         }
     };
-    read_page(0);
-    noc_async_read_barrier();
+    issue(0);
+    if (nq > 1) {
+        issue(1);
+    }
     for (uint32_t j = 0; j < nq; ++j) {
+        WAYPOINT("PIRD");
+        while (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + (j & 1))) {
+        }
+        invalidate_l1_cache();
         ps_dbg(o.op, 3, j);
         WAYPOINT("PISR");
         wait_credits(PS_I_RDY0, nr, st.ibase, j + 1);
         mcast_flag(
-            x0, y, x1, y, nr, s0 + (j & 1) * pb, dst + (j % IN0_SLOTS) * pb, pb, PS_SRC_I, PS_I_VAL, (k << 16) + j + 1);
-        if (j + 1 < nq) {
-            read_page(j + 1);
-            noc_async_read_barrier();
+            x0, y, x1, y, nr, s0 + (j & 1) * pb, dst + (j % islots) * pb, pb, PS_SRC_I, PS_I_VAL, (k << 16) + j + 1);
+        if (j + 2 < nq) {
+            issue(j + 2);
         }
     }
+    noc_async_read_set_trid(0);
     for (uint32_t r = 0; r < nr; ++r) {
         st.ibase[r] += nq;
     }
@@ -161,16 +167,14 @@ PE_OS void feed_in0(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32
 
 // ---------------------------------------------------------------- norm / attention / embedding outputs
 PE_OS void norm_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
-    cb_point(P_O16, A + L.o16, NORM_O16_PAGES, T16);
-    const uint32_t out_a = o.what >= W_VRMS1 ? PA_XN_V : PA_XN_S, out_z = T16;
+    cb_point(P_O8, A + L.o16, NORM_O16_PAGES, T8);
+    const uint32_t out_a = o.what >= W_VRMS1 ? PA_XN_V : PA_XN_S, out_z = T8;
     const uint32_t ncg = o.nkind == N_LN ? NCG_S : NCG_VLM, w = o.nk / ncg;
     for (uint32_t it = c.lin; it < o.items; it += NNORM) {
         const uint32_t r = it / ncg, c0 = (it % ncg) * w;
-        {  // this group's partial statistics -> slot (it % ncg) of P_R on the row's ncg item cores (item == core)
+        {
             cb_point(P_O32, A + L.o32, 2, T32);
             cb_wait_front(P_O32, 2);
-            // NORM2: round 1 uses the second half of P_R and counts in PS_NR's high half (a peer still in round 0
-            // reads the first half and waits on the low half)
             const bool hi = NORM2 && it >= NNORM;
             const uint32_t slot = (hi ? ncg : 0) + it % ncg;
             const uint32_t src = get_read_ptr(P_O32), row0 = it - it % ncg, dst = A + L.r + slot * 2 * T32;
@@ -178,22 +182,22 @@ PE_OS void norm_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
                 const uint32_t pl = NORM2 ? (row0 + g) % NNORM : row0 + g;
                 noc_async_write(src, get_noc_addr(cra(PA_NOCX0 + pl % NCOL), c.nocy[pl / NCOL], dst), 2 * T32);
             }
-            noc_async_write_barrier();  // landed before the counts
+            noc_async_write_barrier();
             for (uint32_t g = 0; g < ncg; ++g) {
                 const uint32_t pl = NORM2 ? (row0 + g) % NNORM : row0 + g;
                 inc_word(cra(PA_NOCX0 + pl % NCOL), c.nocy[pl / NCOL], PS_NR, hi ? 0x10000u : 1u);
             }
             cb_pop_front(P_O32, 2);
         }
-        for (uint32_t t0 = 0; t0 < w; t0 += 4) {  // 4 tiles per flush (the TRISC ring holds 8)
+        for (uint32_t t0 = 0; t0 < w; t0 += 4) {
             const uint32_t n = w - t0 < 4 ? w - t0 : 4;
-            cb_wait_front(P_O16, n);
-            const uint32_t l1 = get_read_ptr(P_O16);
+            cb_wait_front(P_O8, n);
+            const uint32_t l1 = get_read_ptr(P_O8);
             for (uint32_t t = 0; t < n; ++t) {
-                wrp(out_a, out_z, r * o.nk + c0 + t0 + t, l1 + t * T16);
+                wrp(out_a, out_z, r * o.nk + c0 + t0 + t, l1 + t * T8);
             }
             noc_async_writes_flushed();
-            cb_pop_front(P_O16, n);
+            cb_pop_front(P_O8, n);
         }
     }
 }
@@ -201,8 +205,8 @@ PE_OS void norm_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
 PE_OS void attn_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
     const bool v = o.what == W_VATTN;
     const uint32_t dh = v ? V_DH : S_DH;
-    cb_point(P_O16, A + L.o16, 2 * dh, T16);
-    const uint32_t out_a = v ? PA_CTX_V : PA_CTX_S, out_z = T16;
+    cb_point(P_O8, A + L.o16, 2 * dh, T8);
+    const uint32_t out_a = v ? PA_CTX_V : PA_CTX_S, out_z = T8;
     for (uint32_t it = c.lin; it < o.items; it += NCORES) {
         uint32_t img = 0, sh = 0, r0 = 0, nr = 2;
         if (!v) {
@@ -216,30 +220,30 @@ PE_OS void attn_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
             } else {
                 base = (r0 + hh) * S_DCTX + sh * S_DH;
             }
-            cb_wait_front(P_O16, dh);
-            const uint32_t l1 = get_read_ptr(P_O16);
+            cb_wait_front(P_O8, dh);
+            const uint32_t l1 = get_read_ptr(P_O8);
             for (uint32_t d = 0; d < dh; ++d) {
-                wrp(out_a, out_z, base + d, l1 + d * T16);
+                wrp(out_a, out_z, base + d, l1 + d * T8);
             }
             noc_async_writes_flushed();
-            cb_pop_front(P_O16, dh);
+            cb_pop_front(P_O8, dh);
         }
     }
 }
 
 PE_OS void embed_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
-    cb_point(P_O32, A + L.o32, 16, T32);
-    const uint32_t out_a = PA_X_V, out_z = T32;
+    cb_point(P_O16, A + L.o32, 16, T16);
+    const uint32_t out_a = PA_X_V, out_z = T16;
     for (uint32_t it = c.lin; it < o.items; it += NCORES) {
         const uint32_t row = S_M + it / 4, cq = it % 4;
         for (uint32_t t0 = 0; t0 < 16; t0 += 4) {
-            cb_wait_front(P_O32, 4);
-            const uint32_t l1 = get_read_ptr(P_O32);
+            cb_wait_front(P_O16, 4);
+            const uint32_t l1 = get_read_ptr(P_O16);
             for (uint32_t t = 0; t < 4; ++t) {
-                wrp(out_a, out_z, row * V_D + cq * 16 + t0 + t, l1 + t * T32);
+                wrp(out_a, out_z, row * V_D + cq * 16 + t0 + t, l1 + t * T16);
             }
             noc_async_writes_flushed();
-            cb_pop_front(P_O32, 4);
+            cb_pop_front(P_O16, 4);
         }
     }
 }
@@ -263,6 +267,7 @@ PE_OS void boot(const Core& c) {
     }
     WAYPOINT("PBGO");
     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_go), 1);
+#ifdef PE_PROFILE
     if (c.is_hub()) {  // boot stamp: record 4095
         volatile tt_l1_ptr uint32_t* ts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ps_addr(PS_TSTAMP));
         ts[0] = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
@@ -272,6 +277,7 @@ PE_OS void boot(const Core& c) {
         noc_async_write_page(4095, bdram(PA_TIMES, 64), ps_addr(PS_TSTAMP), 16);
         noc_async_writes_flushed();
     }
+#endif
 }
 
 PE_OS void op_end(const Core& c, uint32_t k, uint32_t op) {
@@ -284,7 +290,7 @@ PE_OS void op_end(const Core& c, uint32_t k, uint32_t op) {
         PWAIT_GE(PS_ARR, NCORES * (k + 1), "PHUB");
         *ps_ptr(PS_GO) = k + 1;
         mcast_flag(c.gx0, c.gy0, c.gx1, c.gy1, NCORES - 1, 0, 0, 0, PS_SRC_GO, PS_GO, k + 1);
-        // time stamp of op k's end (wall clock) -> PA_TIMES record k % 4096 (the flush above freed the staging)
+#ifdef PE_PROFILE
         volatile tt_l1_ptr uint32_t* ts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ps_addr(PS_TSTAMP));
         ts[0] = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
         ts[1] = k;
@@ -292,6 +298,9 @@ PE_OS void op_end(const Core& c, uint32_t k, uint32_t op) {
         ts[3] = 0x54494d45u;  // "TIME"
         noc_async_write_page(k % 4096, bdram(PA_TIMES, 64), ps_addr(PS_TSTAMP), 16);
         noc_async_writes_flushed();
+#else
+        (void)op;
+#endif
     }
     PWAIT_GE(PS_GO, k + 1, "PBGW");
 }
@@ -355,6 +364,7 @@ PE_OS void run_brisc() {
             op_end(c, k, op);
         }
     }
+#ifdef PE_PROFILE
     // diagnostics (PA_DIAG page = this core): arena bounds as seen here, the largest op layout, ops executed
     volatile tt_l1_ptr uint32_t* dg = ps_ptr(PS_DIAG);
     dg[0] = 0x50455047u;  // "PEPG"
@@ -367,6 +377,7 @@ PE_OS void run_brisc() {
     dg[7] = stop;
     noc_async_write_page(c.lin, bdram(PA_DIAG, 64), ps_addr(PS_DIAG), 64);
     noc_async_write_barrier();
+#endif
 }
 
 }  // namespace pe

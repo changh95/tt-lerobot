@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""``PI0FastMegakernel``: 3-stage persistent Blackhole megakernel with Metal trace replay.
+"""``PI0FastMegakernel``: 3-stage persistent Blackhole megakernel with unified Metal trace replay.
 
 Stages:
   1. ``VISION``      (``ttnn.generic_op``, 11x10/12x10): 27L SigLIP-SO400M + multimodal projector.
   2. ``PREFIX``      (``ttnn.generic_op``, 11x10/12x10): Language embed + full 18L PaliGemma-2B prefill
-     (``PE_RUN_LAST_MLP=1``, 320 ops including Layer 17 MLP + Final RMSNorm -> 18 DRAM KV caches + ``out_hidden``).
-  3. ``FAST_DECODE`` (``ttnn.generic_op``, 11x10/12x10): Persistent 1-token 18L Gemma-2B KV-cache decode
-     over ``[prefix_kv (bfp8) | decode_kv (bf16)]`` -> ``out_hidden`` + exact fp32 FAST-vocab ``lm_head`` argmax.
+     + 1-row ``W_VFINAL`` -> 18 L1-resident bfp8 KV caches + ``out_hidden``.
+  3. ``FAST_DECODE`` (``ttnn.generic_op``, 11x10/12x10): Zero-barrier 1-column-per-bank persistent multi-token
+     18L Gemma-2B KV-cache decode + on-device bf16 HiFi4 FAST-vocab ``lm_head`` greedy argmax & early EOS exit.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -70,8 +70,8 @@ class PI0FastMegakernel:
         fast_skip_tokens: int = 128,
         action_vocab_size: int = 2048,
         full_vocab_lm_head: bool = False,
-        dec_mm_fidelity: int = 3,
-        dec_att_fidelity: int = 3,
+        dec_mm_fidelity: int = 2,
+        dec_att_fidelity: int = 2,
         prompt_buckets: Sequence[int] = PS.PROMPT_BUCKETS,
         weights: Optional[H.PI0FastWeights] = None,
     ):
@@ -85,8 +85,11 @@ class PI0FastMegakernel:
         self.stop_token_id = int(stop_token_id)
         self._closed = False
         self._prefill_traces: Dict[int, int] = {}
+        self._full_traces: Dict[int, int] = {}
         self._decode_trace: Optional[int] = None
         self._last_vmask_key: Optional[Tuple[int, bytes]] = None
+        self._last_tok_key: Optional[Tuple[int, bytes]] = None
+        self._wall_clock_ticks_per_ms: float = 1_350_000.0  # auto-calibrated in warmup()
         self.kernel_digest = pi0_fast_kernel_digest()
 
         g = device.compute_with_storage_grid_size()
@@ -111,11 +114,15 @@ class PI0FastMegakernel:
             full_vocab=full_vocab_lm_head,
         )
 
-        # Allocate ALL persistent DRAM buffers BEFORE any trace capture
+        # Allocate ALL persistent DRAM/L1 buffers BEFORE any trace capture
         self.registry = PersistentBufferRegistry()
         dram = ttnn.DRAM_MEMORY_CONFIG
+        l1 = ttnn.L1_MEMORY_CONFIG
 
         max_cache_rows = max(p.cache_rows for p in self.presets)
+        # Keep all 18 prefix KV caches L1-resident when cameras <= 2 (~78 KB/core!), else DRAM
+        self.pre_kv_in_l1 = self.num_cameras <= 2
+        kv_mem = l1 if self.pre_kv_in_l1 else dram
         self.pre_kv: List[Tuple] = [
             (
                 self.registry.register(
@@ -125,7 +132,7 @@ class PI0FastMegakernel:
                         dtype=ttnn.bfloat8_b,
                         layout=ttnn.TILE_LAYOUT,
                         device=device,
-                        memory_config=dram,
+                        memory_config=kv_mem,
                     ),
                 ),
                 self.registry.register(
@@ -135,7 +142,7 @@ class PI0FastMegakernel:
                         dtype=ttnn.bfloat8_b,
                         layout=ttnn.TILE_LAYOUT,
                         device=device,
-                        memory_config=dram,
+                        memory_config=kv_mem,
                     ),
                 ),
             )
@@ -162,9 +169,16 @@ class PI0FastMegakernel:
             ),
         )
 
+        self.bcols = D.discover_bank_columns(device)
         self.pe_tensors = PP.PrefixTensors(device, pp, self.alloc_ps, self.registry)
         self.dec_tensors = DP.DecodeTensors(
-            device, pp, self.registry, max_pos=max_cache_rows + PS.MAX_DECODE_STEPS + 64
+            device,
+            pp,
+            self.lm_head,
+            self.registry,
+            ncol=self.ncol,
+            bcols=self.bcols,
+            max_pos=max_cache_rows + PS.MAX_DECODE_STEPS + 64,
         )
 
         # Build Stage 1 (VISION) + Stage 2 (PREFIX) programs per prompt bucket
@@ -192,7 +206,7 @@ class PI0FastMegakernel:
             )
             self.buckets[p.prompt_len] = _PrefillBucket(preset=p, visions=visions, prefix=prefix)
 
-        # Build Stage 3 (FAST_DECODE) single-trace program
+        # Build Stage 3 (FAST_DECODE) single-trace multi-token program
         self.decode_prog = DP.FastDecodeProgram(
             device,
             self.dec_tensors,
@@ -201,8 +215,8 @@ class PI0FastMegakernel:
             att_fidelity=dec_att_fidelity,
         )
 
-        # Reusable host control tensor to avoid allocation churn in decode loop
         self._ctrl_host = torch.zeros(1, 16, dtype=torch.int32)
+        self._tok_host = torch.zeros(1, self.alloc_ps.ntok, dtype=torch.int32)
 
     # ------------------------------------------------------------------ compilation & Metal trace capture
     def _run_prefill_ops(self, bucket: int) -> None:
@@ -216,7 +230,17 @@ class PI0FastMegakernel:
             self.pre_kv, self.pe_tensors.embed, self.pe_tensors.vmask, self.ctrl_buf, self.out_hidden
         )
 
-    def _write_ctrl(self, token_id: int, step: int, cur_pos: int, ptv: int, bos_row: int) -> None:
+    def _write_ctrl(
+        self,
+        token_id: int,
+        step: int,
+        cur_pos: int,
+        ptv: int,
+        bos_row: int,
+        *,
+        max_steps: int = 1,
+        mode: int = D.MODE_WRITE_HIDDEN,
+    ) -> None:
         import ttnn
 
         self._ctrl_host[0, 0] = int(token_id)
@@ -224,6 +248,10 @@ class PI0FastMegakernel:
         self._ctrl_host[0, 2] = int(cur_pos)
         self._ctrl_host[0, 3] = int(ptv)
         self._ctrl_host[0, 4] = int(bos_row)
+        self._ctrl_host[0, 5] = int(max_steps)
+        self._ctrl_host[0, 6] = int(mode)
+        self._ctrl_host[0, 7] = int(self.stop_token_id)
+        self._ctrl_host[0, 8] = int(self.lm_head.n_fast_vocab)
         ttnn.copy_host_to_device_tensor(
             ttnn.from_torch(self._ctrl_host, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT),
             self.ctrl_buf,
@@ -236,14 +264,19 @@ class PI0FastMegakernel:
         self._check_open()
         buckets = sorted(self.buckets.keys()) if prompt_buckets is None else [int(x) for x in prompt_buckets]
 
-        # Seed valid control & mask so warmup executes finite paths
-        first_p = self.preset_by_bucket[buckets[0]]
-        self._write_ctrl(self.bos_token_id, 0, self.num_cameras * 256, first_p.pshape.ptv, self.num_cameras * 256)
-
         # 1. Eager compile pass for every bucket + decode BEFORE capturing any trace
+        first_p = self.preset_by_bucket[buckets[0]]
         for L in buckets:
             p = self.preset_by_bucket[L]
-            self._write_ctrl(self.bos_token_id, 0, self.num_cameras * 256, p.pshape.ptv, self.num_cameras * 256)
+            self._write_ctrl(
+                self.bos_token_id,
+                0,
+                self.num_cameras * 256,
+                p.pshape.ptv,
+                self.num_cameras * 256,
+                max_steps=1,
+                mode=D.MODE_WRITE_HIDDEN,
+            )
             if L not in self._prefill_traces:
                 self._run_prefill_ops(L)
         if self._decode_trace is None:
@@ -253,20 +286,32 @@ class PI0FastMegakernel:
         # 2. Seal persistent buffer addresses
         self.registry.seal()
 
-        # 3. Capture Metal traces
+        # 3. Capture Metal traces (separate prefill + decode AND unified full VISION+PREFIX+DECODE per bucket!)
         for L in buckets:
-            if L in self._prefill_traces:
-                continue
-            tid = ttnn.begin_trace_capture(self.device, cq_id=0)
-            try:
-                self._run_prefill_ops(L)
-            except BaseException:
+            if L not in self._prefill_traces:
+                tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                try:
+                    self._run_prefill_ops(L)
+                except BaseException:
+                    ttnn.end_trace_capture(self.device, tid, cq_id=0)
+                    ttnn.release_trace(self.device, tid)
+                    raise
                 ttnn.end_trace_capture(self.device, tid, cq_id=0)
-                ttnn.release_trace(self.device, tid)
-                raise
-            ttnn.end_trace_capture(self.device, tid, cq_id=0)
-            ttnn.synchronize_device(self.device)
-            self._prefill_traces[L] = tid
+                ttnn.synchronize_device(self.device)
+                self._prefill_traces[L] = tid
+
+            if L not in self._full_traces:
+                tid = ttnn.begin_trace_capture(self.device, cq_id=0)
+                try:
+                    self._run_prefill_ops(L)
+                    self._run_decode_op()
+                except BaseException:
+                    ttnn.end_trace_capture(self.device, tid, cq_id=0)
+                    ttnn.release_trace(self.device, tid)
+                    raise
+                ttnn.end_trace_capture(self.device, tid, cq_id=0)
+                ttnn.synchronize_device(self.device)
+                self._full_traces[L] = tid
 
         if self._decode_trace is None:
             tid = ttnn.begin_trace_capture(self.device, cq_id=0)
@@ -279,6 +324,25 @@ class PI0FastMegakernel:
             ttnn.end_trace_capture(self.device, tid, cq_id=0)
             ttnn.synchronize_device(self.device)
             self._decode_trace = tid
+
+        # 4. Calibrate on-device wall-clock tick rate once (for exact prefill vs decode breakdown in unified trace!)
+        if not self.lm_head.full_vocab:
+            self._write_ctrl(
+                4022,
+                0,
+                self.num_cameras * 256,
+                first_p.pshape.ptv,
+                self.num_cameras * 256,
+                max_steps=4,
+                mode=D.MODE_LOOP_LMHEAD,
+            )
+            t0 = time.perf_counter()
+            ttnn.execute_trace(self.device, self._decode_trace, cq_id=0, blocking=True)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            raw = ttnn.to_torch(self.dec_tensors.out_tokens).reshape(-1).to(torch.int64)
+            ticks = int((int(raw[3]) - int(raw[1])) & 0xFFFFFFFF)
+            if dt_ms > 1.0 and ticks > 100_000:
+                self._wall_clock_ticks_per_ms = float(ticks) / dt_ms
 
     # ------------------------------------------------------------------ inference
     def select_bucket(self, n_tokens_with_bos: int, prompt_bucket: Optional[int] = None) -> int:
@@ -298,31 +362,39 @@ class PI0FastMegakernel:
 
     def _write_prefill_inputs(
         self,
-        images: Sequence[torch.Tensor],
+        images: Union[torch.Tensor, Sequence[torch.Tensor]],
         lang_tokens: torch.Tensor,
         lang_masks: Optional[torch.Tensor],
         prompt_bucket: Optional[int],
+        *,
+        max_steps: int = 1,
+        mode: int = D.MODE_WRITE_HIDDEN,
     ) -> Tuple[int, int, int]:
         """Prepare & upload per-request inputs into fixed-address DRAM buffers. Returns ``(bucket, ptv, bos_row)``."""
         import ttnn
 
-        if len(images) != self.num_cameras:
-            raise ValueError(f"Expected {self.num_cameras} camera images, got {len(images)}")
+        if isinstance(images, torch.Tensor) and images.ndim == 4:
+            if images.shape[0] != self.num_cameras:
+                raise ValueError(f"Expected {self.num_cameras} camera images, got {images.shape[0]}")
+            pixels = images.to(torch.bfloat16) if images.dtype != torch.bfloat16 else images
+        else:
+            if len(images) != self.num_cameras:
+                raise ValueError(f"Expected {self.num_cameras} camera images, got {len(images)}")
+            pixels = torch.cat([torch.as_tensor(im).reshape(1, 3, 224, 224).to(torch.bfloat16) for im in images], dim=0)
+
         toks = torch.as_tensor(lang_tokens).reshape(-1).long()
         lmask = (toks != 0) if lang_masks is None else torch.as_tensor(lang_masks).reshape(-1).bool()
         n_valid = int(lmask.sum().item())
         if n_valid == 0 or not bool(lmask[:n_valid].all()):
             raise ValueError("lang_masks must mark a non-empty right-padded prompt")
 
-        # Compact [valid prompt tokens, BOS, <pad>...] inside the chosen prompt bucket
         n_with_bos = n_valid + 1
         bucket = self.select_bucket(n_with_bos, prompt_bucket)
         preset = self.preset_by_bucket[bucket]
         ptv = preset.pshape.ptv
-        bos_row = self.num_cameras * 256 + n_valid  # 0-indexed row of BOS token
+        bos_row = self.num_cameras * 256 + n_valid
 
         # 1. Images -> im2col [num_cameras * 256, 608] bf16
-        pixels = torch.cat([torch.as_tensor(im).reshape(1, 3, 224, 224).float() for im in images], dim=0)
         im2col = H.im2col_patches(pixels).reshape(self.num_cameras * 256, P.S_KP * 32)
         if im2col.shape[0] < self.pe_tensors.im2col.shape[0]:
             im2col = torch.nn.functional.pad(im2col, (0, 0, 0, self.pe_tensors.im2col.shape[0] - im2col.shape[0]))
@@ -331,14 +403,17 @@ class PI0FastMegakernel:
             self.pe_tensors.im2col,
         )
 
-        # 2. Token IDs [1, alloc_ntok] uint32 ROW_MAJOR
-        tok_buf = torch.zeros(1, self.alloc_ps.ntok, dtype=torch.int32)
-        tok_buf[0, :n_valid] = toks[:n_valid].to(torch.int32)
-        tok_buf[0, n_valid] = self.bos_token_id
-        ttnn.copy_host_to_device_tensor(
-            ttnn.from_torch(tok_buf, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT),
-            self.pe_tensors.tokens,
-        )
+        # 2. Token IDs [1, alloc_ntok] uint32 ROW_MAJOR (cached when unchanged)
+        self._tok_host.zero_()
+        self._tok_host[0, :n_valid] = toks[:n_valid].to(torch.int32)
+        self._tok_host[0, n_valid] = self.bos_token_id
+        tkey = (bucket, self._tok_host.numpy().tobytes())
+        if tkey != self._last_tok_key:
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(self._tok_host, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT),
+                self.pe_tensors.tokens,
+            )
+            self._last_tok_key = tkey
 
         # 3. Prefix validity key mask (cached when unchanged)
         valid = torch.zeros(ptv * 32, dtype=torch.bool)
@@ -350,18 +425,18 @@ class PI0FastMegakernel:
             if pad_w > 0:
                 vmask = torch.nn.functional.pad(vmask, (0, pad_w), value=H.MASK_NEG)
             ttnn.copy_host_to_device_tensor(
-                ttnn.from_torch(vmask, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT),
+                ttnn.from_torch(vmask.to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT),
                 self.pe_tensors.vmask,
             )
             self._last_vmask_key = vkey
 
-        # 4. Control buffer for PREFIX W_VFINAL extraction
-        self._write_ctrl(self.bos_token_id, 0, bos_row, ptv, bos_row)
+        # 4. Control buffer (single H2D write drives BOTH PREFIX W_VFINAL and full multi-token FAST_DECODE!)
+        self._write_ctrl(self.bos_token_id, 0, bos_row, ptv, bos_row, max_steps=max_steps, mode=mode)
         return bucket, ptv, bos_row
 
     def generate_tokens(
         self,
-        images: Sequence[torch.Tensor],
+        images: Union[torch.Tensor, Sequence[torch.Tensor]],
         lang_tokens: torch.Tensor,
         lang_masks: Optional[torch.Tensor] = None,
         *,
@@ -370,39 +445,83 @@ class PI0FastMegakernel:
         prompt_bucket: Optional[int] = None,
         return_hiddens: bool = False,
     ) -> Tuple[List[int], Dict[str, Any]]:
-        """Run Stage 1 (VISION) + Stage 2 (PREFIX) + Stage 3 (FAST_DECODE) loop until ``|`` or ``max_decoding_steps``."""
+        """Run Stage 1 (VISION) + Stage 2 (PREFIX) + Stage 3 (FAST_DECODE) until ``|`` or ``max_decoding_steps``."""
         import ttnn
 
         self._check_open()
         if max_decoding_steps > PS.MAX_DECODE_STEPS:
             raise ValueError(f"max_decoding_steps={max_decoding_steps} > compiled max {PS.MAX_DECODE_STEPS}")
 
-        t_total0 = time.perf_counter()
-        bucket, ptv, bos_row = self._write_prefill_inputs(images, lang_tokens, lang_masks, prompt_bucket)
+        use_on_device_loop = (
+            temperature == 0.0 and not return_hiddens and not self.lm_head.full_vocab
+        )
+        mode = (
+            (D.MODE_INIT_LMHEAD | D.MODE_LOOP_LMHEAD | D.MODE_STOP_ON_EOS)
+            if use_on_device_loop
+            else D.MODE_WRITE_HIDDEN
+        )
 
-        if bucket not in self._prefill_traces or self._decode_trace is None:
+        t_total0 = time.perf_counter()
+        bucket, ptv, bos_row = self._write_prefill_inputs(
+            images, lang_tokens, lang_masks, prompt_bucket, max_steps=max_decoding_steps, mode=mode
+        )
+
+        if bucket not in self._full_traces or self._decode_trace is None:
             self.warmup([bucket])
+            # Re-write ctrl since warmup ran calibration
+            self._write_ctrl(self.bos_token_id, 0, bos_row, ptv, bos_row, max_steps=max_decoding_steps, mode=mode)
 
         self.registry.verify()
 
-        # --- Stage 1 + 2: VISION + PREFIX trace replay ---
+        if use_on_device_loop:
+            # --- UNIFIED 1-TRACE EXECUTION: VISION + PREFIX + ALL AUTOREGRESSIVE DECODE STEPS + ARGMAX ---
+            t_dev0 = time.perf_counter()
+            ttnn.execute_trace(self.device, self._full_traces[bucket], cq_id=0, blocking=True)
+            raw = ttnn.to_torch(self.dec_tensors.out_tokens).reshape(-1).to(torch.int64)
+            t_dev_ms = (time.perf_counter() - t_dev0) * 1000.0
+            t_total_ms = (time.perf_counter() - t_total0) * 1000.0
+
+            n_gen = int(raw[0].item())
+            n_gen = max(1, min(n_gen, int(max_decoding_steps)))
+            generated = [int(raw[4 + i].item()) for i in range(n_gen)]
+            n_dec = max(0, n_gen - 1)
+            ticks_dec = int((int(raw[3].item()) - int(raw[2].item())) & 0xFFFFFFFF)
+            t_dec_ms = float(ticks_dec) / self._wall_clock_ticks_per_ms if n_dec > 0 else 0.0
+            t_dec_ms = min(t_dec_ms, t_dev_ms)
+            t_pre_ms = max(0.0, t_dev_ms - t_dec_ms)
+            per_tok_ms = (t_dec_ms / n_dec) if n_dec > 0 else 0.0
+
+            info: Dict[str, Any] = {
+                "prompt_bucket": bucket,
+                "ptv": ptv,
+                "bos_row": bos_row,
+                "n_tokens": len(generated),
+                "n_decode_steps": n_dec,
+                "prefill_ms": round(t_pre_ms, 3),
+                "decode_ms": round(t_dec_ms, 3),
+                "per_token_ms": round(per_tok_ms, 3),
+                "total_ms": round(t_total_ms, 3),
+                "device_ms": round(t_dev_ms, 3),
+            }
+            return generated, info
+
+        # --- Fallback host-driven loop (temperature > 0, return_hiddens=True, or full 257K vocab) ---
         t_pre0 = time.perf_counter()
         ttnn.execute_trace(self.device, self._prefill_traces[bucket], cq_id=0, blocking=True)
         h0 = ttnn.to_torch(self.out_hidden).float().reshape(2048)
         tok = self.lm_head.project_argmax(h0, temperature=temperature)
         t_pre_ms = (time.perf_counter() - t_pre0) * 1000.0
 
-        generated: List[int] = [tok]
+        generated = [tok]
         hiddens: List[torch.Tensor] = [h0] if return_hiddens else []
         step_lats_ms: List[float] = []
 
-        # --- Stage 3: Autoregressive FAST_DECODE trace replay loop ---
         t_dec0 = time.perf_counter()
         if not (temperature == 0.0 and tok == self.stop_token_id):
             for step in range(max_decoding_steps - 1):
                 t_s0 = time.perf_counter()
                 cur_pos = bos_row + 1 + step
-                self._write_ctrl(tok, step, cur_pos, ptv, bos_row)
+                self._write_ctrl(tok, step, cur_pos, ptv, bos_row, max_steps=1, mode=D.MODE_WRITE_HIDDEN)
                 ttnn.execute_trace(self.device, self._decode_trace, cq_id=0, blocking=True)
                 hs = ttnn.to_torch(self.out_hidden).float().reshape(2048)
                 tok = self.lm_head.project_argmax(hs, temperature=temperature)
@@ -415,7 +534,7 @@ class PI0FastMegakernel:
         t_dec_ms = (time.perf_counter() - t_dec0) * 1000.0
         t_total_ms = (time.perf_counter() - t_total0) * 1000.0
 
-        info: Dict[str, Any] = {
+        info = {
             "prompt_bucket": bucket,
             "ptv": ptv,
             "bos_row": bos_row,
@@ -435,12 +554,13 @@ class PI0FastMegakernel:
     def release_traces(self) -> None:
         import ttnn
 
-        for tid in self._prefill_traces.values():
-            try:
-                ttnn.release_trace(self.device, tid)
-            except Exception:
-                pass
-        self._prefill_traces.clear()
+        for d in (self._prefill_traces, self._full_traces):
+            for tid in d.values():
+                try:
+                    ttnn.release_trace(self.device, tid)
+                except Exception:
+                    pass
+            d.clear()
         if self._decode_trace is not None:
             try:
                 ttnn.release_trace(self.device, self._decode_trace)

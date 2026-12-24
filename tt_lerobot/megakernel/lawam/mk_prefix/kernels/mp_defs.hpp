@@ -63,6 +63,9 @@ constexpr uint32_t GU_BLKS = 6;
 constexpr uint32_t STAGE_PAGE = 8192;
 
 constexpr uint32_t OUT_CAP = 8;
+constexpr uint32_t INF_CAP = 256;   // 256 bfp8 tiles = 278,528 B (exact lcm multiple of 1088, 2048, 4096!)
+constexpr uint32_t AKV_CAP = 136;   // 136 bf16 tiles = 278,528 B
+constexpr uint32_t A32_CAP = 68;    // 68 fp32 tiles = 278,528 B (>= AP_P + M_MAX = 68!)
 constexpr uint32_t KV_TILES = 40;
 constexpr uint32_t AKV_Q = 80;
 constexpr uint32_t AKV_MSK = 84;
@@ -102,10 +105,15 @@ constexpr uint32_t W_KVK = 88;
 constexpr uint32_t W_KVV = 89;
 constexpr uint32_t W_SRCKV = 90;
 constexpr uint32_t W_GCNT = 92;
-constexpr uint32_t N_SYNC = 93;
-constexpr uint32_t SYNC_PROF = 1536;
+constexpr uint32_t W_ST_DONE = 93;
+constexpr uint32_t W_IX_DONE = 94;
+constexpr uint32_t W_IA_DONE = 95;
+constexpr uint32_t W_IF_DONE = 96;
+constexpr uint32_t W_SRCU = 97;
+constexpr uint32_t N_SYNC = 100;
+constexpr uint32_t SYNC_PROF = 1664;
 constexpr uint32_t PROF_WORDS = 256;
-constexpr uint32_t SYNC_BYTES = 2560;
+constexpr uint32_t SYNC_BYTES = 2688;
 
 // ---------------------------------------------------------------- roles
 constexpr uint32_t R_BAND = 1;

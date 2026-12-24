@@ -12,8 +12,8 @@ namespace dpx {
 
 constexpr uint32_t C = get_compile_time_arg_val(CT_C);
 constexpr uint32_t SLOTS = get_compile_time_arg_val(CT_SLOTS);
-constexpr uint32_t T16 = 2048, T32 = 4096;
-constexpr uint32_t PAGE_BYTES = PAGE_TILES * T16;
+constexpr uint32_t T8 = 1088, T16 = 2048, T32 = 4096;
+constexpr uint32_t PAGE_BYTES = PAGE_TILES * T8;
 
 FORCE_INLINE uint32_t rt(uint32_t i) { return get_arg_val<uint32_t>(i); }
 FORCE_INLINE uint32_t ca(uint32_t i) { return get_common_arg_val<uint32_t>(i); }

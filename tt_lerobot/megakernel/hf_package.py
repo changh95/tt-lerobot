@@ -73,6 +73,13 @@ def render_readme(spec: HFPackageSpec) -> str:
         else ""
     )
 
+    e2e_note = (
+        f"; true E2E median **{dm['e2e_ms_median']:.2f} ms**"
+        + (f" (`p10 {dm['e2e_ms_p10']:.2f} ms`, `p90 {dm['e2e_ms_p90']:.2f} ms`)" if dm.get("e2e_ms_p10") is not None and dm.get("e2e_ms_p90") is not None else "")
+        if dm.get("e2e_ms_median") is not None
+        else ""
+    )
+
     return f"""---
 tags:
 {tag_yaml}
@@ -100,7 +107,7 @@ Modular persistent Blackhole megakernel package for [{spec.model_display}](https
 - **Simulator**: MuJoCo `libero_spatial` (`MUJOCO_GL=egl`), closed-loop evaluation on 1 Blackhole chip (`11 × 10` scalable worker grid).
 - **Demo weights**: [{spec.demo_weights_repo}](https://huggingface.co/{spec.demo_weights_repo})
 - **Success rate**: **{dm['n_success']} / {dm['n_episodes']} ({dm['success_rate_pct']:.1f}%)**, 95% Wilson CI `[{dm['wilson_ci95_pct'][0]:.1f}%, {dm['wilson_ci95_pct'][1]:.1f}%]`.
-- **Policy latency**: median **{dm['infer_ms_median']:.2f} ms** (`p10 {dm['infer_ms_p10']:.2f} ms`, `p90 {dm['infer_ms_p90']:.2f} ms`, `{dm['policy_calls_total']}` live closed-loop calls).
+- **Policy latency**: median **{dm['infer_ms_median']:.2f} ms** (`p10 {dm['infer_ms_p10']:.2f} ms`, `p90 {dm['infer_ms_p90']:.2f} ms`, `{dm['policy_calls_total']}` live closed-loop calls{e2e_note}).
 - Full per-episode metrics and clips: [`demo/manifest.json`](demo/manifest.json) and [`demo/README.md`](demo/README.md).
 
 ---

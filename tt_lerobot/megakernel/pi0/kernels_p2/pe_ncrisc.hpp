@@ -88,10 +88,10 @@ PE_OS void read_side(const Op& o, uint32_t p, uint32_t r0) {
         cb_reserve_back(P_S32, n32);
         uint32_t a = get_write_ptr(P_S32);
         const bool v = o.what >= W_VRMS1;
-        const uint32_t x_a = v ? PA_X_V : PA_X_S, x_z = T32;
+        const uint32_t x_a = v ? PA_X_V : PA_X_S, x_z = T16;
         const uint32_t nt = v ? V_D : S_D;
         for (uint32_t r = 0; r < rp; ++r) {
-            for (uint32_t u = 0; u < 2; ++u, a += T32) {
+            for (uint32_t u = 0; u < 2; ++u, a += T16) {
                 rdp(x_a, x_z, (r0 + r) * nt + pair_col(o, p, u), a);
             }
         }
@@ -111,15 +111,16 @@ PE_OS void mm_receive(const Op& o, const Core& c, const Lay& L, uint32_t A, uint
     const uint32_t np = mm_pairs(o, c.x), p0 = mm_pair0(o, c.x);
     const uint32_t wcb = o.wbf16 ? P_W16 : P_W8, pt = mm_page_tiles(o), wpages = np * nq;
     cb_point(wcb, A + L.w, L.w_slots * pt, mm_wtile(o));
-    const uint32_t icb = o.mode == MM_S ? P_IN08 : P_IN0;
+    const bool in8 = in0_is_bfp8(o.what);
+    const uint32_t icb = in8 ? P_IN08 : P_IN0;
     const uint32_t ipages = mm_nq(o), itiles = o.rpb * o.piece;  // R: K pieces of the band; S: K blocks
     if (o.mode == MM_S) {
-        cb_point(P_IN08, A + L.in0, IN0_SLOTS * itiles, T8);
+        cb_point(P_IN08, A + L.in0, mm_in0_slots(rp) * itiles, T8);
     } else {
-        cb_point(P_IN0, A + L.in0, ipages * itiles, T16);
+        cb_point(icb, A + L.in0, ipages * itiles, in8 ? T8 : T16);
     }
     cb_point(P_S16, A + L.s16, S16_PAGES, T16);
-    cb_point(P_S32, A + L.s32, 4 * rp, T32);
+    cb_point(P_S32, A + L.s32, 4 * rp, T16);
     const uint32_t spairs = (side16(o, 0) | side32(o) | side16(o, 32)) ? np : 0;
     const uint32_t fl = k << 16;
     uint32_t ic = 0, ip = 0, wc = 0, wp = 0, sp = 0;
@@ -193,24 +194,28 @@ PE_OS void feed_w(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_t
     const uint32_t warena = cra(w_arena_arg(o)), off = mm_arena_off(o), g0 = mm_pair0(o, c.x) * nq;
     const uint32_t s0 = A + L.stage, dst = A + L.w;
     const uint32_t y0 = c.nocy[0], y1 = c.nocy[nr - 1];
+    const uint32_t depth = (pages >= 16u && 4u * pb <= ARENA_BYTES) ? 4u : 2u;
+    const uint32_t dmask = depth - 1u;
     auto issue = [&](uint32_t j) {
         const uint32_t g = g0 + j;
 #ifdef PE_DBG_NO_WREAD
-        if (j >= 2) {
-            return;  // timing arm: multicast the staging buffers' stale content (no DRAM read after the first two)
+        if (j >= depth) {
+            return;
         }
 #endif
-        noc_async_read_set_trid(1 + (j & 1));
+        const uint32_t slot = j & dmask;
+        noc_async_read_set_trid(1 + slot);
         noc_async_read(
-            get_noc_addr_from_bank_id<true>(g % N_BANKS, warena + off + (g / N_BANKS) * pb), s0 + (j & 1) * pb, pb);
+            get_noc_addr_from_bank_id<true>(g % N_BANKS, warena + off + (g / N_BANKS) * pb), s0 + slot * pb, pb);
     };
-    issue(0);
-    if (pages > 1) {
-        issue(1);
+    const uint32_t init_n = pages < depth ? pages : depth;
+    for (uint32_t j = 0; j < init_n; ++j) {
+        issue(j);
     }
     for (uint32_t j = 0; j < pages; ++j) {
+        const uint32_t slot = j & dmask;
         WAYPOINT("PWRD");
-        while (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + (j & 1))) {
+        while (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + slot)) {
         }
         invalidate_l1_cache();
         ps_dbg(k, 3, j, st.wbase[0] + j + 1);
@@ -222,14 +227,14 @@ PE_OS void feed_w(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_t
             c.colx,
             y1,
             nr,
-            s0 + (j & 1) * pb,
+            s0 + slot * pb,
             dst + (j % L.w_slots) * pb,
             pb,
             PS_SRC_W,
             PS_W_VAL,
             (k << 16) + j + 1);
-        if (j + 2 < pages) {
-            issue(j + 2);
+        if (j + depth < pages) {
+            issue(j + depth);
         }
     }
     noc_async_read_set_trid(0);
@@ -254,18 +259,18 @@ uint32_t nr_round1 = 0;  // NORM2: round-1 norm items so far (PS_NR high half); 
 PE_OS void norm_read(const Op& o, const Core& c, const Lay& L, uint32_t A, NState& st) {
     const bool ln = o.nkind == N_LN;
     const uint32_t nk = o.nk, ncg = ln ? NCG_S : NCG_VLM, w = nk / ncg;
-    cb_point(P_X32, A + L.x32, nk, T32);
+    cb_point(P_X32, A + L.x32, nk, T16);
     cb_point(P_R, A + L.r, 2 * ncg * P_R_ROUNDS, T32);
     read_consts(A, L);
-    const uint32_t x_a = o.what >= W_VRMS1 ? PA_X_V : PA_X_S, x_z = T32;
+    const uint32_t x_a = o.what >= W_VRMS1 ? PA_X_V : PA_X_S, x_z = T16;
     for (uint32_t it = c.lin; it < o.items; it += NNORM) {
         const uint32_t r = it / ncg, c0 = (it % ncg) * w;
-        for (uint32_t t0 = 0; t0 < w; t0 += 8) {  // this group's x in chunks of 8 tiles
+        for (uint32_t t0 = 0; t0 < w; t0 += 8) {
             const uint32_t n = w - t0 < 8 ? w - t0 : 8;
             cb_reserve_back(P_X32, n);
             const uint32_t ax = get_write_ptr(P_X32);
             for (uint32_t t = 0; t < n; ++t) {
-                rdp(x_a, x_z, r * nk + c0 + t0 + t, ax + t * T32);
+                rdp(x_a, x_z, r * nk + c0 + t0 + t, ax + t * T16);
             }
             noc_async_read_barrier();
             cb_push_back(P_X32, n);
@@ -291,12 +296,10 @@ PE_OS void attn_read(const Op& o, const Core& c, const Lay& L, uint32_t A, uint3
     const bool v = o.what == W_VATTN;
     const uint32_t dh = v ? V_DH : S_DH, nk = v ? PTV : S_NK;
     const uint32_t qn = v ? 2 * V_DH : 3 * S_DH;
-    cb_point(P_Q, A + L.q, qn, T16);
+    cb_point(P_IN08, A + L.q, qn, T8);
+    cb_point(P_KV8, A + L.kv, 2 * nk * dh, T8);
     if (v) {
-        cb_point(P_KV8, A + L.kv, 2 * PTV * V_DH, T8);
         cb_point(P_MSK, A + L.msk, PTV, T16);
-    } else {
-        cb_point(P_KV16, A + L.kv, 2 * S_NK * S_DH, T16);
     }
     read_consts(A, L);
     if (v) {
@@ -318,41 +321,36 @@ PE_OS void attn_read(const Op& o, const Core& c, const Lay& L, uint32_t A, uint3
         cb_push_back(P_KV8, 2 * PTV * V_DH);
     }
     for (uint32_t it = c.lin; it < o.items; it += NCORES) {
-        cb_reserve_back(P_Q, qn);
-        const uint32_t kvcb = P_KV16;
+        cb_reserve_back(P_IN08, qn);
         if (!v) {
-            cb_reserve_back(kvcb, 2 * nk * dh);
+            cb_reserve_back(P_KV8, 2 * nk * dh);
         }
-        const uint32_t aq = get_write_ptr(P_Q), akv = get_write_ptr(kvcb);
+        const uint32_t aq = get_write_ptr(P_IN08), akv = get_write_ptr(P_KV8);
         if (v) {
             const uint32_t r = it / 4, hp = it % 4;
-            const uint32_t q_a = PA_Q_V, q_z = T16;
+            const uint32_t q_a = PA_Q_V, q_z = T8;
             for (uint32_t hh = 0; hh < 2; ++hh) {
                 const uint32_t h = 2 * hp + hh;
                 for (uint32_t d = 0; d < V_DH; ++d) {
-                    rdp(q_a, q_z, (h * MT + r) * V_DH + d, aq + (hh * V_DH + d) * T16);
+                    rdp(q_a, q_z, (h * MT + r) * V_DH + d, aq + (hh * V_DH + d) * T8);
                 }
             }
-
         } else {
             uint32_t img, h, r0, nr;
             s_attn_item(it, img, h, r0, nr);
-            const uint32_t qkv_a = PA_QKV_S, qkv_z = T16;
+            const uint32_t qkv_a = PA_QKV_S, qkv_z = T8;
             for (uint32_t rr = 0; rr < nr; ++rr) {
                 const uint32_t r = r0 + rr;
                 for (uint32_t d = 0; d < S_DH; ++d) {
-                    rdp(qkv_a, qkv_z, r * S_NQKV + h * S_DH + d, aq + (rr * S_DH + d) * T16);
+                    rdp(qkv_a, qkv_z, r * S_NQKV + h * S_DH + d, aq + (rr * S_DH + d) * T8);
                 }
             }
-            // K / V of the head: the item's 3 group cores (items it - g .. it - g + 2 = cores, one item each) each read
-            // key tiles t = g (mod 3) and write them into the other two (96 items x 96 KB was 9.2 MB of DRAM reads
-            // per op, ~21 us at the DRAM peak; 2026-09-30)
             const uint32_t g = it % 3, base = it - g;
             for (uint32_t t = g; t < S_NK; t += 3) {
                 const uint32_t r = img * S_IMG + t;
                 for (uint32_t d = 0; d < S_DH; ++d) {
-                    rdp(qkv_a, qkv_z, r * S_NQKV + S_DCTX + h * S_DH + d, akv + (t * S_DH + d) * T16);
-                    rdp(qkv_a, qkv_z, r * S_NQKV + 2 * S_DCTX + h * S_DH + d, akv + ((S_NK + t) * S_DH + d) * T16);
+                    rdp(qkv_a, qkv_z, r * S_NQKV + S_DCTX + h * S_DH + d, akv + (t * S_DH + d) * T8);
+                    rdp(qkv_a, qkv_z, r * S_NQKV + 2 * S_DCTX + h * S_DH + d, akv + ((S_NK + t) * S_DH + d) * T8);
                 }
             }
             noc_async_read_barrier();
@@ -362,12 +360,12 @@ PE_OS void attn_read(const Op& o, const Core& c, const Lay& L, uint32_t A, uint3
                 }
                 const uint32_t pl = base + pg, px = cra(PA_NOCX0 + pl % NCOL), py = c.nocy[pl / NCOL];
                 for (uint32_t t = g; t < S_NK; t += 3) {
-                    noc_async_write(akv + t * S_DH * T16, get_noc_addr(px, py, akv + t * S_DH * T16), S_DH * T16);
+                    noc_async_write(akv + t * S_DH * T8, get_noc_addr(px, py, akv + t * S_DH * T8), S_DH * T8);
                     noc_async_write(
-                        akv + (S_NK + t) * S_DH * T16, get_noc_addr(px, py, akv + (S_NK + t) * S_DH * T16), S_DH * T16);
+                        akv + (S_NK + t) * S_DH * T8, get_noc_addr(px, py, akv + (S_NK + t) * S_DH * T8), S_DH * T8);
                 }
             }
-            noc_async_write_barrier();  // landed before the counts
+            noc_async_write_barrier();
             for (uint32_t pg = 0; pg < 3; ++pg) {
                 if (pg != g) {
                     const uint32_t pl = base + pg;
@@ -378,9 +376,9 @@ PE_OS void attn_read(const Op& o, const Core& c, const Lay& L, uint32_t A, uint3
             PWAIT_GE(PS_KVX, st.kvx, "PKVX");
         }
         noc_async_read_barrier();
-        cb_push_back(P_Q, qn);
+        cb_push_back(P_IN08, qn);
         if (!v) {
-            cb_push_back(kvcb, 2 * nk * dh);
+            cb_push_back(P_KV8, 2 * nk * dh);
         }
     }
 }

@@ -33,6 +33,8 @@ class _EpisodeResult:
     steps: int
     n_policy_calls: int
     call_latencies_ms: List[float]
+    e2e_latencies_ms: List[float]
+    vae_latencies_ms: List[float]
     video_path: Optional[str] = None
     poster_frame: Optional[np.ndarray] = None
 
@@ -100,6 +102,8 @@ def run_libero_streaming_closed_loop_demo(
     suite = benchmark.get_benchmark_dict()[suite_name]()
     results: List[_EpisodeResult] = []
     all_latencies_ms: List[float] = []
+    all_e2e_ms: List[float] = []
+    all_vae_ms: List[float] = []
     showcase_clips: List[List[np.ndarray]] = []
     poster_frames: List[Tuple[str, np.ndarray]] = []
     record_set = set(int(x) for x in record_task_ids)
@@ -131,6 +135,8 @@ def run_libero_streaming_closed_loop_demo(
                 should_record = (int(tid) in record_set) and (ep == 0)
                 rec_frames: List[np.ndarray] = []
                 ep_lats: List[float] = []
+                ep_e2e: List[float] = []
+                ep_vae: List[float] = []
                 success = False
                 step = 0
                 call_idx = 0
@@ -146,7 +152,11 @@ def run_libero_streaming_closed_loop_demo(
                     )
                     if chunk_pred is not None:
                         ep_lats.append(float(chunk_pred.device_ms))
+                        ep_e2e.append(float(chunk_pred.total_ms))
+                        ep_vae.append(float(chunk_pred.vae_ms))
                         all_latencies_ms.append(float(chunk_pred.device_ms))
+                        all_e2e_ms.append(float(chunk_pred.total_ms))
+                        all_vae_ms.append(float(chunk_pred.vae_ms))
                         call_idx += 1
 
                     obs, reward, done, _ = env.step(np.asarray(act[:7], dtype=np.float64))
@@ -187,15 +197,19 @@ def run_libero_streaming_closed_loop_demo(
                     steps=step,
                     n_policy_calls=len(ep_lats),
                     call_latencies_ms=ep_lats,
+                    e2e_latencies_ms=ep_e2e,
+                    vae_latencies_ms=ep_vae,
                     video_path=vid_rel,
                     poster_frame=poster_fr,
                 )
                 results.append(res)
                 ep_med = float(np.median(ep_lats)) if ep_lats else 0.0
+                ep_e2e_med = float(np.median(ep_e2e)) if ep_e2e else 0.0
+                ep_vae_med = float(np.median(ep_vae)) if ep_vae else 0.0
                 print(
                     f"[{suite_name} | {model_slug}] task={tid:2d} ep={ep} "
                     f"success={int(success)} steps={step:3d} chunks={len(ep_lats):2d} "
-                    f"median_ms={ep_med:.1f} | {instruction[:48]}",
+                    f"dev_ms={ep_med:.1f} e2e_ms={ep_e2e_med:.1f} vae_ms={ep_vae_med:.1f} | {instruction[:48]}",
                     flush=True,
                 )
         finally:
@@ -215,6 +229,10 @@ def run_libero_streaming_closed_loop_demo(
     ci_lo, ci_hi = wilson_ci95(n_succ, n_total)
     steady = all_latencies_ms[2:] if len(all_latencies_ms) > 4 else all_latencies_ms
     arr = np.asarray(steady, dtype=np.float64) if steady else np.array([0.0])
+    steady_e2e = all_e2e_ms[2:] if len(all_e2e_ms) > 4 else all_e2e_ms
+    arr_e2e = np.asarray(steady_e2e, dtype=np.float64) if steady_e2e else np.array([0.0])
+    steady_vae = all_vae_ms[2:] if len(all_vae_ms) > 4 else all_vae_ms
+    arr_vae = np.asarray(steady_vae, dtype=np.float64) if steady_vae else np.array([0.0])
 
     manifest: Dict[str, Any] = {
         "model": model_display,
@@ -239,6 +257,13 @@ def run_libero_streaming_closed_loop_demo(
         "infer_ms_mean": round(float(np.mean(arr)), 2),
         "infer_ms_max": round(float(np.max(arr)), 2),
         "amortized_ms_per_action": round(float(np.median(arr)) / 16.0, 2),
+        "e2e_ms_median": round(float(np.median(arr_e2e)), 2),
+        "e2e_ms_p10": round(float(np.percentile(arr_e2e, 10)), 2),
+        "e2e_ms_p90": round(float(np.percentile(arr_e2e, 90)), 2),
+        "e2e_ms_mean": round(float(np.mean(arr_e2e)), 2),
+        "e2e_ms_max": round(float(np.max(arr_e2e)), 2),
+        "amortized_e2e_ms_per_action": round(float(np.median(arr_e2e)) / 16.0, 2),
+        "vae_ms_median": round(float(np.median(arr_vae)), 2),
         "total_eval_wall_s": round(time.perf_counter() - t_wall0, 2),
         "showcase_video": reel_name if showcase_clips else None,
         "poster_image": poster_name if showcase_clips else None,
@@ -252,6 +277,8 @@ def run_libero_streaming_closed_loop_demo(
                 "steps": r.steps,
                 "n_policy_calls": r.n_policy_calls,
                 "median_ms": round(float(np.median(r.call_latencies_ms)), 2) if r.call_latencies_ms else 0.0,
+                "median_e2e_ms": round(float(np.median(r.e2e_latencies_ms)), 2) if r.e2e_latencies_ms else 0.0,
+                "median_vae_ms": round(float(np.median(r.vae_latencies_ms)), 2) if r.vae_latencies_ms else 0.0,
                 "video": r.video_path,
             }
             for r in results
@@ -271,8 +298,8 @@ def run_all(
     demo_video_steps: int = 5,
     demo_action_steps: int = 10,
     push: bool = True,
-    mm_fidelity: int = 2,
-    att_fidelity: int = 2,
+    mm_fidelity: int = 0,
+    att_fidelity: int = 0,
 ) -> Dict[str, Any]:
     out_root = Path(stage_dir)
     demo_work_dir = Path("/tmp/lingbot_va_demo_work_chip2")
@@ -333,9 +360,9 @@ def run_all(
 
         # 2. Full 10-task x 2-episode = 20-episode closed-loop LIBERO-Long (libero_10) MuJoCo demo!
         backend_stamp = (
-            f"Blackhole 4-stage persistent ttnn.generic_op megakernel "
-            f"(LVA_VIDEO_LOOP + LVA_ACTION_LOOP + LVA_VIDEO_COMMIT + LVA_ACTION_COMMIT, "
-            f"4 sealed Metal traces, bfp8 30L Wan2.2-5B DiT, grid={model.grid_x}x{model.grid_y}, "
+            f"Blackhole 5-stage persistent ttnn.generic_op megakernel "
+            f"(LVA_VAE_ENC + LVA_VIDEO_LOOP + LVA_ACTION_LOOP + LVA_VIDEO_COMMIT + LVA_ACTION_COMMIT, "
+            f"5 sealed Metal traces, on-device 3D Wan2.2 VAE + bfp8 30L Wan2.2-5B DiT, grid={model.grid_x}x{model.grid_y}, "
             f"fid={mm_fidelity}/{att_fidelity}, v={demo_video_steps}/a={demo_action_steps}, "
             f"digest={model.kernel_digest})"
         )
@@ -376,12 +403,16 @@ def run_all(
             paper_arxiv="0000.00000",  # replaced cleanly with official Robbyant/lingbot-va link below
             stages_summary=[
                 (
+                    "Stage 0 (`LVA_VAE_ENC`)",
+                    "On-device streaming 3D Causal Wan2.2 VAE Encoder (`F in {1, 12, 16}` frames x 2 cameras 128x128, Row-Aligned TILE_LAYOUT + Associative FPU Shift + 8-bank bfp8 multicast + persistent causal feature cache; `35.3 ms` device / `39.2 ms` E2E for `F=16` vs `1,307 ms` Host CPU, `33.8x` faster, PCC `0.9999`) captured in its own sealed Metal trace.",
+                ),
+                (
                     "Stage 1 (`LVA_VIDEO_LOOP`)",
-                    "30L Wan2.2-5B Video DiT (`H=3072`, `F=14336`, `24` heads x `128`, `MT=8` batched `B=2` CFG = `256` tokens in ONE 4.50 GB bfp8 8-bank weight stream, permanent L1 fp32 residual `CB_XRES`, 2-level 8-reducer LayerNorm/RMSNorm(3072) tree, double-buffered 16-tile K-block multicast, exact `[even|odd]` 3D complex RoPE, online streaming KV FlashAttention up to 80 tiles, exact pad-collapsed 64-slot text cross-attention, Horner GELU-tanh, on-device CFG + FlowMatch Euler loop + clean `t=0` pred-KV pass) in ONE persistent `ttnn.generic_op` Metal trace.",
+                    "30L Wan2.2-5B Video DiT (`H=3072`, `F=14336`, `24` heads x `128`, `MT=8` batched `B=2` CFG = `256` tokens in ONE 4.50 GB bfp8 8-bank weight stream, permanent L1 fp32 residual `CB_XRES`, 16x-compact transposed stat tree, 3-slot 2-Hub Dual-NoC bfp8 K-block multicast, exact `[even|odd]` 3D complex RoPE, 4-row KV multicast bfp8 streaming FlashAttention up to 80 tiles, exact pad-collapsed 64-slot text cross-attention, Horner GELU-tanh, on-device CFG + FlowMatch Euler loop + clean `t=0` pred-KV pass) in ONE persistent `ttnn.generic_op` Metal trace.",
                 ),
                 (
                     "Stage 2 (`LVA_ACTION_LOOP`)",
-                    "30L Wan2.2-5B Action DiT (`MT=1`, `B=1`, `16` action tokens = 4 frames x 4 actions/frame) sharing the EXACT same 4.50 GB bfp8 weight arena & 1.84 GB head-first streaming KV cache, running runtime `N` FlowMatch denoising steps (`1..50`) with `is_first_chunk` conditioning & action channel masking in ONE persistent `ttnn.generic_op` Metal trace.",
+                    "30L Wan2.2-5B Action DiT (`MT=1`, `B=1`, `16` action tokens = 4 frames x 4 actions/frame) sharing the EXACT same 4.50 GB bfp8 weight arena & bfp8 streaming KV cache, 4-way split-K Action SDPA, running runtime `N` FlowMatch denoising steps (`1..50`) with `is_first_chunk` conditioning & action channel masking in ONE persistent `ttnn.generic_op` Metal trace.",
                 ),
                 (
                     "Stages 3 & 4 (`LVA_VIDEO_COMMIT` + `LVA_ACTION_COMMIT`)",
@@ -393,8 +424,8 @@ def run_all(
                 ("num_cameras", "num_cameras", "2 (width-concat 128x128 -> 8x16 latent)", "2"),
                 ("frame_chunk_size / action_per_frame", "compiled geometry", "4 frames x 4 actions/frame = 16 actions/chunk", "4 / 4"),
                 ("max_kv_tiles / txt_kv_slots", "compiled KV ring & collapsed text KV", "80 KV tiles (`attn_window=30`) / 64 text slots", "80 / 64"),
-                ("mm_fidelity", "LVA_MM_FID", "HiFi2 (2) / HiFi3 (3)", str(mm_fidelity)),
-                ("att_fidelity", "LVA_ATT_FID", "HiFi2 (2) / HiFi3 (3)", str(att_fidelity)),
+                ("mm_fidelity", "LVA_MM_FID", "LoFi (0) / HiFi2 (2) / HiFi3 (3)", str(mm_fidelity)),
+                ("att_fidelity", "LVA_ATT_FID", "LoFi (0) / HiFi2 (2) / HiFi3 (3)", str(att_fidelity)),
             ],
             runtime_params=[
                 ("num_video_steps", "CTRL_BUF + MOD_TAB_VID (zero recompile/recapture!)", "1..25", str(demo_video_steps)),
@@ -414,6 +445,7 @@ def run_all(
                 (lva_pkg_dir / "__init__.py", "tt_lerobot/megakernel/lingbot_va/__init__.py"),
                 (lva_pkg_dir / "config.py", "tt_lerobot/megakernel/lingbot_va/config.py"),
                 (lva_pkg_dir / "weights.py", "tt_lerobot/megakernel/lingbot_va/weights.py"),
+                (lva_pkg_dir / "vae_program.py", "tt_lerobot/megakernel/lingbot_va/vae_program.py"),
                 (lva_pkg_dir / "dit_program.py", "tt_lerobot/megakernel/lingbot_va/dit_program.py"),
                 (lva_pkg_dir / "model.py", "tt_lerobot/megakernel/lingbot_va/model.py"),
                 (lva_pkg_dir / "eval_libero_and_publish.py", "tt_lerobot/megakernel/lingbot_va/eval_libero_and_publish.py"),
@@ -486,8 +518,8 @@ def main() -> None:
     parser.add_argument("--video-steps", type=int, default=5)
     parser.add_argument("--action-steps", type=int, default=10)
     parser.add_argument("--no-push", action="store_true")
-    parser.add_argument("--mm-fid", type=int, default=2)
-    parser.add_argument("--att-fid", type=int, default=2)
+    parser.add_argument("--mm-fid", type=int, default=0)
+    parser.add_argument("--att-fid", type=int, default=0)
     args = parser.parse_args()
     summary = run_all(
         weights_repo=args.weights,

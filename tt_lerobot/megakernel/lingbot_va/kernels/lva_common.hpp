@@ -30,7 +30,9 @@ constexpr uint32_t CST_B1 = 6;     // 1.0 in row 8 (all cols)
 constexpr uint32_t CST_E0 = 7;     // 7..12: 1.0 in col k (k=0..5) -> extract t=t_s mod row k
 constexpr uint32_t CST_E6 = 13;    // 13..18: 1.0 in col 6+k (k=0..5) -> extract t=0 mod row 6+k
 constexpr uint32_t CST_EF0 = 19;   // 19..24: col 6+k on rows 0..3, col k on rows 4..31 (Action is_first)
-constexpr uint32_t CST_N = 25;
+constexpr uint32_t CST_ACT_MSK = 25; // cols 0..15 = 0.0, cols 16..31 = -1e4 (Action half-valid KV mask!)
+constexpr uint32_t CST_R0 = 26;      // 26..41: 1.0 in row k (k=0..15, all cols) -> extract compact stat col k
+constexpr uint32_t CST_N = 42;
 
 constexpr FORCE_INLINE uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
 
@@ -85,6 +87,14 @@ FORCE_INLINE uint16_t cb_acked(uint32_t cb) {
     invalidate_l1_cache();
     asm volatile("" ::: "memory");
     return (uint16_t)reg_read((uintptr_t)get_cb_tiles_acked_ptr(cb));
+}
+
+FORCE_INLINE uint32_t cb_free(uint32_t cb) {
+    invalidate_l1_cache();
+    asm volatile("" ::: "memory");
+    const uint16_t received = (uint16_t)get_cb_tiles_received_ptr(cb)[0];
+    const uint16_t acked = (uint16_t)reg_read((uintptr_t)get_cb_tiles_acked_ptr(cb));
+    return (uint16_t)(get_local_cb_interface(cb).fifo_num_pages - (uint16_t)(received - acked));
 }
 
 FORCE_INLINE void wait_cb_acked_delta(uint32_t cb, uint16_t ack0, uint16_t need) {

@@ -47,8 +47,8 @@ constexpr uint32_t CB_XRES = 21;   // fp32 RT: owner residual x[:, n] (UnpackToD
 constexpr uint32_t CB_XS = 22;     // bf16 RT: owner x / x_mid staging (sent to H0)
 constexpr uint32_t CB_H = 23;      // bf16 2*RT: MLP core h [r][2]
 constexpr uint32_t CB_HG = 24;     // bf16 16*RT: row h slice [r][16]; H0: x_new/h_at row 1 (32 tiles)
-constexpr uint32_t CB_DP = 25;     // fp32 4*RT: down partial [n][r]
-constexpr uint32_t CB_RED = 26;    // fp32 8*RT: owner reduce landing [kg][r] (FPU operand)
+constexpr uint32_t CB_DP = 25;     // bf16 4*RT: down partial [n][r]
+constexpr uint32_t CB_RED = 26;    // bf16 8*RT: owner reduce landing [kg][r] (FPU operand)
 constexpr uint32_t CB_CONST = 27;  // bf16 6: ONES, ONES/1024, IDENT, ZERO, M_ROW0, M_ROWS1
 constexpr uint32_t CB_SCR = 28;    // fp32 2: scratch (FPU operand)
 constexpr uint32_t CB_SCR16 = 29;  // bf16 RT: H0 scratch (x_t bf16, r_f)
@@ -65,15 +65,15 @@ constexpr uint32_t CONST_MROWS1 = 5;  // row 0 = 0.0, rows 1..31 = 1.0 (selects 
 constexpr uint32_t N_CONST = 6;
 
 constexpr uint32_t PAGE_TILES = 8;
-constexpr uint32_t W8_PAGES = 16;
-constexpr uint32_t W16_PAGES = 8;
+constexpr uint32_t W8_PAGES = 32;
+constexpr uint32_t W16_PAGES = 2;
 constexpr uint32_t WC_PAGES = 2;
 
 // H0 per-step page counts:
-//   W16 (step-invariant): W_fused_in (4) + W_at2 (128) + W_out' (4) + b_out (1) = 137 pages
-//   WC  (per-step s)    : b_fused_in[s] (4) + side [b_at2, W_state, b_state] x 2 cols (16) = 20 pages
-constexpr uint32_t H0_W16_PAGES = 137;
-constexpr uint32_t H0_WC_PAGES = 20;
+//   W16 (step-invariant): W_fused_in (4) + W_out' (4) + b_out (1) = 9 pages
+//   WC  (per-step s)    : b_fused_in[s] (4) = 4 pages
+constexpr uint32_t H0_W16_PAGES = 9;
+constexpr uint32_t H0_WC_PAGES = 4;
 
 // ---------------------------------------------------------------- sync words (index into CB_SYNC, 16 B apart)
 constexpr uint32_t SYNC_STRIDE = 16;
@@ -105,7 +105,11 @@ constexpr uint32_t S_DBG = 32;
 constexpr uint32_t S_KVM_FLAG = 36;
 constexpr uint32_t S_KVM_RDY = 37;
 constexpr uint32_t S_PRT_FLAG = 38;
-constexpr uint32_t N_SYNC = 40;
+constexpr uint32_t S_HAT_RDY = 39;
+constexpr uint32_t S_HAT_FLAG = 40;
+constexpr uint32_t S_XN_ARR = 41;
+constexpr uint32_t S_CTRL = 44;     // 44..47 (64B, 64B-aligned!): runtime [ngen, dt_bits] broadcast at boot from C_CTRL
+constexpr uint32_t N_SYNC = 48;
 
 // ---------------------------------------------------------------- role bits
 constexpr uint32_t R_PAIR = 1;
@@ -216,6 +220,8 @@ constexpr uint32_t C_W16_ADDR = 39;     // step-invariant shared w16 arena
 constexpr uint32_t C_H0_WC_ADDR = 40;   // H0 per-step [b_fused_in[s], side] arena
 constexpr uint32_t C_STATE = 41;        // state_in [1, 32, 32] bf16 L1 (row 0 = normalized padded state)
 constexpr uint32_t C_MASK_STRIDE = 42;  // column tiles per row tile of 2D exp_mask [1, 1, S, mask_width]
+constexpr uint32_t C_OWNER_SIDE = 43;   // owner_side [1, 1, 32, 96*32] bf16 DRAM: per-owner [W_state, b_state, b_at2]
+constexpr uint32_t C_CTRL = 44;         // ctrl_buf [1, 16] uint32 ROW_MAJOR DRAM: [ngen, dt_bits] (runtime, trace-safe!)
 constexpr uint32_t C_K_ADDR = 70;       // 70..87: per-layer K caches
 constexpr uint32_t C_V_ADDR = 88;       // 88..105: per-layer V caches
 constexpr uint32_t C_DBGOUT = 106;      // debug output: residual x [S, 1024]

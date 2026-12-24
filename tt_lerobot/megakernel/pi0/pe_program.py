@@ -20,7 +20,10 @@ from .program import compute_config, core_range_set, merge_defines, semaphores
 KERNELS = {r: os.path.join(P.KDIR2, f"whole_{r}.cpp") for r in ("ncrisc", "brisc", "trisc")}
 VISION_OPS = (0, P.OP_EMBED)
 PREFIX_OPS = (P.OP_EMBED, P.N_OPS)
-FIDELITY_DEFINES = {"vision": [("PE_MM_FID", "3"), ("PE_ATT_FID", "3")], "prefix": [("PE_ATT_FID", "3")]}
+FIDELITY_DEFINES = {
+    "vision": [("PE_MM_FID", "0"), ("PE_ATT_FID", "0"), ("PE_EXP_APPROX", "1"), ("PE_GELU_SFPLUT", "1")],
+    "prefix": [("PE_VLM_LOFI", "1"), ("PE_ATT_FID", "0"), ("PE_EXP_APPROX", "1"), ("PE_GELU_SFPLUT", "1")],
+}
 CODEGEN_DEFINES = [("PE_NO_EXPERT", "1"), ("PE_ATT_FLAT", "2")]
 KERNEL_SOURCES = sorted(
     [os.path.join(P.KDIR2, f) for f in os.listdir(P.KDIR2) if f.endswith((".cpp", ".hpp"))]
@@ -55,7 +58,7 @@ class PrefixTensors:
 
         self.ws = [arena(H.sig_layer_arena(pp.sig[i], i, ps), ttnn.bfloat8_b) for i in range(len(pp.sig))]
         self.wv = [arena(H.vlm_layer_arena(pp.vlm[i], i, ps), ttnn.bfloat8_b) for i in range(len(pp.vlm))]
-        self.wv16 = [arena(H.vlm_qkv_arena(pp.vlm[i], i, ps), ttnn.bfloat16) for i in range(len(pp.vlm))]
+        self.wv16 = [arena(H.vlm_qkv_arena(pp.vlm[i], i, ps), ttnn.bfloat8_b) for i in range(len(pp.vlm))]
         self.wpatch = arena(H.patch_arena(pp, ps), ttnn.bfloat16)
         self.wproj = arena(H.proj_arena(pp, ps), ttnn.bfloat8_b)
         self.svec = up(H.svec(pp), ttnn.bfloat16)
@@ -72,15 +75,15 @@ class PrefixTensors:
 
         f32, b16, b8 = ttnn.float32, ttnn.bfloat16, ttnn.bfloat8_b
         srows = max(n for _, n in P.vision_groups(ps.img)) * P.S_IMG * 32
-        self.x_s = scratch([srows, 1152], f32)
-        self.xn_s = scratch([srows, 1152], b16)
-        self.qkv_s = scratch([srows, 4608], b16)
-        self.ctx_s = scratch([srows, 1536], b16)
-        self.h_s = scratch([srows, 4352], b16)
-        self.x_v = scratch([rows, 2048], f32)
-        self.xn_v = scratch([rows, 2048], b16)
-        self.q_v = scratch([8 * rows, 256], b16)
-        self.ctx_v = scratch([rows, 2048], b16)
+        self.x_s = scratch([srows, 1152], b16)
+        self.xn_s = scratch([srows, 1152], b8)
+        self.qkv_s = scratch([srows, 4608], b8)
+        self.ctx_s = scratch([srows, 1536], b8)
+        self.h_s = scratch([srows, 4352], b8)
+        self.x_v = scratch([rows, 2048], b16)
+        self.xn_v = scratch([rows, 2048], b8)
+        self.q_v = scratch([8 * rows, 256], b8)
+        self.ctx_v = scratch([rows, 2048], b8)
         self.h_v = scratch([rows, 16384], b8)
         self.diag = ttnn.from_torch(
             torch.zeros(P.NCORES, 16, dtype=torch.int32),
@@ -90,8 +93,8 @@ class PrefixTensors:
             memory_config=dram,
         )
         self.embed = embed
-        # Fixed-address per-request input buffers
-        self.im2col = scratch([ps.s_m * 32, P.S_KP * 32], b16)
+        # Fixed-address per-request input buffers (zero-initialized so warmup/benchmark never poisons unused KV rows)
+        self.im2col = ttnn.zeros([ps.s_m * 32, P.S_KP * 32], dtype=b16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=dram)
         self.tokens = ttnn.from_torch(
             torch.zeros(1, ps.ntok, dtype=torch.int32),
             dtype=ttnn.uint32,
@@ -233,7 +236,7 @@ class PrefixEngineProgram:
         ):
             c[i] = addr(ten)
         r0 = self.group[0] * P.S_IMG
-        for i, width, page in ((P.PA_IM2COL, P.S_KP, 2048), (P.PA_X_V, P.V_D, 4096)):
+        for i, width, page in ((P.PA_IM2COL, P.S_KP, 2048), (P.PA_X_V, P.V_D, 2048)):
             assert (r0 * width) % P.N_BANKS == 0
             c[i] += (r0 * width // P.N_BANKS) * page
         for i, ten in enumerate(t.rope):

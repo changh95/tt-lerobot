@@ -263,7 +263,11 @@ def op_pages(o: P.Op, w: torch.Tensor, ncol: int = P.NCOL) -> List[torch.Tensor]
     for x in range(ncol):
         p0, npr = P.mm_pair0(o, x, ncol), P.mm_pairs(o, x, ncol)
         cols = [(P.pair_col(o, p, 0), P.pair_col(o, p, 1)) for p in range(p0, p0 + npr)]
-        order = [(c, q) for c in cols for q in range(nq)] if o.mode == P.MM_R else [(c, q) for q in range(nq) for c in cols]
+        if o.mode == P.MM_R:
+            order = [(c, q) for c in cols for q in range(nq)]
+        else:
+            grp = P.mm_s_grp(o.rpb)
+            order = [(c, q0 + dq) for q0 in range(0, nq, grp) for c in cols for dq in range(grp)]
         for (c0, c1), q in order:
             ks = slice(q * pc, (q + 1) * pc)
             pg = torch.stack([wt[ks, c0], wt[ks, c1]], dim=1)

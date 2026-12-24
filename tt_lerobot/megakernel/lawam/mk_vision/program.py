@@ -19,20 +19,21 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 
+from tt_lerobot.megakernel.common import upload_bank_striped_arena
+
 from . import arena as A
 from . import geometry as G
 
 KERNELS = {r: os.path.join(G.KDIR, f"mv_{r}.cpp") for r in ("ncrisc", "brisc", "trisc")}
 
 #: opt-in precision presets (``VLA_JEPA_MV_PRESET``, '+'-separated; MK_LOG.md section 3.4): ``exp21`` = the 15-instruction
-#: bf16-accurate exp_21f in the softmax, ``hifi3`` / ``hifi2`` = matmul fidelity. The default ("") is HiFi4 + the
-#: precise fp32 exp (the ttnn baseline's choice).
-PRESETS = {"exp21": {"defines": [("MV_EXP21", "1")]}, "hifi3": {"fidelity": "HiFi3"}, "hifi2": {"fidelity": "HiFi2"}}
+#: bf16-accurate exp_21f in the softmax, ``hifi3`` / ``hifi2`` = matmul fidelity.
+PRESETS = {"exp21": {"defines": [("MV_EXP21", "1")]}, "hifi3": {"fidelity": "HiFi3"}, "hifi2": {"fidelity": "HiFi2"}, "hifi4": {"fidelity": "HiFi4"}}
 
 
 def preset_options(preset: Optional[str] = None) -> Dict:
-    preset = os.environ.get("VLA_JEPA_MV_PRESET", "") if preset is None else preset
-    out = {"defines": [], "fidelity": "HiFi4", "preset": preset}
+    preset = os.environ.get("VLA_JEPA_MV_PRESET", "hifi2") if preset is None else preset
+    out = {"defines": [], "fidelity": "HiFi2", "preset": preset}
     for p in [x for x in preset.replace(",", "+").split("+") if x]:
         if p not in PRESETS:
             raise ValueError(f"VISION preset {p!r}: one of {sorted(PRESETS)}")
@@ -128,8 +129,6 @@ class VisionMK:
             if self._noc[(0, y)][1] >= self._noc[(0, y + 1)][1]:
                 raise RuntimeError("logical y order differs from NoC y order")
         dram = ttnn.DRAM_MEMORY_CONFIG
-        up_rm = lambda t: ttnn.from_torch(t.reshape(1, 1, *t.shape), dtype=ttnn.bfloat16,  # noqa: E731
-                                          layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dram)
         geo = self.geo
         tp = [0.0, 0.0]
 
@@ -137,7 +136,7 @@ class VisionMK:
             ta = time.perf_counter()
             t = fn(*args)
             tb = time.perf_counter()
-            d = up_rm(t)
+            d = upload_bank_striped_arena(device, t, dtype=ttnn.bfloat8_b)
             tp[0] += tb - ta
             tp[1] += time.perf_counter() - tb
             return d
@@ -152,8 +151,8 @@ class VisionMK:
         self.consts1 = tile(A.untilize(A.const_tiles(1)).reshape(1, 1, -1, 32).float(), ttnn.bfloat16)
         self.posb = tile(w["posb"].reshape(1, 1, 512, 1024).float(), ttnn.float32)
         self.rope = tile(w["rope"].reshape(1, 1, 256, 128).float(), ttnn.float32)
-        # q / k / v staging: page (parity, head unit, row tile) = its 2 tiles (4 KB), both block parities
-        self.stage = ttnn.from_torch(torch.zeros(1, 1, 2 * G.NHU * G.MT, G.HD_T * 1024, dtype=torch.bfloat16),
+        # q / k / v staging: odd stride MT+1 (=17) breaks 32-way DRAM 8-bank collisions!
+        self.stage = ttnn.from_torch(torch.zeros(1, 1, 2 * G.NHU * (G.MT + 1), G.HD_T * 1024, dtype=torch.bfloat16),
                                      dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device,
                                      memory_config=dram)
         self.mstage = tile(torch.zeros(1, 1, 128, 4096), ttnn.bfloat16)
@@ -162,7 +161,7 @@ class VisionMK:
         self.prof = ttnn.from_torch(torch.zeros(1, 1, n, G.PROF_WORDS, dtype=torch.int32), dtype=ttnn.uint32,
                                     layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dram)
         self.arena_bytes = (geo.pages_total("patch") + G.N_BLOCKS * geo.pages_total("block")
-                            + G.N_MRG * geo.pages_total("mrg")) * G.PAGE_TILES * G.T16
+                            + G.N_MRG * geo.pages_total("mrg")) * G.PAGE_TILES * G.T8
         if timings is not None:
             timings["mk_vision_pack_upload_s"] = t1 - t0
             timings["mk_vision_pack_s"], timings["mk_vision_upload_s"] = tp
@@ -216,7 +215,7 @@ class VisionMK:
         slots = self.slots if cams == 2 else self.slots1
         gx, gy = self.grid
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
-        fmt = {"bf16": ttnn.bfloat16, "fp32": ttnn.float32, "raw": ttnn.bfloat16}
+        fmt = {"bfp8": ttnn.bfloat8_b, "bf16": ttnn.bfloat16, "fp32": ttnn.float32, "raw": ttnn.bfloat16}
         cbs = []
         modes = [ttnn.UnpackToDestMode.Default] * 64
         for cb in G.cb_table(slots, cams):

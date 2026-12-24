@@ -1,4 +1,4 @@
-"""Stage 1 (``SMOL_VISION``) host driver: weight arenas, DRAM scratch, & persistent ``ttnn.generic_op``."""
+"""Stage 1 (``SMOL_VISION``) host driver: bfp8 weight arenas, 2-cam batched DRAM scratch, & persistent ``ttnn.generic_op``."""
 
 from __future__ import annotations
 
@@ -20,19 +20,27 @@ KDIR = Path(__file__).resolve().parent / "kernels"
 SV_KERNELS = {r: str(KDIR / f"sv_{r}.cpp") for r in ("ncrisc", "brisc", "trisc")}
 
 # Must match sv_defs.hpp
-CB_IN0, CB_W8, CB_W16, CB_S16, CB_S32, CB_PART = 0, 1, 2, 3, 4, 5
+CB_IN0, CB_W8, CB_W16, CB_S16, CB_S32, CB_IN08 = 0, 1, 2, 3, 4, 5
 CB_O16, CB_O32, CB_X32, CB_SCR, CB_R = 6, 7, 8, 9, 10
 CB_Q, CB_KV, CB_SS, CB_M, CB_OP, CB_PM, CB_PL, CB_D = 11, 12, 13, 14, 15, 16, 17, 18
-CB_CONST, CB_SYNC, CB_OPD, CB_ARENA = 19, 20, 21, 22
+CB_CONST, CB_SYNC, CB_OPD, CB_ARENA, CB_O8 = 19, 20, 21, 22, 23
 OPD_BYTES = 256
 SYNC_BYTES = 64 * 16
 T8, T16, T32 = 1088, 2048, 4096
-# Exact arena size needed (worst op is W_SFC2 with bfp8: 786432 + 208896 + 32768 + 65536 + 65536 = 1,159,168 B)
-ARENA_BYTES = 1_179_648  # ~1.125 MB, leaves >150 KB L1 headroom
+# Worst op is 2-cam batched W_SFC2 (in0 bfp8 835584 + w 104448 + s16 4096 + s32 65536 + o32 65536 = 1,075,200 B)
+ARENA_BYTES = 1_114_112  # 1.06 MB, leaves >240 KB L1 headroom
 
 
 def _pair_col(p: int, t: int) -> int:
     return 2 * p + t
+
+
+def _triple_col(p: int, t: int) -> int:
+    return 3 * p + t
+
+
+def _single_col(p: int, t: int) -> int:
+    return p
 
 
 def make_constants_tensor(device) -> Any:
@@ -49,7 +57,7 @@ def make_constants_tensor(device) -> Any:
 
 
 class SmolVisionProgram:
-    """Persistent ``SMOL_VISION`` stage (12L SigLIP-768 + 4x4 Pixel-Shuffle + Linear Connector)."""
+    """Persistent ``SMOL_VISION`` stage (batched 12L SigLIP-768 + 4x4 Pixel-Shuffle + Linear Connector)."""
 
     def __init__(
         self,
@@ -65,6 +73,7 @@ class SmolVisionProgram:
         self.grid = (preset.grid_x, preset.grid_y)
         self.ncol = preset.grid_x
         self.ncores = preset.n_cores
+        self.bat_cams = 2 if preset.num_cameras == 2 else 1
         dram = ttnn.DRAM_MEMORY_CONFIG
 
         def up_bf16(name: str, t: torch.Tensor):
@@ -85,21 +94,22 @@ class SmolVisionProgram:
                 ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dtype, ttnn.TILE_LAYOUT, device, dram),
             )
 
-        # Bank-striped arenas: PatchEmbed in bf16, 12L SigLIP + Connector in bfp8 (2x DRAM/NoC BW)
+        # Bank-striped arenas: ct=1 on ALL Vision ops (1 acquire/col, ROW_MOP + k_steps, exact 8-bank alignment!)
         self.wpatch = registry.register(
             "sv/wpatch",
             upload_bank_striped_arena(
                 device,
-                pack_pair_striped_arena([(weights.w_patch, C.S_D // 2, 8, _pair_col)]),
+                pack_pair_striped_arena([(weights.w_patch, C.S_D, 8, _single_col, 1)], dtype=torch.bfloat16),
                 dtype=ttnn.bfloat16,
             ),
         )
+        # Connector: piece=48 -> 384/48 = 8 K-pieces, ct=1 (30 single cols -> 240 pages, exact multiple of 8 banks!)
         self.wconn = registry.register(
             "sv/wconn",
             upload_bank_striped_arena(
                 device,
-                pack_pair_striped_arena([(weights.w_conn, C.V_D // 2, 16, _pair_col)]),
-                dtype=ttnn.bfloat16,
+                pack_pair_striped_arena([(weights.w_conn, C.V_D, 48, _single_col, 1)], dtype=torch.float32),
+                dtype=ttnn.bfloat8_b,
             ),
         )
         self.ws = []
@@ -107,13 +117,14 @@ class SmolVisionProgram:
         for l, lay in enumerate(weights.siglip_layers):
             a = pack_pair_striped_arena(
                 [
-                    (lay.w_qkv, C.S_NQKV // 2, 12, _pair_col),
-                    (lay.w_o, C.S_D // 2, 12, _pair_col),
-                    (lay.w_fc1, C.S_I // 2, 12, _pair_col),
-                    (lay.w_fc2, C.S_D // 2, 16, _pair_col),
-                ]
+                    (lay.w_qkv, C.S_NQKV, 12, _single_col, 1),
+                    (lay.w_o, C.S_D, 12, _single_col, 1),
+                    (lay.w_fc1, C.S_I, 12, _single_col, 1),
+                    (lay.w_fc2, C.S_D, 16, _single_col, 1),
+                ],
+                dtype=torch.float32,
             )
-            self.ws.append(registry.register(f"sv/ws_{l}", upload_bank_striped_arena(device, a, dtype=ttnn.bfloat16)))
+            self.ws.append(registry.register(f"sv/ws_{l}", upload_bank_striped_arena(device, a, dtype=ttnn.bfloat8_b)))
             svec_tiles.append(
                 torch.cat(
                     [
@@ -132,13 +143,16 @@ class SmolVisionProgram:
         self.pos = up_bf16("sv/pos", weights.pos_plus_b_patch)
         self.consts = registry.register("sv/consts", make_constants_tensor(device))
 
-        # DRAM scratch (reused across cameras inside the single persistent launch)
-        self.x_s = scratch("sv/x_s", [C.PATCHES_PER_CAM, 768], ttnn.float32)
-        self.xn_s = scratch("sv/xn_s", [C.PATCHES_PER_CAM, 768], ttnn.bfloat16)
-        self.qkv_s = scratch("sv/qkv_s", [C.PATCHES_PER_CAM, 2304], ttnn.bfloat16)
-        self.ctx_s = scratch("sv/ctx_s", [C.PATCHES_PER_CAM, 768], ttnn.bfloat16)
-        self.h_s = scratch("sv/h_s", [C.PATCHES_PER_CAM, 3072], ttnn.bfloat16)
-        self.shuf_s = scratch("sv/shuf_s", [C.TOKENS_PER_CAM, 12288], ttnn.bfloat16)
+        # DRAM scratch sized for BAT_CAMS cameras batched in ONE pass (H_S in bfp8 for 2x BW + L1 MM_R fit!)
+        patches = self.bat_cams * C.PATCHES_PER_CAM
+        tokens = self.bat_cams * C.TOKENS_PER_CAM
+        self.x_s = scratch("sv/x_s", [patches, 768], ttnn.float32)
+        self.xn_s = scratch("sv/xn_s", [patches, 768], ttnn.bfloat16)
+        self.xn_s8 = scratch("sv/xn_s8", [patches, 768], ttnn.bfloat8_b)
+        self.qkv_s = scratch("sv/qkv_s", [patches, 2304], ttnn.bfloat8_b)
+        self.ctx_s = scratch("sv/ctx_s", [patches, 768], ttnn.bfloat8_b)
+        self.h_s = scratch("sv/h_s", [patches, 3072], ttnn.bfloat8_b)
+        self.shuf_s = scratch("sv/shuf_s", [tokens, 12288], ttnn.bfloat16)
 
         self._noc: Dict[Tuple[int, int], Tuple[int, int]] = {}
         for x in range(self.ncol):
@@ -179,7 +193,7 @@ class SmolVisionProgram:
 
     def _common_args(self, im2col, x_v) -> List[int]:
         addr = lambda t: int(t.buffer_address())
-        c = [
+        return [
             addr(im2col),
             addr(self.x_s),
             addr(self.xn_s),
@@ -195,9 +209,9 @@ class SmolVisionProgram:
             addr(self.wpatch),
             addr(self.wconn),
             *[addr(t) for t in self.ws],
+            addr(self.xn_s8),
             *[self._noc[(x, 0)][0] for x in range(self.ncol)],
         ]
-        return c
 
     def _cb_descriptors(self):
         import ttnn
@@ -217,10 +231,14 @@ class SmolVisionProgram:
             cbd(SYNC_BYTES, CB_SYNC, bf16, SYNC_BYTES),
             cbd(2 * OPD_BYTES, CB_OPD, bf16, OPD_BYTES),
             cbd(T8, CB_W8, bfp8, T8),
+            cbd(T8, CB_IN08, bfp8, T8),
+            cbd(T8, CB_O8, bfp8, T8),
+            cbd(T8, CB_Q, bfp8, T8),
+            cbd(T8, CB_KV, bfp8, T8),
         ]
-        for idx in (CB_IN0, CB_W16, CB_S16, CB_O16, CB_Q, CB_KV, CB_SS, CB_M, CB_OP, CB_PM):
+        for idx in (CB_IN0, CB_W16, CB_S16, CB_O16, CB_SS, CB_M, CB_OP, CB_PM, CB_D):
             cbs.append(cbd(T16, idx, bf16, T16))
-        for idx in (CB_S32, CB_PART, CB_O32, CB_X32, CB_SCR, CB_R, CB_PL, CB_D):
+        for idx in (CB_S32, CB_O32, CB_X32, CB_SCR, CB_R, CB_PL):
             cbs.append(cbd(T32, idx, fp32, T32))
         cbs.append(cbd(ARENA_BYTES, CB_ARENA, bf16, ARENA_BYTES))
         return cbs
@@ -244,7 +262,7 @@ class SmolVisionProgram:
                 rt_empty[x][y] = []
 
         modes = [ttnn.UnpackToDestMode.Default] * 64
-        for idx in (CB_S32, CB_PART, CB_PL):
+        for idx in (CB_S32, CB_PL):
             modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cc = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi2,
@@ -259,6 +277,9 @@ class SmolVisionProgram:
             ("SMOL_MM_FID", str(self.preset.mm_fidelity)),
             ("SMOL_ATT_FID", str(self.preset.att_fidelity)),
         ]
+        import os as _os
+        if _os.environ.get("SMOLVLA_PROFILE") == "1":
+            defines.append(("SMOL_PROFILE", "1"))
         fp = ttnn.KernelDescriptor.SourceType.FILE_PATH
         dm = ttnn.DataMovementConfigDescriptor
         kernels = [
@@ -302,6 +323,7 @@ class SmolVisionProgram:
             x_v,
             self.x_s,
             self.xn_s,
+            self.xn_s8,
             self.qkv_s,
             self.ctx_s,
             self.h_s,

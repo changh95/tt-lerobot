@@ -1,34 +1,35 @@
-"""Stage 1 (``MOLMO_VISION``) host driver: 25L SigLIP-1152 + 2x2 AttnPool + SwiGLU Projector."""
+"""Stage 1 (``MOLMO_VISION``) host driver: 2-Cam Batched 25L SigLIP-1152 + 2x2 AttnPool + SwiGLU Projector."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
 import torch
 
 from tt_lerobot.megakernel.common import (
+    N_DRAM_BANKS,
     PersistentBufferRegistry,
     TILE,
     f32_bits,
     upload_bank_striped_arena,
 )
 from . import config as C
-from .weights import MolmoAct2FoldedWeights, pack_pair_striped_arena, row_bcast_tiles
+from .weights import MolmoAct2FoldedWeights, pack_pair_striped_arena, row_bcast_tiles, w_tiles
 
 KDIR = Path(__file__).resolve().parent / "kernels"
 MV_KERNELS = {r: str(KDIR / f"mv_{r}.cpp") for r in ("ncrisc", "brisc", "trisc")}
 
-# Must match mv_defs.hpp
-CB_IN0, CB_W8, CB_W16, CB_S16, CB_S32, CB_PART = 0, 1, 2, 3, 4, 5
-CB_O16, CB_O32, CB_X32, CB_SCR, CB_R = 6, 7, 8, 9, 10
-CB_Q, CB_KV, CB_SS, CB_M, CB_OP, CB_PM, CB_PL, CB_D = 11, 12, 13, 14, 15, 16, 17, 18
-CB_CONST, CB_SYNC, CB_OPD, CB_ARENA = 19, 20, 21, 22
+# Must match mv_defs.hpp (26 CBs: 0..25)
+CB_IN0, CB_IN08, CB_W8, CB_W16, CB_S16, CB_RES16 = 0, 1, 2, 3, 4, 5
+CB_O16, CB_O8, CB_O32, CB_X16, CB_SCR, CB_R = 6, 7, 8, 9, 10, 11
+CB_Q, CB_Q8, CB_KV, CB_KV8, CB_SS, CB_M, CB_OP, CB_PL, CB_D, CB_D32 = 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
+CB_CONST, CB_SYNC, CB_OPD, CB_ARENA = 22, 23, 24, 25
 OPD_BYTES = 256
 SYNC_BYTES = 64 * 16
 T8, T16, T32 = 1088, 2048, 4096
-# Worst L1 op is W_PKV (~852 KB); 928 KiB leaves >380 KiB headroom inside 1,395,712 B worker L1
-ARENA_BYTES = 950_272
+# Worst L1 op is 2-cam batched W_PKV (~1,116 KB); 1,152 KiB leaves >160 KiB headroom in 1,395,712 B L1!
+ARENA_BYTES = 1_179_648
 
 
 def _pair_col(p: int, t: int) -> int:
@@ -37,6 +38,30 @@ def _pair_col(p: int, t: int) -> int:
 
 def _proj_gu_col(p: int, t: int) -> int:
     return p + C.P_PROJ_I * t  # [w3(304) | w1(304)]
+
+
+def _pack_ct1_striped_arena(
+    ops_spec: Sequence[Tuple[torch.Tensor, int, int]],
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Pack ``ct=1`` matmul ops ``[(w_kn, n_cols, piece)]`` into one 8-bank striped ``[8, T_per_bank, 32, 32]`` arena."""
+    bank_chunks: List[List[torch.Tensor]] = [[] for _ in range(N_DRAM_BANKS)]
+    for w_kn, n_cols, piece in ops_spec:
+        wt = w_tiles(w_kn.to(dtype))  # [Kt, Nt, 32, 32]
+        kt = wt.shape[0]
+        assert kt % piece == 0 and wt.shape[1] == n_cols, (wt.shape, n_cols, piece)
+        nq = kt // piece
+        total_pages = n_cols * nq
+        pages_per_bank = (total_pages + N_DRAM_BANKS - 1) // N_DRAM_BANKS
+        region = torch.zeros(N_DRAM_BANKS, pages_per_bank, piece, TILE, TILE, dtype=dtype)
+        for p in range(n_cols):
+            for q in range(nq):
+                g = p * nq + q
+                region[g % N_DRAM_BANKS, g // N_DRAM_BANKS] = wt[q * piece : (q + 1) * piece, p]
+        for b in range(N_DRAM_BANKS):
+            bank_chunks[b].append(region[b].reshape(-1, TILE, TILE))
+    return torch.stack([torch.cat(bank_chunks[b], dim=0) for b in range(N_DRAM_BANKS)], dim=0)
 
 
 def make_vision_constants_tensor(device) -> Any:
@@ -73,7 +98,7 @@ def make_base_constants_tensor(device) -> Any:
 
 
 class MolmoVisionProgram:
-    """Persistent ``MOLMO_VISION`` stage (25L SigLIP-1152 + 2x2 AttnPool + SwiGLU Projector)."""
+    """Persistent 2-Camera Batched ``MOLMO_VISION`` stage (25L SigLIP-1152 + 2x2 AttnPool + SwiGLU Projector)."""
 
     def __init__(
         self,
@@ -88,6 +113,7 @@ class MolmoVisionProgram:
         self.preset = preset
         self.ncol = preset.grid_x
         self.ncores = preset.n_cores
+        self.bat_cams = 2 if preset.num_cameras == 2 else 1
         dram = ttnn.DRAM_MEMORY_CONFIG
 
         def up_bf16(name: str, t: torch.Tensor):
@@ -108,12 +134,12 @@ class MolmoVisionProgram:
                 ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dtype, layout, device, dram),
             )
 
-        # PatchEmbed, Pool2D, & SwiGLU Projector in bf16 (critical for high-dynamic-range outlier channels!)
+        # PatchEmbed in bf16 (ct=1, 1.4 MB); Pool2D + SwiGLU Projector in bfp8 (2x BW, streamed ONCE for 2 cams!)
         self.wpatch = registry.register(
             "mv/wpatch",
             upload_bank_striped_arena(
                 device,
-                pack_pair_striped_arena([(weights.w_patch, C.S_D // 2, 19, _pair_col)]),
+                _pack_ct1_striped_arena([(weights.w_patch, C.S_D, 19)]),
                 dtype=ttnn.bfloat16,
             ),
         )
@@ -122,15 +148,15 @@ class MolmoVisionProgram:
             upload_bank_striped_arena(
                 device,
                 pack_pair_striped_arena([(weights.w_pq, C.S_DCTX // 2, 12, _pair_col)]),
-                dtype=ttnn.bfloat16,
+                dtype=ttnn.bfloat8_b,
             ),
         )
         self.wpkv = registry.register(
             "mv/wpkv",
             upload_bank_striped_arena(
                 device,
-                pack_pair_striped_arena([(weights.w_pkv, C.S_DCTX, 12, _pair_col)]),
-                dtype=ttnn.bfloat16,
+                _pack_ct1_striped_arena([(weights.w_pkv, 2 * C.S_DCTX, 12)]),
+                dtype=ttnn.bfloat8_b,
             ),
         )
         self.wpo = registry.register(
@@ -138,7 +164,7 @@ class MolmoVisionProgram:
             upload_bank_striped_arena(
                 device,
                 pack_pair_striped_arena([(weights.w_po, C.S_D // 2, 16, _pair_col)]),
-                dtype=ttnn.bfloat16,
+                dtype=ttnn.bfloat8_b,
             ),
         )
         self.wpgu = registry.register(
@@ -146,28 +172,28 @@ class MolmoVisionProgram:
             upload_bank_striped_arena(
                 device,
                 pack_pair_striped_arena([(weights.w_proj_gu, C.P_PROJ_I, 12, _proj_gu_col)]),
-                dtype=ttnn.bfloat16,
+                dtype=ttnn.bfloat8_b,
             ),
         )
         self.wpw2 = registry.register(
             "mv/wpw2",
             upload_bank_striped_arena(
                 device,
-                pack_pair_striped_arena([(weights.w_proj_w2, C.V_D // 2, 16, _pair_col)]),
-                dtype=ttnn.bfloat16,
+                pack_pair_striped_arena([(weights.w_proj_w2, C.V_D // 2, 38, _pair_col)]),  # piece=38 -> MM_R!
+                dtype=ttnn.bfloat8_b,
             ),
         )
 
-        # 25L SigLIP-1152 in bfp8 (2x DRAM/NoC BW)
+        # 25L SigLIP-1152 in bfp8 (ct=1 -> nsub=1 for 2-cam rp=6!)
         self.ws = []
         svec_tiles = []
         for l, lay in enumerate(weights.siglip_layers):
-            a = pack_pair_striped_arena(
+            a = _pack_ct1_striped_arena(
                 [
-                    (lay.w_qkv, C.S_NQKV // 2, 12, _pair_col),
-                    (lay.w_o, C.S_D // 2, 16, _pair_col),
-                    (lay.w_fc1, C.S_I // 2, 12, _pair_col),
-                    (lay.w_fc2, C.S_D // 2, 17, _pair_col),
+                    (lay.w_qkv, C.S_NQKV, 12),
+                    (lay.w_o, C.S_D, 16),
+                    (lay.w_fc1, C.S_I, 12),
+                    (lay.w_fc2, C.S_D, 17),
                 ]
             )
             self.ws.append(registry.register(f"mv/ws_{l}", upload_bank_striped_arena(device, a, dtype=ttnn.bfloat8_b)))
@@ -200,16 +226,16 @@ class MolmoVisionProgram:
         self.consts_vis = registry.register("mv/consts_vis", make_vision_constants_tensor(device))
         self.consts_base = registry.register("mv/consts_base", make_base_constants_tensor(device))
 
-        # DRAM scratch (reused across cameras inside ONE persistent launch)
-        v_rows = C.S_M * TILE  # 768
-        p_rows = C.P_M * TILE  # 224
-        pool_rows = C.P_POOL_MT * TILE  # 896
-        self.x_s = scratch("mv/x_s", [v_rows, C.S_HIDDEN], ttnn.float32)
-        self.x_l18 = scratch("mv/x_l18", [v_rows, C.S_HIDDEN], ttnn.float32)
-        self.xn_s = scratch("mv/xn_s", [v_rows, C.S_HIDDEN], ttnn.bfloat16)
-        self.qkv_s = scratch("mv/qkv_s", [v_rows, C.S_NQKV * TILE], ttnn.bfloat16)
-        self.ctx_s = scratch("mv/ctx_s", [v_rows, C.S_DCTX * TILE], ttnn.bfloat16)
-        self.h_s = scratch("mv/h_s", [v_rows, C.S_I_PAD], ttnn.bfloat16)
+        # DRAM scratch sized for BAT_CAMS (2 cams batched in ONE pass -> 185 ops!)
+        v_rows = self.bat_cams * C.S_M * TILE
+        p_rows = self.bat_cams * C.P_M * TILE
+        pool_rows = self.bat_cams * C.P_POOL_MT * TILE
+        self.x_s = scratch("mv/x_s", [v_rows, C.S_HIDDEN], ttnn.bfloat16)
+        self.x_l18 = scratch("mv/x_l18", [v_rows, C.S_HIDDEN], ttnn.bfloat16)
+        self.xn_s = scratch("mv/xn_s", [v_rows, C.S_HIDDEN], ttnn.bfloat8_b)
+        self.qkv_s = scratch("mv/qkv_s", [v_rows, C.S_NQKV * TILE], ttnn.bfloat8_b)
+        self.ctx_s = scratch("mv/ctx_s", [v_rows, C.S_DCTX * TILE], ttnn.bfloat8_b)
+        self.h_s = scratch("mv/h_s", [v_rows, C.S_I_PAD], ttnn.bfloat8_b)
         self.x_pool = scratch("mv/x_pool", [pool_rows, C.P_IN_D * TILE], ttnn.bfloat16)
         self.q_in = scratch("mv/q_in", [p_rows, C.P_IN_D * TILE], ttnn.bfloat16)
         self.p_q = scratch("mv/p_q", [p_rows, C.S_DCTX * TILE], ttnn.bfloat16)
@@ -236,10 +262,8 @@ class MolmoVisionProgram:
         return [min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])]
 
     def _core_args(self, x: int, y: int) -> List[int]:
-        wf = self._noc[(x, 8)]
-        ifxy = self._noc[(y, 9)] if y < 8 else (0, 0)
+        wf = self._noc[(x, 9)]  # WF_Y = 9
         hub = self._noc[(self.ncol - 1, 9)]
-        rowy = self._noc[(0, x)][1] if (y == 9 and x < 8) else 0
         g = self._rect((0, 0), (self.ncol - 1, 9))
         return [
             x,
@@ -247,12 +271,9 @@ class MolmoVisionProgram:
             y * self.ncol + x,
             wf[0],
             wf[1],
-            ifxy[0],
-            ifxy[1],
             hub[0],
             hub[1],
             self._noc[(x, 0)][0],
-            rowy,
             self._noc[(0, 0)][0],
             self._noc[(self.ncol - 1, 0)][0],
             g[0],
@@ -314,11 +335,12 @@ class MolmoVisionProgram:
             cbd(4 * T16, CB_CONST, bf16, T16),
             cbd(SYNC_BYTES, CB_SYNC, bf16, SYNC_BYTES),
             cbd(2 * OPD_BYTES, CB_OPD, bf16, OPD_BYTES),
-            cbd(T8, CB_W8, bfp8, T8),
         ]
-        for idx in (CB_IN0, CB_W16, CB_S16, CB_O16, CB_Q, CB_KV, CB_SS, CB_M, CB_OP, CB_PM):
+        for idx in (CB_IN08, CB_W8, CB_O8, CB_Q8, CB_KV8):
+            cbs.append(cbd(T8, idx, bfp8, T8))
+        for idx in (CB_IN0, CB_W16, CB_S16, CB_RES16, CB_O16, CB_X16, CB_Q, CB_KV, CB_SS, CB_M, CB_OP, CB_D):
             cbs.append(cbd(T16, idx, bf16, T16))
-        for idx in (CB_S32, CB_PART, CB_O32, CB_X32, CB_SCR, CB_R, CB_PL, CB_D):
+        for idx in (CB_O32, CB_SCR, CB_R, CB_PL, CB_D32):
             cbs.append(cbd(T32, idx, fp32, T32))
         cbs.append(cbd(ARENA_BYTES, CB_ARENA, bf16, ARENA_BYTES))
         return cbs
@@ -344,8 +366,7 @@ class MolmoVisionProgram:
                 rt_empty[x][y] = []
 
         modes = [ttnn.UnpackToDestMode.Default] * 64
-        for idx in (CB_S32, CB_PART, CB_PL):
-            modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        modes[CB_PL] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cc = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi2,
             fp32_dest_acc_en=True,

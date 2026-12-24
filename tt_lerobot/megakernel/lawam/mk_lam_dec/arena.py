@@ -189,7 +189,20 @@ def _pad(parts: List[torch.Tensor], tiles: int) -> torch.Tensor:
 
 
 def arena(streams: Sequence[torch.Tensor]) -> torch.Tensor:
-    return tilize(torch.cat(list(streams))).reshape(-1, G.PAGE_TILES * 1024).contiguous()
+    """Return ``[8, T_bank, 32, 32]`` page-striped across all 8 DRAM banks (page ``p`` -> bank ``p & 7``, offset ``p >> 3``)."""
+    tiles = torch.cat(list(streams), dim=0)
+    n_pages = tiles.shape[0] // G.PAGE_TILES
+    assert tiles.shape[0] == n_pages * G.PAGE_TILES
+    pb = -(-n_pages // 8)
+    pad_pages = pb * 8 - n_pages
+    if pad_pages:
+        tiles = torch.cat([tiles, torch.zeros(pad_pages * G.PAGE_TILES, TILE, TILE, dtype=tiles.dtype)], dim=0)
+    return (
+        tiles.reshape(pb, 8, G.PAGE_TILES, TILE, TILE)
+        .permute(1, 0, 2, 3, 4)
+        .contiguous()
+        .reshape(8, pb * G.PAGE_TILES, TILE, TILE)
+    )
 
 
 def proj_in_arena(w: Dict, g: G.Geometry) -> torch.Tensor:
@@ -202,16 +215,23 @@ def proj_out_arena(w: Dict, g: G.Geometry) -> torch.Tensor:
     return arena([_pad([t[:, c.y0:c.y0 + c.ny]], c.proj_out_tiles) for c in g.cols])
 
 
-def block_arena(b: Dict, g: G.Geometry) -> torch.Tensor:
+def mod_arena(b: Dict, g: G.Geometry) -> torch.Tensor:
     mods = [_tg(mw, mx) for mw, mx in b["mods"]]
+    streams = []
+    for col in g.cols:
+        for p in range(6):
+            streams.append(_pad([mods[p][:, col.n0:col.n0 + col.nx]], col.mod_tiles))
+    return arena(streams)
+
+
+def block_arena(b: Dict, g: G.Geometry) -> torch.Tensor:
     q = _tg(b["qkv"], b["qkv_x"])
     pr = _tg(b["proj"], b["proj_x"])
     f1 = _tg(b["fc1"], b["fc1_x"])
     f2 = _tg(b["fc2"], b["fc2_x"])
     streams = []
     for col in g.cols:
-        parts = [mods[m][:, col.n0:col.n0 + col.nx] for m in range(6)]
-        parts += [q[:, u * G.HD_T:(u + 1) * G.HD_T] for u in range(col.h0, col.h0 + col.nh)]
+        parts = [q[:, u * G.HD_T:(u + 1) * G.HD_T] for u in range(col.h0, col.h0 + col.nh)]
         parts.append(pr[:, col.n0:col.n0 + col.nx])
         for fb in range(col.f0, col.f0 + col.nf, G.FB):
             parts.append(f1[:, fb:min(fb + G.FB, col.f0 + col.nf)])

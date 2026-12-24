@@ -141,8 +141,8 @@ def make_preset(
     action_row_bucket: int = 64,
     grid_x: int = 11,
     grid_y: int = 10,
-    mm_fidelity: int = 3,
-    att_fidelity: int = 3,
+    mm_fidelity: int = 2,
+    att_fidelity: int = 2,
 ) -> Evo1CompiledPreset:
     if num_cameras not in (1, 2, 3):
         raise ValueError(f"num_cameras={num_cameras} unsupported (expected 1..3)")
@@ -173,6 +173,64 @@ class Evo1RuntimeRequest(RuntimeRequest):
     prompt_bucket: int = 64
     seed: Optional[int] = None
     chunk_size: int = CHUNK_SIZE
+
+
+_IMAGENET_MEAN_T = torch.tensor(IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1)
+_IMAGENET_STD_T = torch.tensor(IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1)
+
+
+def _to_chw_u8(img_rgb_u8_or_f32: np.ndarray | torch.Tensor) -> torch.Tensor:
+    if isinstance(img_rgb_u8_or_f32, np.ndarray):
+        arr = img_rgb_u8_or_f32
+        if arr.ndim == 3 and arr.shape[-1] == 3:
+            t = torch.from_numpy(np.ascontiguousarray(arr)).permute(2, 0, 1)
+        elif arr.ndim == 3 and arr.shape[0] == 3:
+            t = torch.from_numpy(np.ascontiguousarray(arr))
+        else:
+            raise ValueError(f"Unexpected image shape {arr.shape}")
+    else:
+        t = img_rgb_u8_or_f32
+        if t.ndim == 4:
+            t = t[0]
+        if t.ndim == 3 and t.shape[-1] == 3:
+            t = t.permute(2, 0, 1)
+    if t.dtype == torch.uint8:
+        return t.contiguous()
+    tf = t.to(torch.float32)
+    if float(tf.max()) <= 1.5:
+        return (tf * 255.0).clamp(0, 255).to(torch.uint8).contiguous()
+    return tf.clamp(0, 255).to(torch.uint8).contiguous()
+
+
+def preprocess_images_to_im2col_bf16(
+    images_rgb: Sequence[np.ndarray | torch.Tensor],
+    out_buf: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Batched bit-exact InternVL3 bicubic resize + ImageNet norm + 14x14 im2col -> ``[C*1056, 640]`` bf16."""
+    n_cams = len(images_rgb)
+    chws = [_to_chw_u8(im) for im in images_rgb]
+    same_hw = all(c.shape == chws[0].shape for c in chws)
+    if same_hw:
+        batch = torch.stack(chws, dim=0)
+        resized = tvf.resize(batch, [IMG_SIZE, IMG_SIZE], interpolation=InterpolationMode.BICUBIC, antialias=True)
+    else:
+        resized = torch.stack(
+            [tvf.resize(c, [IMG_SIZE, IMG_SIZE], interpolation=InterpolationMode.BICUBIC, antialias=True) for c in chws],
+            dim=0,
+        )
+    x = resized.to(torch.float32).mul_(1.0 / 255.0).sub_(_IMAGENET_MEAN_T).div_(_IMAGENET_STD_T)
+    patches = (
+        x.unfold(2, PATCH_SIZE, PATCH_SIZE)
+        .unfold(3, PATCH_SIZE, PATCH_SIZE)
+        .permute(0, 2, 3, 1, 4, 5)
+        .reshape(n_cams, PATCHES_PER_CAM, V_PATCH_K_RAW)
+        .to(torch.bfloat16)
+    )
+    if out_buf is None or out_buf.shape != (n_cams * V_M * TILE, V_PATCH_K_PAD):
+        out_buf = torch.zeros(n_cams * V_M * TILE, V_PATCH_K_PAD, dtype=torch.bfloat16)
+    out_view = out_buf.view(n_cams, V_M * TILE, V_PATCH_K_PAD)
+    out_view[:, :PATCHES_PER_CAM, :V_PATCH_K_RAW] = patches
+    return out_buf
 
 
 # ------------------------------------------------------------------ exact preprocessing helpers
@@ -301,6 +359,7 @@ class Evo1Preprocessor:
         self.action_min = action_min.float().clone() if action_min is not None else None
         self.action_max = action_max.float().clone() if action_max is not None else None
         self._prompt_cache: Dict[Tuple[str, int], Dict[str, Any]] = {}
+        self._token_count_cache: Dict[str, int] = {}
 
     def build_prompt_tensors(self, instruction: str, prompt_bucket: int) -> Dict[str, Any]:
         """Tokenize multimodal prompt, compact out absent-view placeholders while preserving exact ``position_ids``.
@@ -387,11 +446,17 @@ class Evo1Preprocessor:
         return out
 
     def count_non_img_tokens(self, instruction: str) -> int:
-        """Fast token count for auto prompt bucket selection."""
+        """Fast cached token count for auto prompt bucket selection."""
+        key = instruction.strip()
+        cached = self._token_count_cache.get(key)
+        if cached is not None:
+            return cached
         img_ctx = IMG_CONTEXT_TOKEN * TOKENS_PER_CAM
         segs = [f"Image-{i + 1}: {IMG_START_TOKEN}{img_ctx}{IMG_END_TOKEN}\n" for i in range(self.max_views)]
-        ids = self.tokenizer("".join(segs) + instruction.strip(), truncation=True, max_length=1024)["input_ids"]
-        return sum(1 for x in ids if x != self.img_context_token_id)
+        ids = self.tokenizer("".join(segs) + key, truncation=True, max_length=1024)["input_ids"]
+        cnt = sum(1 for x in ids if x != self.img_context_token_id)
+        self._token_count_cache[key] = cnt
+        return cnt
 
     def normalize_state(self, state: np.ndarray | torch.Tensor | Sequence[float]) -> torch.Tensor:
         """Zero-pad state to 24D and apply exact LeRobot ``MIN_MAX`` normalization to [-1, 1]."""

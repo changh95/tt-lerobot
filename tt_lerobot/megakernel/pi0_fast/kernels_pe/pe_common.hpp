@@ -49,7 +49,26 @@ constexpr uint32_t KVF_LIN0 = IF_Y * NCOL + KVF_X0;
 constexpr bool KVF_ITEMS = MT * (V_H / 2) > KVF_LIN0;
 
 constexpr uint32_t T16 = 2048, T8 = 1088, T32 = 4096;
+#ifdef PE_VLM_LOFI
+constexpr uint32_t VLM_FID_HI = 0;
+#else
 constexpr uint32_t VLM_FID_HI = 1;
+#endif
+#ifdef PE_VGU_LOFI
+constexpr uint32_t VGU_FID_HI = 0;
+#else
+constexpr uint32_t VGU_FID_HI = VLM_FID_HI;
+#endif
+#ifdef PE_VDOWN_LOFI
+constexpr uint32_t VDOWN_FID_HI = 0;
+#else
+constexpr uint32_t VDOWN_FID_HI = VLM_FID_HI;
+#endif
+#ifdef PE_VO_LOFI
+constexpr uint32_t VO_FID_HI = 0;
+#else
+constexpr uint32_t VO_FID_HI = VLM_FID_HI;
+#endif
 
 #if defined(TRISC_MATH)
 FORCE_INLINE void cb_point(uint32_t, uint32_t, uint32_t, uint32_t) {}
@@ -159,9 +178,9 @@ PE_OS Op describe(uint32_t op) {
         case W_SFC2: mm(MM_R, S_M, S_R, S_I, S_D / 2, S_PIECE_2, E_RES_BIAS, 0, 1); break;
         case W_PROJ: mm(MM_R, S_M, S_R, S_D, V_D / 2, S_PIECE, E_BIAS, 0, 1); break;
         case W_VQKV: mm(MM_R, MT, RV, V_D, V_NQKV / 2, V_PIECE, E_ROPE, 1, VLM_FID_HI); break;
-        case W_VO: mm(MM_R, MT, RV, V_D, V_D / 2, V_PIECE, E_RES, 0, VLM_FID_HI); break;
-        case W_VGU: mm(MM_R, MT, RV, V_D, V_I, V_PIECE, E_GEGLU, 0, VLM_FID_HI); break;
-        case W_VDOWN: mm(MM_S, MT, RV, V_I, V_D / 2, V_PIECE, E_RES, 0, VLM_FID_HI); break;
+        case W_VO: mm(MM_R, MT, RV, V_D, V_D / 2, V_PIECE, E_RES, 0, VO_FID_HI); break;
+        case W_VGU: mm(MM_R, MT, RV, V_D, V_I, V_PIECE, E_GEGLU, 0, VGU_FID_HI); break;
+        case W_VDOWN: mm(MM_S, MT, RV, V_I, V_D / 2, V_PIECE, E_RES, 0, VDOWN_FID_HI); break;
         case W_SLN1:
         case W_SLN2:
         case W_POSTLN:
@@ -172,11 +191,17 @@ PE_OS Op describe(uint32_t op) {
             break;
         case W_VRMS1:
         case W_VRMS2:
-        case W_VFINAL:
             o.kind = K_NORM;
             o.nkind = N_RMS;
             o.nk = V_D;
             o.items = MT * NCG_VLM;
+            break;
+        case W_VFINAL:
+            // Only RMSNorm the SINGLE row tile containing bos_row (4 cores instead of 72..96)!
+            o.kind = K_NORM;
+            o.nkind = N_RMS;
+            o.nk = V_D;
+            o.items = NCG_VLM;
             break;
         case W_SATTN:
             o.kind = K_ATTN;
@@ -211,7 +236,12 @@ FORCE_INLINE uint32_t mm_wtile(const Op& o) { return o.wbf16 ? T16 : T8; }
 FORCE_INLINE uint32_t mm_page_tiles(const Op& o) { return 2 * o.piece; }
 FORCE_INLINE uint32_t mm_page_bytes(const Op& o) { return mm_page_tiles(o) * mm_wtile(o); }
 FORCE_INLINE uint32_t mm_col_pages(const Op& o, uint32_t x) { return mm_pairs(o, x) * mm_nq(o); }
-FORCE_INLINE uint32_t mm_in0_tile(const Op& o) { return o.mode == MM_S ? T8 : T16; }
+FORCE_INLINE bool in0_is_bfp8(uint32_t what) {
+    return what == W_SQKV || what == W_SO || what == W_SFC1 || what == W_SFC2 || what == W_PROJ || what == W_VDOWN;
+}
+FORCE_INLINE uint32_t mm_s_grp(uint32_t rp) { return rp <= 3u ? 4u : 2u; }
+FORCE_INLINE uint32_t mm_in0_slots(uint32_t rp) { return 2u * mm_s_grp(rp); }
+FORCE_INLINE uint32_t mm_in0_tile(const Op& o) { return in0_is_bfp8(o.what) ? T8 : T16; }
 constexpr uint32_t IN0_CHUNK = 16;
 FORCE_INLINE uint32_t mm_in0_pages(const Op& o) { return o.mode == MM_S ? mm_nq(o) : 1; }
 FORCE_INLINE uint32_t mm_in0_page_tiles(const Op& o) { return o.mode == MM_S ? o.rpb * o.piece : o.rpb * o.kt; }
@@ -272,9 +302,12 @@ template <typename O>
 FORCE_INLINE uint32_t out_cb(const O& o, uint32_t p) {
     switch (o.what) {
         case W_SQKV:
-        case W_SFC1: return P_O16;
-        case W_VQKV: return p < 32 ? P_O16 : P_O8;
+        case W_SFC1:
         case W_VGU: return P_O8;
+        case W_PATCH:
+        case W_SO:
+        case W_SFC2: return P_O16;
+        case W_VQKV: return p < 32 ? P_O16 : P_O8;
         default: return P_O32;
     }
 }
@@ -301,7 +334,8 @@ PE_OS Lay layout(const Op& o) {
     };
     if (o.kind == K_MM) {
         const uint32_t rp = o.rpb;
-        y.in0_bytes = o.mode == MM_S ? IN0_SLOTS * mm_in0_page_tiles(o) * T8 : rp * o.kt * T16;
+        const uint32_t in0_tb = in0_is_bfp8(o.what) ? T8 : T16;
+        y.in0_bytes = o.mode == MM_S ? mm_in0_slots(rp) * mm_in0_page_tiles(o) * T8 : rp * o.kt * in0_tb;
         y.in0 = take(y.in0_bytes);
         y.w_slots = W_BUDGET / mm_page_bytes(o);
         if (y.w_slots > 8) {
@@ -309,42 +343,42 @@ PE_OS Lay layout(const Op& o) {
         }
         y.w = take(y.w_slots * mm_page_bytes(o));
         y.s16 = take(S16_PAGES * T16);
-        y.s32 = take(4 * rp * T32);
+        y.s32 = take(4 * rp * (o.what >= W_VRMS1 ? T32 : T16));
         y.o16 = take(4 * rp * T16);
         y.o8 = take(4 * rp * T8);
         y.o32 = take(4 * rp * T32);
         y.part = o.mode == MM_S ? take(((RPB5 && rp > 4) ? 4 : 3) * 2 * rp * T32)
                                 : ((ROW_SUB && o.epi == E_ROPE) ? take(2 * rp * T32) : 0);
-        y.stage_bytes = mm_page_bytes(o) > rp * o.piece * T16 ? mm_page_bytes(o) : rp * o.piece * T16;
+        y.stage_bytes = mm_page_bytes(o) > rp * o.piece * in0_tb ? mm_page_bytes(o) : rp * o.piece * in0_tb;
         if (o.mode == MM_S && mm_in0_page_tiles(o) * T8 > y.stage_bytes) {
             y.stage_bytes = mm_in0_page_tiles(o) * T8;
         }
         y.stage = 0;
     } else if (o.kind == K_NORM) {
-        y.x32 = take(o.nk * T32);
-        y.o16 = take(NORM_O16_PAGES * T16);
+        y.x32 = take(o.nk * (o.what >= W_VRMS1 ? T32 : T16));
+        y.o16 = take(NORM_O16_PAGES * (o.what >= W_VRMS1 ? T16 : T8));
         y.scr = take(2 * T32);
         y.r = take(2 * (o.nkind == N_LN ? NCG_S : NCG_VLM) * P_R_ROUNDS * T32);
         y.o32 = take(2 * T32);
         y.cst = take(PC_N * T16);
     } else if (o.kind == K_ATTN) {
         const bool v = o.what == W_VATTN;
-        y.q = take((v ? 2 * V_DH : 3 * S_DH) * T16);
-        y.kv = v ? take(2 * PTV * V_DH * T8) : take(2 * S_NK * S_DH * T16);
+        const uint32_t ss_n = v ? PTV : 16u;
+        const uint32_t dh = v ? V_DH : S_DH;
+        y.q = take(v ? (2 * V_DH * T16) : (3 * S_DH * T8));
+        y.kv = take(2 * (v ? PTV * V_DH : S_NK * S_DH) * T8);
         y.msk = take((v ? PTV : 1) * T16);
-        y.ss = take(8 * T16);
-        y.m = take(T16);
+        y.ss = take(ss_n * T16);
+        y.m = take((v ? 1u : 2u) * T16);
         y.mf = take(T16);
         y.l = take(T32);
-        const uint32_t np = v ? V_NP : (S_NK + S_CH - 1) / S_CH;
-        const uint32_t dh = v ? V_DH : S_DH;
-        y.op_ = take(2 * np * dh * T16);
-        y.pm = take(2 * np * T16);
-        y.pl = take(2 * np * T32);
-        y.d = take(np * T32);
-        y.o16 = take(2 * dh * T16);
+        y.op_ = take(ss_n * T16);
+        y.pm = take(T16);
+        y.pl = take((v ? 1u : 2u) * T32);
+        y.d = take(T32);
+        y.o16 = take(2 * dh * (v ? T16 : T8));
         y.cst = take(PC_N * T16);
-        y.part = (v && MERGE_SPILL) ? take(8 * T32) : 0;
+        y.part = 0;
     } else if (o.kind == K_EMBED) {
         y.tok = take(NTOK * 4 > 64 ? NTOK * 4 : 64);
         y.rm = take(16 * T16);

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -93,7 +94,6 @@ class PI0FastPolicyRunner:
         if "|" in tok_strs:
             tok_strs = tok_strs[: tok_strs.index("|")]
 
-        # Remove "Action: " prefix occurrences
         pfx = self.action_prefix_tokens
         plen = len(pfx)
         i = 0
@@ -126,17 +126,72 @@ class PI0FastPolicyRunner:
         return torch.from_numpy(actions.astype(np.float32))
 
     def preprocess_images_rgb_uint8(self, rgb_list: Sequence[np.ndarray]) -> List[torch.Tensor]:
-        """Convert ``[H, W, 3]`` uint8 RGB images -> ``[1, 3, 224, 224]`` float32 in ``[-1, 1]`` (exact LeRobot resize_with_pad)."""
+        """Convert ``[H, W, 3]`` uint8 RGB images -> list of ``[1, 3, 224, 224]`` float32 in ``[-1, 1]``."""
+        batched = self.preprocess_images_batch_uint8(rgb_list)
+        return [batched[i : i + 1] for i in range(batched.shape[0])]
+
+    def preprocess_images_batch_uint8(self, rgb_list: Sequence[np.ndarray]) -> torch.Tensor:
+        """Fast single-pass batched preprocessing: ``N x [H, W, 3]`` uint8 -> ``[N, 3, 224, 224]`` float32 in ``[-1, 1]``."""
         from lerobot.policies.common.vla_utils import resize_with_pad_torch
+
+        if len(rgb_list) > 1 and all(r.shape == rgb_list[0].shape for r in rgb_list):
+            t = torch.from_numpy(np.stack([np.ascontiguousarray(r) for r in rgb_list], axis=0)).float().mul_(1.0 / 255.0)
+            if tuple(t.shape[1:3]) != tuple(self.cfg.image_resolution):
+                t = resize_with_pad_torch(t, *self.cfg.image_resolution)
+            return t.mul_(2.0).sub_(1.0).permute(0, 3, 1, 2).contiguous()
 
         out: List[torch.Tensor] = []
         for rgb in rgb_list:
-            t = torch.from_numpy(np.ascontiguousarray(rgb)).float().unsqueeze(0) / 255.0  # [1, H, W, 3]
+            t = torch.from_numpy(np.ascontiguousarray(rgb)).float().unsqueeze(0).mul_(1.0 / 255.0)
             if tuple(t.shape[1:3]) != tuple(self.cfg.image_resolution):
                 t = resize_with_pad_torch(t, *self.cfg.image_resolution)
-            t = t * 2.0 - 1.0
-            out.append(t.permute(0, 3, 1, 2).contiguous())
-        return out
+            out.append(t.mul_(2.0).sub_(1.0).permute(0, 3, 1, 2).contiguous())
+        return torch.cat(out, dim=0)
+
+    def tokenize_state_and_task(self, state: np.ndarray, instruction: str) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Run LeRobot state normalization + discretization + PaliGemma tokenization WITHOUT redundant image preprocessing."""
+        raw_batch = {
+            "observation.state": torch.from_numpy(np.asarray(state, dtype=np.float32)),
+            "task": str(instruction),
+        }
+        batch = self.preprocessor(raw_batch)
+        return batch["observation.language.tokens"], batch["observation.language.attention_mask"]
+
+    def predict_libero_chunk_with_info(
+        self,
+        obs_dict: Dict[str, Any],
+        *,
+        prompt_bucket: Optional[int] = None,
+        temperature: float = 0.0,
+        max_decoding_steps: Optional[int] = None,
+    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+        """Full end-to-end LIBERO prediction returning ``(unnormalized [H, 7], timing_info_dict)``."""
+        t_e2e0 = time.perf_counter()
+        agent_rgb = obs_dict["agentview_rgb"]
+        wrist_rgb = obs_dict["wrist_rgb"]
+        state = np.asarray(obs_dict["state"], dtype=np.float32)
+        instruction = str(obs_dict["instruction"])
+
+        # Single-pass preprocessing (zero duplicate image conversions!)
+        toks, msks = self.tokenize_state_and_task(state, instruction)
+        imgs = self.preprocess_images_batch_uint8([agent_rgb, wrist_rgb])
+
+        gen_ids, info = self.megakernel.generate_tokens(
+            imgs,
+            toks,
+            msks,
+            max_decoding_steps=self.max_decoding_steps if max_decoding_steps is None else int(max_decoding_steps),
+            temperature=temperature,
+            prompt_bucket=prompt_bucket,
+        )
+        norm_actions = self.detokenize_actions(gen_ids)
+        unnorm = self.postprocessor(norm_actions)
+        if isinstance(unnorm, torch.Tensor):
+            chunk_np = unnorm.detach().cpu().numpy().astype(np.float32)
+        else:
+            chunk_np = np.asarray(unnorm, dtype=np.float32)
+        info["e2e_ms"] = round((time.perf_counter() - t_e2e0) * 1000.0, 3)
+        return chunk_np, info
 
     def predict_libero_chunk(
         self,
@@ -149,36 +204,9 @@ class PI0FastPolicyRunner:
 
         Returns ``(unnormalized_action_chunk [H, 7] float32, device_latency_ms float)``.
         """
-        agent_rgb = obs_dict["agentview_rgb"]
-        wrist_rgb = obs_dict["wrist_rgb"]
-        state = np.asarray(obs_dict["state"], dtype=np.float32)
-        instruction = str(obs_dict["instruction"])
-
-        raw_batch = {
-            "observation.images.image": torch.from_numpy(agent_rgb).permute(2, 0, 1).float() / 255.0,
-            "observation.images.image2": torch.from_numpy(wrist_rgb).permute(2, 0, 1).float() / 255.0,
-            "observation.state": torch.from_numpy(state),
-            "task": instruction,
-        }
-        batch = self.preprocessor(raw_batch)
-        imgs = self.preprocess_images_rgb_uint8([agent_rgb, wrist_rgb])
-        toks = batch["observation.language.tokens"]
-        msks = batch["observation.language.attention_mask"]
-
-        gen_ids, info = self.megakernel.generate_tokens(
-            imgs,
-            toks,
-            msks,
-            max_decoding_steps=self.max_decoding_steps,
-            temperature=temperature,
-            prompt_bucket=prompt_bucket,
+        chunk_np, info = self.predict_libero_chunk_with_info(
+            obs_dict, prompt_bucket=prompt_bucket, temperature=temperature
         )
-        norm_actions = self.detokenize_actions(gen_ids)
-        unnorm = self.postprocessor(norm_actions)
-        if isinstance(unnorm, torch.Tensor):
-            chunk_np = unnorm.detach().cpu().numpy().astype(np.float32)
-        else:
-            chunk_np = np.asarray(unnorm, dtype=np.float32)
         return chunk_np, float(info["device_ms"])
 
     def close(self) -> None:

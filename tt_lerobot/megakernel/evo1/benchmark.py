@@ -125,20 +125,15 @@ def run_benchmark_and_demo(
         stages_summary=[
             (
                 "Stage 1 (`EVO_VISION`, `ttnn.generic_op`)",
-                "24-layer InternViT-300M (`448x448`, 1025 tokens = 1024 patches + CLS, LayerScale folded) "
-                "+ 2x2 pixel-shuffle (`256 x 4096`) + InternVLMultiModalProjector (`4096 -> 896 -> GELU -> 896`).",
+                "2-camera batched 24-layer InternViT-300M (`448x448`, `2x1025` tokens in one pass, unfused `W_VFC2`, 3-row 1-pass `W_VATTN`, `bfp8` intermediates & projector) + double-buffered `2x2` pixel-shuffle (`11.73 ms`).",
             ),
             (
                 "Stage 2 (`EVO_PREFIX`, `ttnn.generic_op`)",
-                "Hybrid Vision+Token embed + 14-layer Qwen2.5-0.5B (`hidden=896`, GQA 7:1, QKV bias, "
-                "dynamic RoPE `theta=1e6`, SwiGLU) + final `language_model.norm` with bit-exact absent-view compaction.",
+                "Hybrid Vision+Token embed + 14-layer Qwen2.5-0.5B (unfused `W_PDOWN`, 1-pass `W_PATTN` with 4-feeder KV multicast, fast branchless SFPI SiLU) (`3.81 ms`).",
             ),
             (
                 "Stage 3 (`EVO_EXPERT`, `ttnn.generic_op`)",
-                "State MLP (`24 -> 1024 -> 896`) + one-time 8-layer bfp8 Cross-Attn K/V precompute + "
-                "runtime `N` Euler steps (`1..32`, zero trace recapture) of ActionEncoder + 8-layer DiT cross-attention "
-                "blocks (`hidden=896`, 8 heads, `head_dim=112 -> 128`, folded LN1/LN2+time/norm_out) + "
-                "`seq_pool_proj` (`44800 -> 896`) + `mlp_head`, all 3 stages captured in one Metal trace per prompt bucket.",
+                "Zero-barrier continuous depth-8 `trid` bank-striped Action Expert (`20.21 ms` @ `N=32`, `6.54 ms` @ `N=10`, `K_POOL` ~395 GB/s): 100% L1-resident fp32 residual `CB_XRES` & 8-layer `bfp8` KV cache, parallel L1 `K_LN`, runtime `N` Euler steps (`1..32`, zero trace recapture), all 3 stages captured in one Metal trace per prompt bucket.",
             ),
         ],
         compiled_params=[

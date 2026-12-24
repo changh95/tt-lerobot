@@ -11,6 +11,7 @@ import os
 import time
 from pathlib import Path
 
+import numpy as np
 import ttnn
 
 from tt_lerobot.megakernel.common import open_megakernel_device
@@ -52,7 +53,10 @@ def main() -> None:
         print(f"[libero_demo] Loaded weights & arenas in {time.perf_counter() - t0:.2f}s", flush=True)
         t1 = time.perf_counter()
         runner.warmup((32, 64, 128, 224))
-        print(f"[libero_demo] Compiled & captured all 4 prompt buckets + FAST_DECODE trace in {time.perf_counter() - t1:.2f}s", flush=True)
+        print(
+            f"[libero_demo] Compiled & captured all 4 prompt buckets + unified VISION+PREFIX+DECODE traces in {time.perf_counter() - t1:.2f}s",
+            flush=True,
+        )
 
         mk = runner.megakernel
         backend_stamp = (
@@ -64,34 +68,16 @@ def main() -> None:
         token_counts = []
         per_tok_ms = []
         prefill_ms = []
+        e2e_ms_list = []
 
         def predict_fn(obs_dict):
-            agent_rgb = obs_dict["agentview_rgb"]
-            wrist_rgb = obs_dict["wrist_rgb"]
-            import numpy as np
-            import torch
-
-            state = np.asarray(obs_dict["state"], dtype=np.float32)
-            instruction = str(obs_dict["instruction"])
-            raw_batch = {
-                "observation.images.image": torch.from_numpy(agent_rgb).permute(2, 0, 1).float() / 255.0,
-                "observation.images.image2": torch.from_numpy(wrist_rgb).permute(2, 0, 1).float() / 255.0,
-                "observation.state": torch.from_numpy(state),
-                "task": instruction,
-            }
-            batch = runner.preprocessor(raw_batch)
-            imgs = runner.preprocess_images_rgb_uint8([agent_rgb, wrist_rgb])
-            toks = batch["observation.language.tokens"]
-            msks = batch["observation.language.attention_mask"]
-            gen_ids, info = mk.generate_tokens(
-                imgs, toks, msks, max_decoding_steps=args.max_decoding_steps, temperature=0.0
+            chunk_np, info = runner.predict_libero_chunk_with_info(
+                obs_dict, max_decoding_steps=args.max_decoding_steps, temperature=0.0
             )
             token_counts.append(int(info["n_tokens"]))
             per_tok_ms.append(float(info["per_token_ms"]))
             prefill_ms.append(float(info["prefill_ms"]))
-            norm_actions = runner.detokenize_actions(gen_ids)
-            unnorm = runner.postprocessor(norm_actions)
-            chunk_np = unnorm.detach().cpu().numpy().astype(np.float32) if hasattr(unnorm, "detach") else np.asarray(unnorm, dtype=np.float32)
+            e2e_ms_list.append(float(info["e2e_ms"]))
             return chunk_np, float(info["device_ms"])
 
         manifest = run_libero_spatial_closed_loop_demo(
@@ -107,19 +93,23 @@ def main() -> None:
             max_steps=args.max_steps,
             record_task_ids=record_ids,
         )
-        import numpy as np
 
+        steady_e2e = e2e_ms_list[2:] if len(e2e_ms_list) > 4 else e2e_ms_list
         manifest["kernel_digest"] = mk.kernel_digest
         manifest["mean_tokens_per_chunk"] = round(float(np.mean(token_counts)), 2) if token_counts else 0.0
         manifest["median_tokens_per_chunk"] = round(float(np.median(token_counts)), 1) if token_counts else 0.0
         manifest["prefill_ms_median"] = round(float(np.median(prefill_ms[2:] if len(prefill_ms) > 4 else prefill_ms)), 2)
         manifest["decode_per_token_ms_median"] = round(float(np.median(per_tok_ms[2:] if len(per_tok_ms) > 4 else per_tok_ms)), 2)
+        manifest["e2e_ms_median"] = round(float(np.median(steady_e2e)), 2) if steady_e2e else 0.0
+        manifest["e2e_ms_p10"] = round(float(np.percentile(steady_e2e, 10)), 2) if steady_e2e else 0.0
+        manifest["e2e_ms_p90"] = round(float(np.percentile(steady_e2e, 90)), 2) if steady_e2e else 0.0
         (Path(args.out_dir) / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
         print(
             f"\n[SUMMARY] LIBERO-Spatial: {manifest['n_success']}/{manifest['n_episodes']} "
             f"({manifest['success_rate_pct']:.1f}%, CI95={manifest['wilson_ci95_pct']}) | "
-            f"median={manifest['infer_ms_median']:.2f}ms (p10={manifest['infer_ms_p10']:.2f}, p90={manifest['infer_ms_p90']:.2f}) | "
+            f"device_ms={manifest['infer_ms_median']:.2f}ms (p10={manifest['infer_ms_p10']:.2f}, p90={manifest['infer_ms_p90']:.2f}) | "
+            f"e2e_ms={manifest['e2e_ms_median']:.2f}ms (p10={manifest['e2e_ms_p10']:.2f}, p90={manifest['e2e_ms_p90']:.2f}) | "
             f"prefill={manifest['prefill_ms_median']:.2f}ms, decode={manifest['decode_per_token_ms_median']:.2f}ms/tok, "
             f"mean_toks={manifest['mean_tokens_per_chunk']:.1f}",
             flush=True,

@@ -20,16 +20,32 @@ using namespace dpx;
 namespace {
 
 constexpr uint32_t C = get_compile_time_arg_val(CT_C);
-constexpr MathFidelity FID = MathFidelity::HiFi4;
+#ifdef DP_FID
+constexpr MathFidelity FID = static_cast<MathFidelity>(DP_FID);
+#else
+constexpr MathFidelity FID = MathFidelity::HiFi2;
+#endif
+constexpr MathFidelity HIFI4 = MathFidelity::HiFi4;
 
+template <MathFidelity F = FID>
 ALWI void mm_init_f(uint32_t in0, uint32_t in1) {
     reconfig_data_format(in1, in0);
-    MATH((llk_math_matmul_init<FID, MM_THROTTLE>(in0, in1, 0)));
+    MATH((llk_math_matmul_init<F, MM_THROTTLE>(in0, in1, 0)));
     UNPACK((llk_unpack_AB_matmul_init(in0, in1, 0)));
 }
+template <MathFidelity F = FID>
 ALWI void mm_f(uint32_t in0, uint32_t in1, uint32_t t0, uint32_t t1, uint32_t dst) {
     UNPACK((llk_unpack_AB_matmul(in0, in1, t0, t1)));
-    MATH((llk_math_matmul<FID, MM_THROTTLE>(dst)));
+    MATH((llk_math_matmul<F, MM_THROTTLE>(dst)));
+}
+ALWI void mm_init_ct2(uint32_t in0, uint32_t in1) {
+    reconfig_data_format(in1, in0);
+    MATH((llk_math_matmul_init<FID, MM_THROTTLE>(in0, in1, 0, 2, 1)));
+    UNPACK((llk_unpack_AB_matmul_init(in0, in1, 0, 2, 1, 1)));
+}
+ALWI void mm_ct2(uint32_t in0, uint32_t in1, uint32_t t0, uint32_t t1, uint32_t dst) {
+    UNPACK((llk_unpack_AB_matmul(in0, in1, t0, t1, 2, 1, 1)));
+    MATH((llk_math_matmul<FID, MM_THROTTLE>(dst, 2, 1)));
 }
 NOINL void load(uint32_t cb, uint32_t tile, uint32_t dst) {
     reconfig_data_format_srca(cb);
@@ -55,16 +71,34 @@ struct WS {
             t = 0;
         }
     }
+    ALWI void done2() {
+        t += 2;
+        if (t == PAGE_TILES) {
+            cb_pop_front(CB_W, PAGE_TILES);
+            t = 0;
+        }
+    }
 };
 WS ws;
 
 NOINL void mmw1(uint32_t in0, uint32_t K, uint32_t nj) {
-    mm_init_f(in0, CB_W);
-    for (uint32_t k = 0; k < K; ++k) {
-        for (uint32_t j = 0; j < nj; ++j) {
-            const uint32_t w = ws.next();
-            mm_f(in0, CB_W, k, w, j);
-            ws.done();
+    if ((nj & 1u) == 0u && (ws.t & 1u) == 0u) {
+        mm_init_ct2(in0, CB_W);
+        for (uint32_t k = 0; k < K; ++k) {
+            for (uint32_t j = 0; j < nj; j += 2) {
+                const uint32_t w = ws.next();
+                mm_ct2(in0, CB_W, k, w, j);
+                ws.done2();
+            }
+        }
+    } else {
+        mm_init_f(in0, CB_W);
+        for (uint32_t k = 0; k < K; ++k) {
+            for (uint32_t j = 0; j < nj; ++j) {
+                const uint32_t w = ws.next();
+                mm_f(in0, CB_W, k, w, j);
+                ws.done();
+            }
         }
     }
     mm_init_f(CB_CONST, CB_W);
@@ -150,9 +184,9 @@ void kernel_main() {
     cb_wait_front(CB_SUM, 2);
     cb_reserve_back(CB_STO, 1);
     tile_regs_acquire();
-    mm_init_f(CB_SUM, CB_CONST);
-    mm_f(CB_SUM, CB_CONST, 0, C_L0, 0);
-    mm_f(CB_SUM, CB_CONST, 1, C_L1, 0);
+    mm_init_f<HIFI4>(CB_SUM, CB_CONST);
+    mm_f<HIFI4>(CB_SUM, CB_CONST, 0, C_L0, 0);
+    mm_f<HIFI4>(CB_SUM, CB_CONST, 1, C_L1, 0);
     tile_regs_commit();
     tile_regs_wait();
     pack_to(0, CB_STO, 0);
@@ -164,9 +198,9 @@ void kernel_main() {
     cb_wait_front(CB_STAT, C_MAX);
     cb_reserve_back(CB_TOT, 1);
     tile_regs_acquire();
-    mm_init_f(CB_STAT, CB_CONST);
+    mm_init_f<HIFI4>(CB_STAT, CB_CONST);
     for (uint32_t c = 0; c < C; ++c) {
-        mm_f(CB_STAT, CB_CONST, c, C_IDENT, 0);
+        mm_f<HIFI4>(CB_STAT, CB_CONST, c, C_IDENT, 0);
     }
     tile_regs_commit();
     tile_regs_wait();
@@ -178,9 +212,9 @@ void kernel_main() {
     cb_wait_front(CB_TOT, 1);
     cb_reserve_back(CB_MU, 2);
     tile_regs_acquire();
-    mm_init_f(CB_TOT, CB_CONST);
-    mm_f(CB_TOT, CB_CONST, 0, C_B0, 0);
-    mm_f(CB_TOT, CB_CONST, 0, C_B1, 1);
+    mm_init_f<HIFI4>(CB_TOT, CB_CONST);
+    mm_f<HIFI4>(CB_TOT, CB_CONST, 0, C_B0, 0);
+    mm_f<HIFI4>(CB_TOT, CB_CONST, 0, C_B1, 1);
     fmul(0, 0, 2);
     fsub(1, 2, 2);
     faddc(2, eps);

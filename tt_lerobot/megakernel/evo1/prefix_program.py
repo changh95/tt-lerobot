@@ -1,4 +1,12 @@
-"""Stage 2 (``EVO_PREFIX``) host driver: shared Qwen2.5-0.5B (14L) weight arenas + per-bucket persistent program."""
+"""Stage 2 (``EVO_PREFIX``) host driver: shared Qwen2.5-0.5B (14L) weight arenas + per-bucket persistent program.
+
+Optimizations:
+  - Fast branchless SFPI SiLU (exp_21f + deg-5 Horner, 1.3e-5 max err) in W_PGU
+  - bfp8 H_V (halves W_PGU DRAM writes & W_PDOWN DRAM reads)
+  - Unfused single-op W_PDOWN (all K=152 bfp8 tiles resident in ONE MM_R op -> eliminates 14 barriers & 14 fp32 RMWs!)
+  - 4-feeder KV multicast in W_PATTN (eliminates 36-46x redundant DRAM KV reads!)
+  - Hoisted reconfig/init & LoFi @ONES/@IDENT across all compute loops
+"""
 
 from __future__ import annotations
 
@@ -25,10 +33,11 @@ CB_IN0, CB_W, CB_S16, CB_S32, CB_O16, CB_O32 = 0, 1, 2, 3, 4, 5
 CB_X32, CB_SCR, CB_R, CB_Q, CB_KV, CB_MSK = 6, 7, 8, 9, 10, 11
 CB_SS, CB_M, CB_PL, CB_OP, CB_PM, CB_D = 12, 13, 14, 15, 16, 17
 CB_CONST, CB_SYNC, CB_OPD, CB_ARENA = 18, 19, 20, 21
+CB_IN08, CB_O8 = 22, 23
 OPD_BYTES = 256
 SYNC_BYTES = 64 * 16
 T8, T16, T32 = 1088, 2048, 4096
-# Worst op is W_PDOWNA (RPB=3, KT=76 -> ~754 KB); 832 KB leaves >450 KB L1 headroom
+# Worst op is unfused W_PDOWN (RPB=3, KT=152 bfp8 -> ~760 KB); 832 KB leaves >450 KB L1 headroom!
 ARENA_BYTES = 851_968
 
 
@@ -74,10 +83,9 @@ class EvoPrefixWeightsOnDevice:
             a = pack_pair_striped_arena(
                 [
                     (lay.w_qkv, C.P_NQKV // 2, 7, _pair_col),
-                    (lay.w_o, C.P_D // 2, 7, _pair_col),
+                    (lay.w_o, C.P_D, 7, None),            # ct=1: 28 cols balanced across 11 cols (3 vs 2)!
                     (lay.w_gu, C.P_I, 7, _gu_col),
-                    (lay.w_down[:2432, :].contiguous(), C.P_D // 2, 19, _pair_col),
-                    (lay.w_down[2432:, :].contiguous(), C.P_D // 2, 19, _pair_col),
+                    (lay.w_down, C.P_D, 19, None),        # ct=1: 28 cols balanced across 11 cols + 2x more w_slots!
                 ]
             )
             self.wp.append(registry.register(f"ep/wp_{l}", upload_bank_striped_arena(device, a, dtype=ttnn.bfloat8_b)))
@@ -112,13 +120,13 @@ class EvoPrefixWeightsOnDevice:
             )
 
         rows = self.max_pt * TILE
-        self.x_v = scratch("ep/x_v", [rows, C.P_HIDDEN], ttnn.float32)
-        self.xn_v = scratch("ep/xn_v", [rows, C.P_HIDDEN], ttnn.bfloat16)
+        self.x_v = scratch("ep/x_v", [rows, C.P_HIDDEN], ttnn.bfloat16)  # bf16 residual (2x faster DRAM + UNPACR!)
+        self.xn_v = scratch("ep/xn_v", [rows, C.P_HIDDEN], ttnn.bfloat8_b)  # bfp8 -> 2x faster UNPACR_B & DRAM!
         self.q_v = scratch("ep/q_v", [C.P_HQ * rows, 64], ttnn.bfloat16)
         self.k_v = scratch("ep/k_v", [rows, 128], ttnn.bfloat16)
         self.v_v = scratch("ep/v_v", [rows, 128], ttnn.bfloat16)
-        self.ctx_v = scratch("ep/ctx_v", [rows, C.P_HIDDEN], ttnn.bfloat16)
-        self.h_v = scratch("ep/h_v", [rows, 4864], ttnn.bfloat16)
+        self.ctx_v = scratch("ep/ctx_v", [rows, C.P_HIDDEN], ttnn.bfloat8_b)  # bfp8 -> 2x faster UNPACR_B & DRAM!
+        self.h_v = scratch("ep/h_v", [rows, 4864], ttnn.bfloat8_b)
 
 
 class EvoPrefixProgram:
@@ -217,10 +225,12 @@ class EvoPrefixProgram:
             cbd(SYNC_BYTES, CB_SYNC, bf16, SYNC_BYTES),
             cbd(2 * OPD_BYTES, CB_OPD, bf16, OPD_BYTES),
             cbd(T8, CB_W, bfp8, T8),
+            cbd(T8, CB_IN08, bfp8, T8),
+            cbd(T8, CB_O8, bfp8, T8),
         ]
-        for idx in (CB_IN0, CB_S16, CB_O16, CB_Q, CB_KV, CB_MSK, CB_SS, CB_M, CB_OP, CB_PM):
+        for idx in (CB_IN0, CB_S16, CB_O16, CB_Q, CB_KV, CB_MSK, CB_SS, CB_M, CB_OP, CB_PM, CB_S32, CB_X32):
             cbs.append(cbd(T16, idx, bf16, T16))
-        for idx in (CB_S32, CB_O32, CB_X32, CB_SCR, CB_R, CB_PL, CB_D):
+        for idx in (CB_O32, CB_SCR, CB_R, CB_PL, CB_D):
             cbs.append(cbd(T32, idx, fp32, T32))
         cbs.append(cbd(ARENA_BYTES, CB_ARENA, bf16, ARENA_BYTES))
         return cbs
@@ -248,7 +258,7 @@ class EvoPrefixProgram:
                 rt_empty[x][y] = []
 
         modes = [ttnn.UnpackToDestMode.Default] * 64
-        for idx in (CB_S32, CB_PL):
+        for idx in (CB_PL,):
             modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cc = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi2,

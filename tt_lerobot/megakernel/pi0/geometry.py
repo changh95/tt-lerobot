@@ -249,8 +249,8 @@ def cb_table(shape: Shape) -> List[CBSpec]:
         CBSpec(CB_XS, "xs", "bf16", rt, b16),
         CBSpec(CB_H, "h", "bf16", 2 * rt, b16),
         CBSpec(CB_HG, "hg", "bf16", 16 * rt, b16),
-        CBSpec(CB_DP, "dp", "fp32", 4 * rt, f32),
-        CBSpec(CB_RED, "red", "fp32", 8 * rt, f32),
+        CBSpec(CB_DP, "dp", "bf16", 4 * rt, b16),
+        CBSpec(CB_RED, "red", "bf16", 8 * rt, b16),
         CBSpec(CB_CONST, "const", "bf16", N_CONST, b16),
         CBSpec(CB_SCR, "scr", "fp32", 2, f32),
         CBSpec(CB_SCR16, "scr16", "bf16", rt, b16),
@@ -268,33 +268,36 @@ def cb_union_bytes(shape: Shape) -> int:
 
 
 def core_streams(role: CoreRole, shape: Shape) -> Dict[str, List[Tuple[str, int]]]:
-    """Per-(step, layer) streams for compute cores (WC unused!), or per-step streams for H0."""
+    """Per-layer streams for compute cores (all bfp8 in w8!), or per-step streams for H0."""
     w8: List[Tuple[str, int]] = []
     w16: List[Tuple[str, int]] = []
     wc: List[Tuple[str, int]] = []
     if role.has(R_H0):
-        # Step-invariant W16: W_fused_in (4) + W_at2 (128) + W_out' (4) + b_out (1) = 137 pages
-        # Per-step WC (separate h0_wc tensor): b_fused_in[s] (4) + side (16) = 20 pages
-        w16 = [("w_fused_in", 4), ("w_at2", 128), ("w_out", 4), ("b_out", 1)]
-        wc = [("b_fused_in", 4), ("side", 16)]
+        # Step-invariant W16: W_fused_in (4) + W_out' (4) + b_out (1) = 9 pages
+        # Per-step WC (separate h0_wc tensor): b_fused_in[s] (4) = 4 pages
+        w16 = [("w_fused_in", 4), ("w_out", 4), ("b_out", 1)]
+        wc = [("b_fused_in", 4)]
         assert sum(p for _, p in w16) == H0_W16_PAGES
         assert sum(p for _, p in wc) == H0_WC_PAGES
         return {"w8": w8, "w16": w16, "wc": wc}
     if role.has(R_PAIR):
         w8.append(("qkv", 8))
+    if role.has(R_OWNER):
+        w8.append(("wo", 8))
     if role.has(R_MLP):
         w8.append(("ug", 16))
-    if role.has(R_OWNER):
-        w16.append(("wo", 8))
-    if role.has(R_MLP):
-        w16.append(("wd", 8))
+        w8.append(("wd", 8))
     return {"w8": w8, "w16": w16, "wc": wc}
 
 
 def pages_per_step(role: CoreRole, shape: Shape) -> Dict[str, int]:
     st = core_streams(role, shape)
-    mult = 1 if role.has(R_H0) else N_LAYERS
-    return {k: mult * sum(p for _, p in v) for k, v in st.items()}
+    if role.has(R_H0):
+        return {k: sum(p for _, p in v) for k, v in st.items()}
+    out = {k: N_LAYERS * sum(p for _, p in v) for k, v in st.items()}
+    if role.has(R_OWNER):
+        out["w8"] += 4  # W_at2[:, owner_n] = 32 K tiles = 4 bfp8 pages once per step at l==0
+    return out
 
 
 @dataclass
@@ -352,9 +355,9 @@ def megakernel_refusal(num_steps: int, horizon: int = 1) -> Optional[str]:
 
 def mcast_rects(shape: Shape) -> Dict[str, Tuple[Tuple[int, int], Tuple[int, int], List[Tuple[int, int]]]]:
     return {
-        "rx": ((0, 0), (9, 7), [H0]),
+        "rx": ((0, 0), (9, 3), [H0]),
         "rm": ((0, 0), (7, 7), [H0]),
-        "ro": ((0, 4), (7, 7), [H1]),
+        "ro": ((0, 4), (7, 7), [H1, H0]),
         "rk": ((0, shape.nu - shape.nu // shape.nch), (7, shape.nu - 1), [KL]),
         "row": ((0, 0), (7, 0), [(0, 0)]),
         "ra": ((0, 0), (GRID[0] - 1, GRID[1] - 1), [H0]),
@@ -368,7 +371,7 @@ def mcast_dest_count(lo, hi, sender) -> int:
 
 
 def x_round_receivers(shape: Shape) -> Tuple[int, int]:
-    return 80, 40 + 32
+    return 40, 40
 
 
 def kernel_mcast_counts(shape: Shape, brisc_src: Optional[str] = None) -> Dict[str, int]:

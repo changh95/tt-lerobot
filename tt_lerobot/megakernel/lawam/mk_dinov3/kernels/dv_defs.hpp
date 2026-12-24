@@ -27,7 +27,8 @@ constexpr uint32_t FB_BLKS = 3;
 constexpr uint32_t PAGE_TILES = 8;
 constexpr uint32_t OUT_CAP = 6;   // >= max(NX_MAX=3, HD_T=2)
 constexpr uint32_t FO_CAP = 3;    // FB
-constexpr uint32_t INF_CAP = 96;  // F_T (covers CB_INF=96, CB_INA=24, CB_PIX=24)
+constexpr uint32_t INF_CAP = 128; // bfp8 [128] = 139,264 B = 4 * lcm(1088, 2048) (>= F_T=96!)
+constexpr uint32_t INA_CAP = 68;  // bf16 [68] = 139,264 B (CB_INA / CB_PIX view of CB_INF!)
 
 // ---------------------------------------------------------------- circular buffers
 constexpr uint32_t CB_W = 0;      // bf16 weight ring
@@ -101,7 +102,12 @@ constexpr uint32_t SRC_KV = 5;    // 5, 6
 constexpr uint32_t W_SRCV = 72;   // 72..79
 constexpr uint32_t N_SRCV = 8;
 constexpr uint32_t W_DBG = 80;    // 80..83
-constexpr uint32_t N_SYNC = 84;
+constexpr uint32_t W_ST_DONE = 84;
+constexpr uint32_t W_IX_DONE = 85;
+constexpr uint32_t W_IA_DONE = 86;
+constexpr uint32_t W_IF_DONE = 87;
+constexpr uint32_t W_SRCU = 88;
+constexpr uint32_t N_SYNC = 92;
 constexpr uint32_t SYNC_BYTES = 1536;
 
 // ---------------------------------------------------------------- roles

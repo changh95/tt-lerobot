@@ -1,7 +1,8 @@
-"""Stage 1 (``G05_VISION``) host driver: weight arenas, DRAM scratch, & persistent ``ttnn.generic_op``."""
+"""Stage 1 (``G05_VISION``) host driver: bfp8 Merger + bfp8 block activations + depth-4 trid + KV exchange."""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -24,6 +25,8 @@ GV_KERNELS = {r: str(KDIR / f"gv_{r}.cpp") for r in ("ncrisc", "brisc", "trisc")
 CB_IN0, CB_W8, CB_W16, CB_S16, CB_S32, CB_O16, CB_O32 = 0, 1, 2, 3, 4, 5, 6
 CB_X32, CB_SCR, CB_R, CB_Q, CB_KV, CB_SS, CB_M, CB_PL = 7, 8, 9, 10, 11, 12, 13, 14
 CB_CONST, CB_SYNC, CB_OPD, CB_ARENA = 15, 16, 17, 18
+CB_IN08, CB_O8, CB_Q8, CB_KV8, CB_BIAS = 19, 20, 21, 22, 23
+V_BIAS_TILES = 23
 OPD_BYTES = 256
 SYNC_BYTES = 64 * 16
 T8, T16, T32 = 1088, 2048, 4096
@@ -34,16 +37,7 @@ def _pair_col(p: int, t: int) -> int:
 
 
 def make_g05_constants_tensor(device) -> Any:
-    """Build 12 constant ``[32, 32]`` bf16 tiles shared across Stages 1, 2, 3.
-
-    Indices match ``g05_common.hpp``:
-      0: ONES, 1: IDENT, 2: ZERO,
-      3..5: S1, S2, S3 (sub-diagonal shifts by 1, 2, 3),
-      6..8: T1, T2, T3 (prev-tile wrap by 1, 2, 3),
-      9: L_ONES (lower-triangular ones r >= c),
-      10: LAST_ROW (col 31 = 1.0 -> LAST_ROW @ X broadcasts row 31),
-      11: UP_NEG (strictly upper triangular r < c = -1e4, else 0.0).
-    """
+    """Build 12 constant ``[32, 32]`` bf16 tiles shared across Stages 1, 2, 3."""
     import ttnn
 
     ones = torch.ones(TILE, TILE, dtype=torch.float32)
@@ -108,12 +102,12 @@ class G05VisionProgram:
                 ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dtype, ttnn.TILE_LAYOUT, device, dram),
             )
 
-        # PatchEmbed & Merger MLP in bf16; 24 Vision Blocks in bfp8 (2x DRAM/NoC BW)
+        # PatchEmbed in bf16; 24 Vision Blocks AND PatchMerger FC1/FC2 in bfp8 (2x DRAM/NoC BW!)
         self.wpatch = registry.register(
             "gv/wpatch",
             upload_bank_striped_arena(
                 device,
-                pack_pair_striped_arena([(weights.w_patch, C.V_D // 2, 16, _pair_col)], dtype=torch.bfloat16),
+                pack_pair_striped_arena([(weights.w_patch, C.V_D // 2, 16, _pair_col)], dtype=torch.bfloat16, ncol=self.ncol),
                 dtype=ttnn.bfloat16,
             ),
         )
@@ -121,21 +115,20 @@ class G05VisionProgram:
             "gv/wmfc1",
             upload_bank_striped_arena(
                 device,
-                pack_pair_striped_arena([(weights.w_mfc1, C.V_I // 2, 16, _pair_col)], dtype=torch.bfloat16),
-                dtype=ttnn.bfloat16,
+                pack_pair_striped_arena([(weights.w_mfc1, C.V_I // 2, 16, _pair_col)], dtype=torch.float32, ncol=self.ncol),
+                dtype=ttnn.bfloat8_b,
             ),
         )
         self.wmfc2 = registry.register(
             "gv/wmfc2",
             upload_bank_striped_arena(
                 device,
-                pack_pair_striped_arena([(weights.w_mfc2, C.V_OUT_D // 2, 16, _pair_col)], dtype=torch.bfloat16),
-                dtype=ttnn.bfloat16,
+                pack_pair_striped_arena([(weights.w_mfc2, C.V_OUT_D // 2, 16, _pair_col)], dtype=torch.float32, ncol=self.ncol),
+                dtype=ttnn.bfloat8_b,
             ),
         )
 
         self.wb = []
-        vvec_tiles = []
         for l, lay in enumerate(weights.vision_layers):
             a = pack_pair_striped_arena(
                 [
@@ -145,21 +138,26 @@ class G05VisionProgram:
                     (lay.w_fc2, C.V_D // 2, 16, _pair_col),
                 ],
                 dtype=torch.float32,
+                ncol=self.ncol,
             )
             self.wb.append(registry.register(f"gv/wb_{l}", upload_bank_striped_arena(device, a, dtype=ttnn.bfloat8_b)))
-            vvec_tiles.append(
-                torch.cat(
-                    [
-                        row_bcast_tiles(lay.b_qkv),
-                        row_bcast_tiles(lay.b_o),
-                        row_bcast_tiles(lay.b_fc1),
-                        row_bcast_tiles(lay.b_fc2),
-                    ],
-                    dim=0,
-                )
-            )
 
-        self.vvec = up_bf16("gv/vvec", torch.cat(vvec_tiles, dim=0).reshape(-1, TILE))
+        # Compact per-column boot-resident biases for ALL 24 vision layers: [ncol * 23 * 32, 32] bf16 (47 KB/core)!
+        # Eliminates 130 MB of redundant DRAM bias reads & 96 blocking barriers across all 24 vision layers!
+        vvec_compact = torch.zeros(self.ncol, V_BIAS_TILES * TILE, TILE, dtype=torch.bfloat16)
+        for col in range(self.ncol):
+            for l, lay in enumerate(weights.vision_layers):
+                for vec, np_tot, base0, stride_l in (
+                    (lay.b_qkv, C.V_NQKV // 2, 0, 10),
+                    (lay.b_o, C.V_D // 2, 256, 4),
+                    (lay.b_fc1, C.V_I // 2, 352, 12),
+                    (lay.b_fc2, C.V_D // 2, 640, 4),
+                ):
+                    np_c = np_tot // self.ncol + (1 if col < np_tot % self.ncol else 0)
+                    p0 = col * (np_tot // self.ncol) + min(col, np_tot % self.ncol)
+                    v = vec.reshape(-1, TILE).to(torch.bfloat16)
+                    vvec_compact[col, base0 + l * stride_l : base0 + l * stride_l + 2 * np_c] = v[2 * p0 : 2 * (p0 + np_c)]
+        self.vvec = up_bf16("gv/vvec", vvec_compact.reshape(-1, TILE))
         self.bmfc1 = up_bf16("gv/bmfc1", row_bcast_tiles(weights.b_mfc1).reshape(-1, TILE))
         self.bmfc2 = up_bf16("gv/bmfc2", row_bcast_tiles(weights.b_mfc2).reshape(-1, TILE))
         self.pos = up_bf16("gv/pos", weights.pos_plus_b_patch)
@@ -167,19 +165,22 @@ class G05VisionProgram:
         self.sin = up_bf16("gv/sin", weights.sin_vis_signed)
         self.consts = consts if consts is not None else registry.register("gv/consts", make_g05_constants_tensor(device))
 
-        # Batched DRAM scratch across all NUM_CAMS cameras
+        # Batched DRAM scratch across all NUM_CAMS cameras:
+        #   - Block activations (xn8_s, q_s, k_s, v_s, ctx_s, h_s, mh_s) in bfp8 (2x less DRAM/NoC BW!)
+        #   - Merger LN -> SHUF uses bf16 xn_s & shuf_s (1 op, exact uint32 row repack!)
         p_rows = self.num_cams * C.PATCHES_PER_CAM
         m_rows = self.num_cams * C.TOKENS_PER_CAM
-        self.x_s = scratch("gv/x_s", [p_rows, C.V_HIDDEN], ttnn.float32)
-        self.xn_s = scratch("gv/xn_s", [p_rows, C.V_HIDDEN], ttnn.bfloat16)
-        self.q_s = scratch("gv/q_s", [self.num_cams * C.V_HEADS * C.PATCHES_PER_CAM, C.V_HD_DIM], ttnn.bfloat16)
-        self.k_s = scratch("gv/k_s", [self.num_cams * C.V_HEADS * C.PATCHES_PER_CAM, C.V_HD_DIM], ttnn.bfloat16)
-        self.v_s = scratch("gv/v_s", [self.num_cams * C.V_HEADS * C.PATCHES_PER_CAM, C.V_HD_DIM], ttnn.bfloat16)
-        self.ctx_s = scratch("gv/ctx_s", [p_rows, C.V_HIDDEN], ttnn.bfloat16)
-        self.h_s = scratch("gv/h_s", [p_rows, 4096], ttnn.bfloat16)
+        self.x_s = scratch("gv/x_s", [p_rows, C.V_HIDDEN], ttnn.bfloat16)
+        self.xn_s = scratch("gv/xn_s", [p_rows, C.V_HIDDEN], ttnn.bfloat16)  # used by W_MLN -> W_MSHUF & bfp8 alias
+        self.q_s = scratch("gv/q_s", [self.num_cams * C.V_HEADS * C.PATCHES_PER_CAM, C.V_HD_DIM], ttnn.bfloat8_b)
+        self.k_s = scratch("gv/k_s", [self.num_cams * C.V_HEADS * C.PATCHES_PER_CAM, C.V_HD_DIM], ttnn.bfloat8_b)
+        self.v_s = scratch("gv/v_s", [self.num_cams * C.V_HEADS * C.PATCHES_PER_CAM, C.V_HD_DIM], ttnn.bfloat8_b)
+        self.ctx_s = scratch("gv/ctx_s", [p_rows, C.V_HIDDEN], ttnn.bfloat8_b)
+        self.h_s = scratch("gv/h_s", [p_rows, 4096], ttnn.bfloat8_b)
         self.shuf_s = scratch("gv/shuf_s", [m_rows, 4096], ttnn.bfloat16)
-        self.mh_s = scratch("gv/mh_s", [m_rows, 4096], ttnn.bfloat16)
+        self.mh_s = scratch("gv/mh_s", [m_rows, 4096], ttnn.bfloat8_b)
         self.vis_out = scratch("gv/vis_out", [m_rows, C.V_OUT_DIM], ttnn.float32)
+        self.xn8_s = scratch("gv/xn8_s", [p_rows, C.V_HIDDEN], ttnn.bfloat8_b)
 
         self._noc: Dict[Tuple[int, int], Tuple[int, int]] = {}
         for x in range(self.ncol):
@@ -219,6 +220,7 @@ class G05VisionProgram:
             addr(patches),
             addr(self.x_s),
             addr(self.xn_s),
+            addr(self.xn8_s),
             addr(self.q_s),
             addr(self.k_s),
             addr(self.v_s),
@@ -256,11 +258,17 @@ class G05VisionProgram:
         bf16, bfp8, fp32 = ttnn.bfloat16, ttnn.bfloat8_b, ttnn.float32
         cbs = [
             cbd(3 * T16, CB_CONST, bf16, T16),
+            cbd(4 * self.num_cams * T16, CB_Q, bf16, T16),  # static boot-resident CB_ROPE!
+            cbd(V_BIAS_TILES * T16, CB_BIAS, bf16, T16),    # static boot-resident compact 24L biases!
             cbd(SYNC_BYTES, CB_SYNC, bf16, SYNC_BYTES),
             cbd(2 * OPD_BYTES, CB_OPD, bf16, OPD_BYTES),
             cbd(T8, CB_W8, bfp8, T8),
+            cbd(T8, CB_IN08, bfp8, T8),
+            cbd(T8, CB_O8, bfp8, T8),
+            cbd(T8, CB_Q8, bfp8, T8),
+            cbd(T8, CB_KV8, bfp8, T8),
         ]
-        for idx in (CB_IN0, CB_W16, CB_S16, CB_O16, CB_Q, CB_KV, CB_SS, CB_M):
+        for idx in (CB_IN0, CB_W16, CB_S16, CB_O16, CB_KV, CB_SS, CB_M):
             cbs.append(cbd(T16, idx, bf16, T16))
         for idx in (CB_S32, CB_O32, CB_X32, CB_SCR, CB_R, CB_PL):
             cbs.append(cbd(T32, idx, fp32, T32))
@@ -304,6 +312,8 @@ class G05VisionProgram:
             ("G05_ATT_FID", str(self.preset.att_fidelity)),
             ("G05_KVER", f"0x{kver[:8]}"),
         ]
+        if os.environ.get("G05_PROF_GV") == "1":
+            defines.append(("G05_PROF_GV", "1"))
         fp = ttnn.KernelDescriptor.SourceType.FILE_PATH
         dm = ttnn.DataMovementConfigDescriptor
         kernels = [
@@ -348,6 +358,7 @@ class G05VisionProgram:
             vo,
             self.x_s,
             self.xn_s,
+            self.xn8_s,
             self.q_s,
             self.k_s,
             self.v_s,

@@ -4,7 +4,7 @@
 // (DM05_VISION, DM05_PREFIX, DM05_EXPERT):
 //   - CB re-pointing into a contiguous L1 arena
 //   - Blackhole NoC-0 / NoC-1 multicast helpers with proper write-flush ordering
-//   - Per-receiver credit waiting & hub global barrier
+//   - Shared fast SFPU kernels using Blackhole LREG12-14 programmable constants & SFPARECIP
 #pragma once
 #include <cstdint>
 
@@ -98,3 +98,174 @@ FORCE_INLINE uint64_t mcast_addr(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t
 #endif  // COMPILE_FOR_TRISC
 
 }  // namespace dm05
+
+#if defined(COMPILE_FOR_TRISC) && defined(TRISC_MATH)
+namespace ckernel::sfpu {
+
+inline void dm_sfpu_noop_init() {}
+
+template <uint32_t B0, uint32_t B1, uint32_t B2>
+inline void dm_load_prgm3() {
+    _init_sfpu_config_reg();
+    _sfpu_load_config32_(p_sfpu::LREG12, (B0 >> 16) & 0xFFFFu, B0 & 0xFFFFu);
+    _sfpu_load_config32_(p_sfpu::LREG13, (B1 >> 16) & 0xFFFFu, B1 & 0xFFFFu);
+    _sfpu_load_config32_(p_sfpu::LREG14, (B2 >> 16) & 0xFFFFu, B2 & 0xFFFFu);
+}
+
+// Ultra-fast interleaved degree-4 Horner GELU-tanh (T=3.75, max abs err 2.7e-3, finer than bfp8!)
+// LREG12=c[4], LREG13=c[3], LREG14=c[2] hoisted once in init -> ONLY 4 MADs + 2 shared sfploadi per 2 rows!
+inline void dm_gelu_deg4_init() {
+    dm_load_prgm3<0x3ad1bc09u, 0xbd02d42eu, 0x3e54b5a0u>();
+}
+template <bool is_fp32_dest_acc_en, int ITERATIONS = 8>
+inline void dm_gelu_deg4() {
+    const sfpi::vFloat c_max = 3.75f;
+#pragma GCC unroll 1
+    for (int d = 0; d < ITERATIONS; d += 2) {
+        sfpi::vFloat t0 = sfpi::dst_reg[0];
+        sfpi::vFloat t1 = sfpi::dst_reg[1];
+        t0 = sfpi::setsgn(t0, 0);
+        t1 = sfpi::setsgn(t1, 0);
+        t0 = sfpi::min(t0, c_max);
+        t1 = sfpi::min(t1, c_max);
+        sfpi::vFloat q0 = t0 * sfpi::vConstFloatPrgm0 + sfpi::vConstFloatPrgm1;
+        sfpi::vFloat q1 = t1 * sfpi::vConstFloatPrgm0 + sfpi::vConstFloatPrgm1;
+        q0 = q0 * t0 + sfpi::vConstFloatPrgm2;
+        q1 = q1 * t1 + sfpi::vConstFloatPrgm2;
+        sfpi::vFloat c = -5.576921105e-01f;
+        q0 = q0 * t0 + c;
+        q1 = q1 * t1 + c;
+        c = 5.374913216e-01f;
+        q0 = q0 * t0 + c;
+        q1 = q1 * t1 + c;
+        q0 = t0 * q0;
+        q1 = t1 * q1;
+        sfpi::vFloat x0 = sfpi::dst_reg[0];
+        sfpi::dst_reg[0] = (x0 + sfpi::setsgn(x0, 0)) * 0.5f - q0;
+        sfpi::vFloat x1 = sfpi::dst_reg[1];
+        sfpi::dst_reg[1] = (x1 + sfpi::setsgn(x1, 0)) * 0.5f - q1;
+        sfpi::dst_reg += 2;
+    }
+}
+
+// Fast 2-row interleaved softmax exp(x) for x <= 0 with LREG12-14 hoisted constants (max rel err 1.6e-4)
+inline void dm_exp21_hoist_init() {
+    dm_load_prgm3<0x3fb8aa3bu, 0x42fe0000u, 0x3d9fccb7u>();
+}
+template <bool is_fp32_dest_acc_en, int ITERATIONS = 8>
+inline void dm_exp21_hoist() {
+#pragma GCC unroll 1
+    for (int d = 0; d < ITERATIONS; d += 2) {
+        sfpi::vFloat x0 = sfpi::dst_reg[0] * sfpi::vConstFloatPrgm0 + sfpi::vConstFloatPrgm1;
+        sfpi::vFloat x1 = sfpi::dst_reg[1] * sfpi::vConstFloatPrgm0 + sfpi::vConstFloatPrgm1;
+        x0 = sfpi::max(x0, 0.0f);
+        x1 = sfpi::max(x1, 0.0f);
+        sfpi::vFloat z0 = sfpi::as<sfpi::vFloat>(_float_to_int32_for_exp_21f_(x0));
+        sfpi::vFloat z1 = sfpi::as<sfpi::vFloat>(_float_to_int32_for_exp_21f_(x1));
+        sfpi::vInt ep0 = sfpi::exexp(z0, sfpi::ExponentMode::Biased);
+        sfpi::vInt ep1 = sfpi::exexp(z1, sfpi::ExponentMode::Biased);
+        sfpi::vFloat m0 = sfpi::setexp(z0, 127);
+        sfpi::vFloat m1 = sfpi::setexp(z1, 127);
+        sfpi::vFloat c = -8.009345271e-03f;
+        sfpi::vFloat q0 = m0 * sfpi::vConstFloatPrgm2 + c;
+        sfpi::vFloat q1 = m1 * sfpi::vConstFloatPrgm2 + c;
+        c = 4.777769446e-01f;
+        q0 = q0 * m0 + c;
+        q1 = q1 * m1 + c;
+        c = 4.522200000e-01f;
+        q0 = q0 * m0 + c;
+        q1 = q1 * m1 + c;
+        sfpi::dst_reg[0] = sfpi::setexp(q0, ep0);
+        sfpi::dst_reg[1] = sfpi::setexp(q1, ep1);
+        sfpi::dst_reg += 2;
+    }
+}
+
+// Fast 2-row interleaved reciprocal for positive finite denominators (SFPARECIP + 1 Newton -> 14-bit exact)
+inline void dm_recip_fast_init() {
+    _init_sfpu_config_reg();
+    _sfpu_load_config32_(p_sfpu::LREG12, 0x4000u, 0x0000u);  // 2.0f
+}
+template <bool is_fp32_dest_acc_en, int ITERATIONS = 8>
+inline void dm_recip_fast() {
+#pragma GCC unroll 1
+    for (int d = 0; d < ITERATIONS; d += 2) {
+        sfpi::vFloat x0 = sfpi::dst_reg[0];
+        sfpi::vFloat x1 = sfpi::dst_reg[1];
+        sfpi::vFloat y0 = sfpi::approx_recip(x0);
+        sfpi::vFloat y1 = sfpi::approx_recip(x1);
+        sfpi::vFloat t0 = x0 * y0 - sfpi::vConstFloatPrgm0;
+        sfpi::vFloat t1 = x1 * y1 - sfpi::vConstFloatPrgm0;
+        sfpi::dst_reg[0] = y0 * -t0;
+        sfpi::dst_reg[1] = y1 * -t1;
+        sfpi::dst_reg += 2;
+    }
+}
+
+// Fast 2-row interleaved rsqrt (magic seed + 2 Newton steps -> ~20-bit accuracy, <1e-6 rel err)
+inline void dm_rsqrt_fast_init() {
+    dm_load_prgm3<0x5f3759dfu, 0x3fc00000u, 0xbf000000u>();
+}
+template <bool is_fp32_dest_acc_en, int ITERATIONS = 8>
+inline void dm_rsqrt_fast() {
+#pragma GCC unroll 1
+    for (int d = 0; d < ITERATIONS; d += 2) {
+        sfpi::vFloat x0 = sfpi::dst_reg[0];
+        sfpi::vFloat x1 = sfpi::dst_reg[1];
+        sfpi::vInt i0 = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(x0) >> 1);
+        sfpi::vInt i1 = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(x1) >> 1);
+        sfpi::vFloat y0 = sfpi::as<sfpi::vFloat>(sfpi::vConstIntPrgm0 - i0);
+        sfpi::vFloat y1 = sfpi::as<sfpi::vFloat>(sfpi::vConstIntPrgm0 - i1);
+        sfpi::vFloat h0 = x0 * sfpi::vConstFloatPrgm2;
+        sfpi::vFloat h1 = x1 * sfpi::vConstFloatPrgm2;
+        sfpi::vFloat t0 = y0 * y0;
+        sfpi::vFloat t1 = y1 * y1;
+        t0 = t0 * h0 + sfpi::vConstFloatPrgm1;
+        t1 = t1 * h1 + sfpi::vConstFloatPrgm1;
+        y0 = y0 * t0;
+        y1 = y1 * t1;
+        t0 = y0 * y0;
+        t1 = y1 * y1;
+        t0 = t0 * h0 + sfpi::vConstFloatPrgm1;
+        t1 = t1 * h1 + sfpi::vConstFloatPrgm1;
+        sfpi::dst_reg[0] = y0 * t0;
+        sfpi::dst_reg[1] = y1 * t1;
+        sfpi::dst_reg += 2;
+    }
+}
+
+// Fused 1-pass RMSNorm rsqrt(x * scale + eps)
+template <uint32_t SCALE_BITS, uint32_t EPS_BITS, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
+inline void dm_rms_rsqrt_fast() {
+    constexpr float sc_f = __builtin_bit_cast(float, SCALE_BITS);
+    constexpr float ep_f = __builtin_bit_cast(float, EPS_BITS);
+    const sfpi::vFloat c_sc = sc_f;
+    const sfpi::vFloat c_ep = ep_f;
+#pragma GCC unroll 1
+    for (int d = 0; d < ITERATIONS; d += 2) {
+        sfpi::vFloat x0 = sfpi::dst_reg[0] * c_sc + c_ep;
+        sfpi::vFloat x1 = sfpi::dst_reg[1] * c_sc + c_ep;
+        sfpi::vInt i0 = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(x0) >> 1);
+        sfpi::vInt i1 = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(x1) >> 1);
+        sfpi::vFloat y0 = sfpi::as<sfpi::vFloat>(sfpi::vConstIntPrgm0 - i0);
+        sfpi::vFloat y1 = sfpi::as<sfpi::vFloat>(sfpi::vConstIntPrgm0 - i1);
+        sfpi::vFloat h0 = x0 * sfpi::vConstFloatPrgm2;
+        sfpi::vFloat h1 = x1 * sfpi::vConstFloatPrgm2;
+        sfpi::vFloat t0 = y0 * y0;
+        sfpi::vFloat t1 = y1 * y1;
+        t0 = t0 * h0 + sfpi::vConstFloatPrgm1;
+        t1 = t1 * h1 + sfpi::vConstFloatPrgm1;
+        y0 = y0 * t0;
+        y1 = y1 * t1;
+        t0 = y0 * y0;
+        t1 = y1 * y1;
+        t0 = t0 * h0 + sfpi::vConstFloatPrgm1;
+        t1 = t1 * h1 + sfpi::vConstFloatPrgm1;
+        sfpi::dst_reg[0] = y0 * t0;
+        sfpi::dst_reg[1] = y1 * t1;
+        sfpi::dst_reg += 2;
+    }
+}
+
+}  // namespace ckernel::sfpu
+#endif

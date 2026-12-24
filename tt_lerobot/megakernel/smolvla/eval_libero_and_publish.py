@@ -64,6 +64,7 @@ def run_all(
 
         # 2. Closed-loop LIBERO-Spatial MuJoCo evaluation (all 10 tasks x episodes_per_task = 20 episodes!)
         call_counter = [0]
+        e2e_ms_all: List[float] = []
 
         def reset_ep() -> None:
             call_counter[0] = 0
@@ -78,6 +79,7 @@ def run_all(
                 state=obs["state"],
                 seed=seed_val,
             )
+            e2e_ms_all.append(float(pred.total_ms))
             return pred.actions, pred.device_ms
 
         backend_stamp = (
@@ -102,10 +104,16 @@ def run_all(
             fps=20,
             reset_fn=reset_ep,
         )
+        e2e_arr = np.asarray(e2e_ms_all, dtype=np.float64)
+        manifest["e2e_ms_median"] = round(float(np.median(e2e_arr)), 2) if len(e2e_arr) else 0.0
+        manifest["e2e_ms_p10"] = round(float(np.percentile(e2e_arr, 10)), 2) if len(e2e_arr) else 0.0
+        manifest["e2e_ms_p90"] = round(float(np.percentile(e2e_arr, 90)), 2) if len(e2e_arr) else 0.0
+        (demo_work_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
         print(
             f"[libero_spatial] DONE: {manifest['n_success']}/{manifest['n_episodes']} "
             f"({manifest['success_rate_pct']}%, CI95={manifest['wilson_ci95_pct']}) "
-            f"median={manifest['infer_ms_median']} ms (p10={manifest['infer_ms_p10']}, p90={manifest['infer_ms_p90']})",
+            f"device_ms={manifest['infer_ms_median']} ms (p10={manifest['infer_ms_p10']}, p90={manifest['infer_ms_p90']}) "
+            f"e2e_ms={manifest['e2e_ms_median']} ms (p10={manifest['e2e_ms_p10']}, p90={manifest['e2e_ms_p90']})",
             flush=True,
         )
 
@@ -124,15 +132,15 @@ def run_all(
             stages_summary=[
                 (
                     "Stage 1 (`SMOL_VISION`)",
-                    "12L SigLIP-768 (`512x512 -> 1024 patches`, 1D row/col head multicast FlashAttn + Horner GELU-tanh) + `4x4` tile-level pixel-shuffle (`64 tokens/cam`) + linear connector (`12288 -> 960`) in one persistent `ttnn.generic_op`.",
+                    "2-camera batched 12L SigLIP-768 (`512x512 -> 2x1024 patches` in one pass, 8-bank `bfloat8_b`, 4-row blocked `ROW_MOP` FlashAttn + hoisted Horner GELU) + `trid` `4x4` pixel-shuffle + 44-core `bfp8` linear connector (`12288 -> 960`) (`5.49 ms`).",
                 ),
                 (
                     "Stage 2 (`SMOL_PREFIX`)",
-                    "On-device language embedding (`sqrt(960)`) + state projection + 16L SmolVLM2 Llama (`H=960`, `H_Q=15`, `H_KV=5`, `HD=64`, SwiGLU, RoPE `10_000`) + odd-layer Expert cross-attention K/V pre-projection -> 16 K/V caches.",
+                    "On-device language embedding (`sqrt(960)`) + state projection + 16L SmolVLM2 Llama (`H=960`, `H_Q=15`, `H_KV=5`, `HD=64`, 8-bank `bfloat8_b`, 1D row KV multicast, hoisted Horner SiLU, zero `K_NOP` barriers) + odd-layer Expert cross-attention K/V pre-projection (`1.81 ms`).",
                 ),
                 (
                     "Stage 3 (`SMOL_EXPERT`)",
-                    "Fused `action_in_proj + action_time_mlp` + 16L alternating self-attn (even, causal) & cross-attn (odd) Action Expert (`H=720 -> 736`, fused 5-op/layer permanent L1 residual + hub-gather single-packet multicast + bfp8 bank-striped arenas) x runtime `N` Euler steps (`1..16`).",
+                    "Zero-global-barrier continuous depth-4 `trid` bank-striped 16L Action Expert (`H=720 -> 736`, permanent L1 fp32 residual `CB_XRES`, permanent L1-resident 16-layer `bfp8` KV cache, 2x parallel single-row `K_QKV`, 64B DRAM `ctrl_buf` for zero-recapture runtime `N` Euler steps `1..16`; `4.18 ms` @ `N=10`, `307.8 GB/s`).",
                 ),
             ],
             compiled_params=[
@@ -144,8 +152,8 @@ def run_all(
                 ("att_fidelity", "SMOLVLA_ATT_FID", "HiFi2 (2) / HiFi3 (3)", str(att_fidelity)),
             ],
             runtime_params=[
-                ("num_steps", "num_steps (common_rt_arg + step_bias)", "1..16", "10"),
-                ("dt", "dt (common_rt_arg f32_bits)", "(-1.0 / num_steps)", "-0.1"),
+                ("num_steps", "num_steps (64B DRAM ctrl_buf + step_bias, zero trace recapture)", "1..16", "10"),
+                ("dt", "dt (64B DRAM ctrl_buf f32_bits)", "(-1.0 / num_steps)", "-0.1"),
                 ("prompt_bucket", "prompt_bucket (per-request trace select)", "{32, 64, 128}", "auto"),
                 ("images", "images (fixed-address im2col)", "num_cameras RGB frames", "required"),
                 ("prompt / instruction", "prompt (fixed-address tokens/mask/RoPE)", "natural language", "required"),

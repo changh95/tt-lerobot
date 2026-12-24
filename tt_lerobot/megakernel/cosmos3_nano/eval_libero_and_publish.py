@@ -17,6 +17,7 @@ from typing import Dict, List, Tuple
 import numpy as np
 from PIL import Image
 
+from tt_lerobot.megakernel.cosmos3_nano import config as C
 from tt_lerobot.megakernel.cosmos3_nano.model import Cosmos3NanoMegakernel
 from tt_lerobot.megakernel.cosmos3_nano.server import create_app
 from tt_lerobot.megakernel.hf_package import HFPackageSpec, build_and_upload_hf_package
@@ -57,7 +58,8 @@ def _smoke_test_fastapi(model: Cosmos3NanoMegakernel) -> Dict:
     assert body["prompt_bucket"] == 192 and body["num_steps"] == 10, body
     print(
         f"[fastapi] OK: /health=ok, /info=ok, /predict actions=16x7, "
-        f"bucket={body['prompt_bucket']}, inference={body['timing_ms']['inference']:.2f} ms",
+        f"bucket={body['prompt_bucket']}, device={body['timing_ms']['inference']:.2f} ms, "
+        f"e2e={body['timing_ms'].get('total', 0.0):.2f} ms",
         flush=True,
     )
     return body
@@ -68,6 +70,7 @@ def run_all(
     weights_repo: str = "lerobot/Cosmos3-Nano-Policy-LIBERO",
     stage_dir: str = "/home/ttuser/experiments/tt-lerobot/outputs/hf_packages/cosmos3-nano-base-p150",
     hf_repo: str = "changh95/cosmos3-nano-base-p150",
+    demo_work_dir: str = "/tmp/opt_cosmos3_nano_chip1/demo_work",
     demo_num_steps: int = 30,
     demo_sampler: str = "unipc",
     episodes_per_task: int = 2,
@@ -77,13 +80,13 @@ def run_all(
     att_fidelity: int = 2,
 ) -> Dict:
     out_root = Path(stage_dir)
-    demo_work_dir = Path("/tmp/cosmos3_nano_demo_work_chip2")
-    if demo_work_dir.exists():
-        shutil.rmtree(demo_work_dir)
-    demo_work_dir.mkdir(parents=True, exist_ok=True)
+    demo_work = Path(demo_work_dir)
+    if demo_work.exists():
+        shutil.rmtree(demo_work)
+    demo_work.mkdir(parents=True, exist_ok=True)
 
     print(
-        f"[cosmos3_nano] Loading {weights_repo} onto Blackhole Chip 2 "
+        f"[cosmos3_nano] Loading {weights_repo} onto Blackhole "
         f"(demo_steps={demo_num_steps}, sampler={demo_sampler}, fid={mm_fidelity}/{att_fidelity})...",
         flush=True,
     )
@@ -100,10 +103,18 @@ def run_all(
     try:
         print(f"[cosmos3_nano] Warmed up! info={json.dumps(model.info(), indent=2)}", flush=True)
 
-        # 1. Measure steady-state Metal trace replay latencies across prompt buckets (128, 192, 256) x N in {1, 10, 30}
+        # 1. Measure steady-state Metal trace replay latencies (VAE + prompt buckets x N in {1, 10, 30})
         preset_latencies: List[Tuple[str, float, float, float]] = []
+        if model.vae_trace is not None:
+            med_v, p10_v, p90_v = model.benchmark_vae(n_warmup=3, n_iters=15)
+            preset_latencies.append(("vae_enc_192x320", med_v, p10_v, p90_v))
+            print(
+                f"[preset] {'vae_enc_192x320':22s}: median={med_v:7.2f} ms  p10={p10_v:7.2f} ms  p90={p90_v:7.2f} ms",
+                flush=True,
+            )
+
         for n_steps in (1, 10, 30):
-            for pb in (128, 192, 256):
+            for pb in C.SUPPORTED_PROMPT_BUCKETS:
                 med_f, p10_f, p90_f = model.benchmark_replay(
                     pb, num_steps=n_steps, sampler=demo_sampler, full_pipeline=True, n_warmup=3, n_iters=15
                 )
@@ -113,7 +124,7 @@ def run_all(
                     f"[preset] {name_f:22s}: median={med_f:7.2f} ms  p10={p10_f:7.2f} ms  p90={p90_f:7.2f} ms",
                     flush=True,
                 )
-            # Also record cached-prompt GEN_ONLY replay for default LIBERO bucket p192
+            # Also record cached-prompt VAE + GEN replay for default LIBERO bucket p192
             med_g, p10_g, p90_g = model.benchmark_replay(
                 192, num_steps=n_steps, sampler=demo_sampler, full_pipeline=False, n_warmup=3, n_iters=15
             )
@@ -130,6 +141,8 @@ def run_all(
         # 3. Restore demo runtime schedule & run 20-episode closed-loop LIBERO-Spatial MuJoCo demo
         model.reconfigure_runtime(num_steps=demo_num_steps, sampler=demo_sampler)
         call_counter = [0]
+        device_ms_list: List[float] = []
+        e2e_ms_list: List[float] = []
 
         def reset_ep() -> None:
             call_counter[0] = 0
@@ -143,11 +156,13 @@ def run_all(
                 seed=seed_val,
                 reuse_prompt_kv=True,
             )
+            device_ms_list.append(float(pred.device_ms))
+            e2e_ms_list.append(float(pred.total_ms))
             return pred.actions, pred.device_ms
 
         backend_stamp = (
-            f"Blackhole 2-stage persistent ttnn.generic_op megakernel "
-            f"(C3N_PREFIX + C3N_GEN_DENOISE, Metal trace/bucket, "
+            f"Blackhole 3-stage persistent ttnn.generic_op megakernel "
+            f"(C3N_VAE_ENC + C3N_PREFIX + C3N_GEN_DENOISE, Metal trace/bucket, "
             f"N={demo_num_steps} {demo_sampler.upper()}, grid={model.grid_x}x{model.grid_y}, "
             f"fid={mm_fidelity}/{att_fidelity}, digest={model.kernel_digest})"
         )
@@ -157,7 +172,7 @@ def run_all(
             weights_repo=weights_repo,
             backend_stamp=backend_stamp,
             predict_chunk_fn=predict_chunk_fn,
-            output_demo_dir=demo_work_dir,
+            output_demo_dir=demo_work,
             task_ids=tuple(range(10)),
             episodes_per_task=episodes_per_task,
             n_action_steps=16,
@@ -167,10 +182,19 @@ def run_all(
             fps=20,
             reset_fn=reset_ep,
         )
+        dev_arr = np.asarray(device_ms_list, dtype=np.float64)
+        e2e_arr = np.asarray(e2e_ms_list, dtype=np.float64)
+        manifest["device_ms_median"] = round(float(np.median(dev_arr)), 2) if len(dev_arr) else 0.0
+        manifest["device_ms_p10"] = round(float(np.percentile(dev_arr, 10)), 2) if len(dev_arr) else 0.0
+        manifest["device_ms_p90"] = round(float(np.percentile(dev_arr, 90)), 2) if len(dev_arr) else 0.0
+        manifest["e2e_ms_median"] = round(float(np.median(e2e_arr)), 2) if len(e2e_arr) else 0.0
+        manifest["e2e_ms_p10"] = round(float(np.percentile(e2e_arr, 10)), 2) if len(e2e_arr) else 0.0
+        manifest["e2e_ms_p90"] = round(float(np.percentile(e2e_arr, 90)), 2) if len(e2e_arr) else 0.0
         print(
             f"[libero_spatial] DONE: {manifest['n_success']}/{manifest['n_episodes']} "
             f"({manifest['success_rate_pct']}%, CI95={manifest['wilson_ci95_pct']}) "
-            f"median={manifest['infer_ms_median']} ms (p10={manifest['infer_ms_p10']}, p90={manifest['infer_ms_p90']})",
+            f"device_ms={manifest['device_ms_median']} ms (p10={manifest['device_ms_p10']}, p90={manifest['device_ms_p90']}) "
+            f"e2e_ms={manifest['e2e_ms_median']} ms (p10={manifest['e2e_ms_p10']}, p90={manifest['e2e_ms_p90']})",
             flush=True,
         )
 
@@ -188,22 +212,22 @@ def run_all(
             paper_arxiv="2501.03575",
             stages_summary=[
                 (
+                    "Stage 0 (`C3N_VAE_ENC`)",
+                    "On-device frozen 1-frame Wan2.2 2D Causal VAE Encoder (`192x320 -> 96x160 -> 48x80 -> 24x40 -> 12x20`, 8-bank bfp8 convs + Associative FPU Shift + Pure-FPU AvgDown3D + `12x20` MidAttn + fused crop `10x20` / `quant_conv[:48]` / `(mu-mean)/std` + `2x2` patchify + masked fp32 splice directly into `X_VID[0..1, 0..5]`).",
+                ),
+                (
                     "Stage 1 (`C3N_PREFIX`)",
-                    "On-device Token Embedding (`151936 x 4096`) + 36L Qwen3-VL Understanding Pathway (`H=4096`, `I=12288`, `H_Q=32`, `H_KV=8`, `HD=128`, `eps=1e-6`, Pre-Norm RMSNorm, bfp8 8-bank striped QKV(`ct=2`)/O(`ct=4`)/GU(`ct=4`, fused SwiGLU `silu(gate)*up`)/DOWN(`ct=2`, `piece=48`), streamed fp32 residual add, QK-Norm + 3D interleaved Split-Half M-RoPE (`theta=5e6`), single-chunk GQA 4:1 causal FlashAttn with fused DST normalization) -> 36 consolidated `(K_ALL, V_ALL)` caches.",
+                    "On-device Token Embedding (`151936 x 4096`) + 36L Qwen3-VL Understanding Pathway (`H=4096`, `I=12288`, `H_Q=32`, `H_KV=8`, `HD=128`, `eps=1e-6`, 50/50 West/East bank-local DRAM, Dual-NoC `WF_Y=9`, Dual-NoC bidirectional 1-hop rings, 100% L1-resident activations, 1-pass 2-head `ROW_MOP` causal attention) -> 36 consolidated `(K_ALL, V_ALL)` caches.",
                 ),
                 (
                     "Stage 2 (`C3N_GEN_DENOISE`)",
-                    "Persistent multi-step Flow-Matching Generation Denoising Loop (`vae2llm` + domain-5 `action2llm` + modality & masked sinusoidal timestep embed + 36L Qwen3-VL Generation Pathway over tile-aligned `GT=9` (`256` video + `32` action rows) across 99 compute cores + QK-Norm 3D M-RoPE + Joint Bidirectional GQA 4:1 FlashAttn over `[PT | 9]` + `llm2vae`/`llm2action` + exact on-device fp32 `UniPC` / `Euler` ODE step driven by runtime `CTRL_SCHED` with zero recompile & zero trace recapture).",
-                ),
-                (
-                    "Condition Encoder & LIBERO Postprocessor",
-                    "Frozen Wan2.2 VAE Encoder (`192x320 -> 48x1x10x20` condition latent) + exact LeRobot quantile unnormalization (`10D [dpos(3), rot6d(6), gripper]`) + SO(3) SVD `rot6d -> axis-angle` conversion to 7-DoF LIBERO actions (`chunk_size=16`, `n_action_steps=16`).",
+                    "Persistent multi-step Flow-Matching Generation Denoising Loop (50/50 West/East bank-local DRAM, Dual-NoC `WF_Y=9`, Dual-NoC bidirectional 1-hop rings, 100% L1-resident activations across all 36L & all steps, 1-pass 2-head `ROW_MOP` joint bidirectional attention over `[PT | 9]`, exact on-device fp32 `UniPC` / `Euler` ODE step driven by runtime `CTRL_SCHED` with zero recompile & zero trace recapture).",
                 ),
             ],
             compiled_params=[
                 ("worker_grid", "TT_MK_DISPATCH / PI05_DISPATCH", "`11x10` (tensix scalable) or `12x10` (eth)", "11x10"),
                 ("num_cameras", "num_cameras", "2 (third-person + wrist side-by-side canvas)", "2"),
-                ("prompt_bucket", "prompt_buckets (understanding token budget)", "{128, 192, 256}", "(128, 192, 256)"),
+                ("prompt_bucket", "prompt_buckets (understanding token budget)", "{128, 192, 224, 256}", "(128, 192, 224, 256)"),
                 ("gen_row_bucket", "GEN_ROWS_PAD (tile-aligned [256 vid, 32 act])", "288 (GT=9)", "288"),
                 ("mm_fidelity", "C3N_MM_FID", "HiFi2 (2) / HiFi3 (3)", str(mm_fidelity)),
                 ("att_fidelity", "C3N_ATT_FID", "HiFi2 (2) / HiFi3 (3)", str(att_fidelity)),
@@ -213,7 +237,7 @@ def run_all(
                 ("sampler", "sampler (CTRL_SCHED coeffs, zero recapture)", "`unipc` or `euler`", demo_sampler),
                 ("sampling_shift", "sampling_shift (flow sigma shift)", "> 0.0", "5.0"),
                 ("dt", "dt (optional custom Euler step size)", "< 0.0", "auto"),
-                ("prompt_bucket", "prompt_bucket (per-request trace select)", "{128, 192, 256}", "auto"),
+                ("prompt_bucket", "prompt_bucket (per-request trace select)", "{128, 192, 224, 256}", "auto"),
                 ("images", "images ([agentview_rgb, wrist_rgb])", "2x RGB frames", "required"),
                 ("prompt", "prompt (JSON-formatted Cosmos3 task caption)", "natural language", "required"),
                 ("seed", "seed (fixed-address fp32 video + action noise)", "int", "0"),
@@ -226,6 +250,7 @@ def run_all(
                 (pkg_dir / "__init__.py", "tt_lerobot/megakernel/cosmos3_nano/__init__.py"),
                 (pkg_dir / "config.py", "tt_lerobot/megakernel/cosmos3_nano/config.py"),
                 (pkg_dir / "weights.py", "tt_lerobot/megakernel/cosmos3_nano/weights.py"),
+                (pkg_dir / "vae_program.py", "tt_lerobot/megakernel/cosmos3_nano/vae_program.py"),
                 (pkg_dir / "prefix_program.py", "tt_lerobot/megakernel/cosmos3_nano/prefix_program.py"),
                 (pkg_dir / "gen_program.py", "tt_lerobot/megakernel/cosmos3_nano/gen_program.py"),
                 (pkg_dir / "model.py", "tt_lerobot/megakernel/cosmos3_nano/model.py"),
@@ -234,7 +259,7 @@ def run_all(
                 (pkg_dir.parent / "__init__.py", "tt_lerobot/megakernel/__init__.py"),
                 (common_py, "tt_lerobot/megakernel/common.py"),
             ],
-            demo_dir=demo_work_dir,
+            demo_dir=demo_work,
             extra_tags=("cosmos3", "cosmos3-nano", "qwen3-vl", "lerobot", "libero", "flow-matching", "unipc"),
         )
         pkg_root = build_and_upload_hf_package(spec, stage_dir=out_root, push=push)

@@ -44,7 +44,7 @@ D = _parse_defs()
 globals().update(D)
 
 Core = Tuple[int, int]
-T16, T32 = 2048, 4096
+T8, T16, T32 = 1088, 2048, 4096
 MERGE_AFTER = (5, 11, 17, 23)  # deepstack 0..2, then the final merger
 
 
@@ -123,7 +123,12 @@ def balance_columns(c: int) -> List[Column]:
     (plus a merger's share) as equal as possible: greedy, largest pieces onto the lightest column."""
     # every op is a phase of its own (the QKV barrier, the row gathers), so each op is split as evenly as possible on
     # its own (qkv head units in column order); the totals then differ by at most one tile column per op
-    nh = split(NHU, c)
+    # Balance QKV RoPE load: Q/K units (0..31) run RoPE (+2.3us/unit) while V units (32..47) do not!
+    # For c=11: 8 cols x 4 Q/K units (=32) + 3 cols x (5, 5, 6) V units (=16) equalizes all 11 cols to ~26 us!
+    if c == 11:
+        nh = [4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 6]
+    else:
+        nh = split(NHU, c)[::-1]
     load = [h * HD_T * (D_T + 1) for h in nh]
     nx, nf, nm = [0] * c, [0] * c, [0] * c
     for size in sorted(split(D_T, c), reverse=True):
@@ -267,10 +272,10 @@ def cb_table(slots: int, cams: int = 2) -> List[CB]:
     rb = RB if cams == 2 else RB_1
     t = lambda i, f, n, u=False: CB(((i, f, T16 if f == "bf16" else T32, u),), n * (T16 if f == "bf16" else T32))  # noqa
     return [
-        CB(((CB_W, "bf16", T16, False),), slots * PAGE_TILES * T16),
+        CB(((CB_W, "bfp8", T8, False),), slots * PAGE_TILES * T8),
         t(CB_INX, "bf16", rb * D_T),
-        CB(((CB_INF, "bf16", T16, False), (CB_INA, "bf16", T16, False), (CB_PIX, "bf16", T16, False)),
-           INF_CAP * T16),
+        CB(((CB_INF, "bfp8", T8, False), (CB_INA, "bf16", T16, False), (CB_PIX, "bf16", T16, False)),
+           INF_CAP * T8),
         t(CB_X, "fp32", rb * NX_MAX, True),
         t(CB_STAT, "fp32", C_MAX),
         t(CB_SUM, "fp32", 4),
@@ -281,7 +286,7 @@ def cb_table(slots: int, cams: int = 2) -> List[CB]:
         t(CB_N, "bf16", rb * NX_MAX),
         t(CB_TAB, "fp32", rb * 4, True),
         t(CB_OUT, "bf16", OUT_CAP),
-        t(CB_FO, "bf16", FO_CAP),
+        CB(((CB_FO, "bfp8", T8, False),), 2 * FO_CAP * T8),
         t(CB_CONST, "bf16", N_CONST),
         t(CB_KK, "bf16", CAM_T * HD_T),
         t(CB_VV, "bf16", CAM_T * HD_T),
@@ -331,6 +336,8 @@ def core_args(g: Geometry, noc: Callable[[Core], Core]) -> Dict[Core, List[int]]
             a[A_PAIR] = pair
             (a[A_SX0], a[A_SY0]), (a[A_SX1], a[A_SY1]) = noc((sx, y0)), noc((sx, y1))
             a[A_SN] = y1 - y0 + 1
+            for k, yy in enumerate(range(y0, y1)):
+                a[A_STRY0 + k] = noc((sx, yy))[1]
         a[A_FX], a[A_FY] = noc((x, 0))
         a[A_COLY0] = noc((x, 1))[1]
         a[A_COLY1] = noc((x, NB - 1))[1]

@@ -188,8 +188,8 @@ class MolmoAct2CompiledPreset(CompiledPreset):
 
     @property
     def rpb_vlm(self) -> int:
-        """VLM rows per band: 2 for PT=16 (8 bands, 0 pad), 3 for PT=18/20 (6 or 7 bands)."""
-        return 2 if self.pt <= 16 else 3
+        """VLM rows per band: 2 for PT=16 (8 bands, 0 pad) and PT=18 (9 bands, 0 pad!), 3 for PT=20 (7 bands)."""
+        return 2 if self.pt <= 18 else 3
 
     @property
     def nb_vlm(self) -> int:
@@ -493,6 +493,7 @@ class MolmoAct2Preprocessor:
         self._setup_text = _wrap_setup_text(self.setup_type, self.add_setup_tokens)
         self._control_text = _wrap_control_text(self.control_mode, self.add_control_tokens)
         self._prompt_template_cache: Dict[str, Tuple[List[int], List[int]]] = {}
+        self._mask_rope_cache: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
 
     def normalize_state(self, state: np.ndarray | torch.Tensor | Sequence[float]) -> np.ndarray:
         arr = np.asarray(state, dtype=np.float32).reshape(-1)
@@ -562,28 +563,20 @@ class MolmoAct2Preprocessor:
         tt = [1 if tid in self._image_token_id_set else 0 for tid in ids]
         return ids, tt
 
-    def build_prefix_tensors(
+    def build_tokens_tensor(
         self,
-        instruction: str,
-        state: np.ndarray | torch.Tensor | Sequence[float],
+        ids: Sequence[int],
         preset: MolmoAct2CompiledPreset,
-    ) -> Dict[str, Any]:
-        """Build fixed-shape Stage 2 & Stage 3 device inputs for compiled bucket ``P = preset.prefix_len``."""
-        ids, tt = self.tokenize(instruction, state)
+    ) -> torch.Tensor:
+        """Build fixed-shape ``[1, P]`` int32 token tensor (fast path: no mask/RoPE rebuild!)."""
         p = preset.prefix_len
         seq_len = len(ids)
         if seq_len > p:
             raise ValueError(f"Sequence length {seq_len} exceeds compiled prompt_bucket={p}")
 
-        # Right-pad to P (position_ids for valid tokens are 0..seq_len-1, exact match to left-pad + cumsum-1!)
-        tok_u32 = torch.full((p,), PAD_TOKEN_ID, dtype=torch.int64)
-        tt_pad = torch.zeros(p, dtype=torch.int64)
-        valid = torch.zeros(p, dtype=torch.bool)
+        tok_u32 = np.full((p,), PAD_TOKEN_ID, dtype=np.uint32)
         img_slot = 0
-        for i in range(seq_len):
-            tid = int(ids[i])
-            tt_pad[i] = int(tt[i])
-            valid[i] = True
+        for i, tid in enumerate(ids):
             if tid == IMAGE_PATCH_ID:
                 tok_u32[i] = IMG_SENTINEL_BIT | img_slot
                 img_slot += 1
@@ -593,9 +586,28 @@ class MolmoAct2Preprocessor:
         expected_imgs = preset.num_cameras * TOKENS_PER_CAM
         if img_slot != expected_imgs:
             raise ValueError(f"Expected {expected_imgs} image patch tokens, found {img_slot}")
+        return torch.from_numpy(tok_u32.view(np.int32).reshape(1, p).copy())
 
-        # Exact _build_native_attention_bias mask:
-        #   allow[q, k] = valid[k] & ((k <= q) | (tt[q] == 1 & tt[k] == 1))
+    def build_mask_rope_tensors(
+        self,
+        instruction: str,
+        ids: Sequence[int],
+        tt: Sequence[int],
+        preset: MolmoAct2CompiledPreset,
+    ) -> Dict[str, Any]:
+        """Build and cache ``prefix_mask_2d``, ``cos_p``, ``sin_p``, ``exp_pmask`` per ``(prompt, seq_len, bucket)``."""
+        p = preset.prefix_len
+        seq_len = len(ids)
+        cache_key = (instruction.strip(), seq_len, p)
+        cached = self._mask_rope_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        tt_pad = torch.zeros(p, dtype=torch.int64)
+        valid = torch.zeros(p, dtype=torch.bool)
+        tt_pad[:seq_len] = torch.tensor(tt, dtype=torch.int64)
+        valid[:seq_len] = True
+
         qi = torch.arange(p)[:, None]
         kj = torch.arange(p)[None, :]
         causal = kj <= qi
@@ -605,31 +617,20 @@ class MolmoAct2Preprocessor:
             allow_2d = valid[None, :] & (causal | can_attend_back)
         else:
             allow_2d = valid[None, :] & causal
-        # Padded query rows attend col 0 to avoid NaN softmax
         allow_2d[~valid, :] = False
         allow_2d[~valid, 0] = True
         prefix_mask_2d = torch.where(allow_2d, 0.0, -1e4).to(torch.bfloat16).contiguous()
 
-        # Position IDs: 0..seq_len-1 for valid tokens, 0 for pad
         pos_p = (torch.cumsum(valid.to(torch.int64), dim=0) - 1).clamp_min(0)
         cos_p, sin_p = build_qwen3_rope_cos_sin_signed(pos_p, head_dim=V_HD_RAW, theta=V_ROPE_THETA)
 
-        # Stage 3 cross-attention encoder key mask [32, P] bf16:
-        # Matches _get_encoder_attention_mask: valid prompt tokens = 0.0, pad & EOS = -1e4?
-        # Wait: in MolmoAct2 LIBERO config, BOS == EOS == 151645 AND <|im_end|> == 151645!
-        # Let's check: _get_encoder_attention_mask masks out EOS (151645) when action_mode == "both"!
-        # Wait: check whether enc_mask masked 151645!
         enc_valid = valid.clone()
-        # Exact match to MolmoAct2Model._get_encoder_attention_mask (action_mode="both"):
-        # mask &= (input_ids != eos_token_id)
         for i in range(seq_len):
             if int(ids[i]) == EOS_TOKEN_ID:
                 enc_valid[i] = False
         exp_pmask = torch.where(enc_valid, 0.0, -1e4).to(torch.bfloat16)[None, :].expand(TILE, p).contiguous()
 
-        tok_i32 = tok_u32.to(torch.uint32).view(torch.int32).reshape(1, p).contiguous()
-        return {
-            "tokens": tok_i32,
+        res = {
             "prefix_mask_2d": prefix_mask_2d,
             "cos_p": cos_p.to(torch.bfloat16).contiguous(),
             "sin_p": sin_p.to(torch.bfloat16).contiguous(),
@@ -638,6 +639,20 @@ class MolmoAct2Preprocessor:
             "valid_mask": valid,
             "enc_valid": enc_valid,
         }
+        self._mask_rope_cache[cache_key] = res
+        return res
+
+    def build_prefix_tensors(
+        self,
+        instruction: str,
+        state: np.ndarray | torch.Tensor | Sequence[float],
+        preset: MolmoAct2CompiledPreset,
+    ) -> Dict[str, Any]:
+        """Build fixed-shape Stage 2 & Stage 3 device inputs for compiled bucket ``P = preset.prefix_len``."""
+        ids, tt = self.tokenize(instruction, state)
+        tok_i32 = self.build_tokens_tensor(ids, preset)
+        mr = self.build_mask_rope_tensors(instruction, ids, tt, preset)
+        return {"tokens": tok_i32, **mr}
 
     def unnormalize_actions(self, actions_norm: torch.Tensor) -> np.ndarray:
         """Exact match to ``policy_postprocessor.json``: clamp [-1, 1] + masked quantile unnormalize."""

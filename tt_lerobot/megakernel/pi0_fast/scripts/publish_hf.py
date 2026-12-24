@@ -123,15 +123,15 @@ def main() -> None:
         stages_summary=[
             (
                 "VISION (`ttnn.generic_op`, 11×10 / 12×10)",
-                "27-layer SigLIP-SO400M (`1152` width, HiFi3 matmuls & attention, folded LayerNorms) + multimodal projector.",
+                "27-layer SigLIP-SO400M (`1152` width, `ROW_MOP` + `k_steps`, depth-4 `trid` weight feeder, 2-row batched FlashAttn, `bfp8` intermediates, folded LayerNorms) + multimodal projector.",
             ),
             (
                 "PREFIX (`ttnn.generic_op`, 11×10 / 12×10)",
-                "Language embedding + full 18-layer PaliGemma-2B prefill (`PE_RUN_LAST_MLP=1`, 320 ops including Layer 17 `o_proj + RMS2 + GeGLU + down + final RMSNorm`), writing all 18 bfp8 K/V caches to fixed DRAM buffers and extracting the BOS hidden state to `out_hidden`.",
+                "Language embedding + full 18-layer PaliGemma-2B prefill (`PE_RUN_LAST_MLP=1`, 1-pass non-chunked `W_VATTN`, 1-row `W_VFINAL`), writing all 18 `bfp8` K/V caches directly into permanent L1 (`~78 KB/core`) and extracting the BOS hidden state (`~20.5 ms` combined VISION+PREFIX).",
             ),
             (
                 "FAST_DECODE (`ttnn.generic_op`, 11×10 / 12×10)",
-                "Single-trace persistent 1-token 18-layer Gemma-2B KV-cache decode megakernel (`D_T=64, H_Q=8, H_KV=1, DH_T=8, MLP_T=512`, HiFi3, 8-bank direct streaming, 7-chunk flash attention over `[prefix_kv (bfp8) | decode_kv (bf16)]`) + exact fp32 FAST-vocab `lm_head` argmax until stop token `|` + FAST DCT detokenizer.",
+                "Zero-global-barrier persistent multi-token 18-layer Gemma-2B autoregressive loop captured in ONE unified Metal trace with VISION+PREFIX: dynamic 1-column-per-DRAM-bank topology (`428.7 GB/s` sustained, `4.93–4.94 ms/tok`), continuous depth-8 `trid` `bfp8` streaming, overlapped RMSNorm & L1 `pre_kv` prefetch, and on-device `bf16` HiFi4 `FastVocabLMHead` + IEEE-754 greedy argmax with early `|` EOS exit.",
             ),
         ],
         compiled_params=[

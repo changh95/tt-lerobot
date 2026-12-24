@@ -126,24 +126,15 @@ def run_benchmark_and_demo(
         stages_summary=[
             (
                 "Stage 1 (`MOLMO_VISION`, `ttnn.generic_op`)",
-                "25-layer SigLIP-1152 (`378x378`, `27x27=729` patches padded to 768, fusing layers 24 & 18) "
-                "+ 2x2 masked attention pooling (`196` tokens/cam, `16` heads, fp32 softmax) "
-                "+ SwiGLU projector (`1152 -> 9728 -> 2560`, folding `wte[image_patch_id]` as output bias).",
+                "2-camera batched 25-layer SigLIP-1152 (`378x378` in one pass, depth-8 `trid` feeder, 96-core 4-row blocked `ROW_MOP` FlashAttn, deg-6 Horner GELU) + `bfp8` 2x2 attention pooling + SwiGLU projector (`13.49 ms`).",
             ),
             (
                 "Stage 2 (`MOLMO_PREFIX`, `ttnn.generic_op`)",
-                "Interleaved Vision+Token embed + 36-layer Qwen3-4B VLM (`hidden=2560`, `H_Q=32`, `H_KV=8`, "
-                "GQA 4:1, `head_dim=128`, QK-RMSNorm, RoPE `theta=5e6`, SwiGLU `9728`, causal + image-block "
-                "bidirectional attention mask) writing 36 per-layer K/V caches `[P, 1024]`.",
+                "Interleaved Vision+Token embed + 36-layer Qwen3-4B VLM (`99` active cores `NB=9` eliminating the `p576` cliff, 100% FPU fused `W_VQKV+QK-Norm+RoPE`, 1D row `bfp8` KV multicast, 2-row blocked `ROW_MOP` `W_VATTN`; `24.03 ms` @ `p512`).",
             ),
             (
                 "Stage 3 (`MOLMO_EXPERT`, `ttnn.generic_op`)",
-                "One-time 36-layer Context K/V projection (`1024 -> 768` + `RMSNorm(768)` + per-head `k_norm`) "
-                "+ runtime `N` Euler steps (`1..16`, zero trace recapture via fixed-address 64 B `ctrl` + "
-                "precomputed AdaLN `mod_tab`) of `action_embed` (`32 -> 768`) + 36-layer AdaLN-Zero DiT "
-                "(`hidden=768`, `8` heads, `head_dim=96`, self-attn w/ QK-RMSNorm & exact 96D RoPE via `P_ROT96`, "
-                "cross-attn w/ Q-RMSNorm, SwiGLU `3072`) + masked `final_layer` (`768 -> 32`), all 3 stages "
-                "captured in one Metal trace per prompt bucket.",
+                "Zero-global-barrier 4-Band Disjoint Linked Multi-Hub 36L AdaLN-Zero DiT (`13.09 ms` @ `N=8`, `274.6 GB/s`): fused 2-row `PreCtx` directly into permanent distributed L1 `bfp8` `CB_KV_L1`, continuous depth-8 `trid` weight ring, L1 compact 1-row `VEC`/`MOD_TAB` & pinned `CB_ROPE96`, 24-core 3-way split-K cross-attn, and 64B DRAM `ctrl` for zero-recapture runtime `N` Euler steps.",
             ),
         ],
         compiled_params=[

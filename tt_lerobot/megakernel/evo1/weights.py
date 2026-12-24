@@ -463,19 +463,28 @@ def pack_pair_striped_arena(
         nq = kt // piece
         total_pages = np_pairs * nq
         pages_per_bank = (total_pages + N_DRAM_BANKS - 1) // N_DRAM_BANKS
-        pt = 2 * piece
-        region = torch.zeros(N_DRAM_BANKS, pages_per_bank, pt, TILE, TILE, dtype=torch.float32)
-        for p in range(np_pairs):
-            c0 = col_fn(p, 0)
-            c1 = col_fn(p, 1)
-            for q in range(nq):
-                g = p * nq + q
-                b = g % N_DRAM_BANKS
-                s = g // N_DRAM_BANKS
-                k0 = q * piece
-                k1 = k0 + piece
-                region[b, s, 0::2] = wt[k0:k1, c0]
-                region[b, s, 1::2] = wt[k0:k1, c1]
+        if col_fn is None:
+            # Single-column (ct_dim=1) packing: each page holds `piece` tiles of column `p`
+            region = torch.zeros(N_DRAM_BANKS, pages_per_bank, piece, TILE, TILE, dtype=torch.float32)
+            for p in range(np_pairs):
+                for q in range(nq):
+                    g = p * nq + q
+                    k0 = q * piece
+                    region[g % N_DRAM_BANKS, g // N_DRAM_BANKS] = wt[k0 : k0 + piece, p]
+        else:
+            pt = 2 * piece
+            region = torch.zeros(N_DRAM_BANKS, pages_per_bank, pt, TILE, TILE, dtype=torch.float32)
+            for p in range(np_pairs):
+                c0 = col_fn(p, 0)
+                c1 = col_fn(p, 1)
+                for q in range(nq):
+                    g = p * nq + q
+                    b = g % N_DRAM_BANKS
+                    s = g // N_DRAM_BANKS
+                    k0 = q * piece
+                    k1 = k0 + piece
+                    region[b, s, 0::2] = wt[k0:k1, c0]
+                    region[b, s, 1::2] = wt[k0:k1, c1]
         for b in range(N_DRAM_BANKS):
             bank_chunks[b].append(region[b].reshape(-1, TILE, TILE))
     return torch.stack([torch.cat(bank_chunks[b], dim=0) for b in range(N_DRAM_BANKS)], dim=0)

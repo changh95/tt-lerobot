@@ -332,38 +332,42 @@ def load_smolvla_weights(repo_or_dir: str = "lerobot/smolvla_libero") -> SmolVLA
 
 
 def pack_pair_striped_arena(
-    ops_spec: Sequence[Tuple[torch.Tensor, int, int, Any]],
+    ops_spec: Sequence[Tuple],
+    *,
+    dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    """Pack a sequence of matmul ops into one 8-bank striped ``[8, T_per_bank, 32, 32]`` bf16 arena.
+    """Pack a sequence of matmul ops into one 8-bank striped ``[8, T_per_bank, 32, 32]`` arena.
 
-    Each entry in ``ops_spec`` is ``(w_kn [K, N], np_pairs, piece, pair_col_fn)``.
-    For each op, global page ``g = p * nq + q`` (`p in 0..np-1`, `q in 0..nq-1`) holds
-    ``2 * piece`` tiles: for `k in 0..piece-1`, `[W(q*piece + k, col(p, 0)), W(q*piece + k, col(p, 1))]`.
-    Pages are striped over the 8 DRAM banks: page `g` goes to bank `g % 8`, slot `g // 8` inside
-    that op's bank-aligned region!
+    Each entry in ``ops_spec`` is ``(w_kn [K, N], np_items, piece, col_fn)`` (default ``ct_dim=2``)
+    or ``(w_kn, np_items, piece, col_fn, ct_dim)`` (``ct_dim`` in {1, 2}).
+    For each op, global page ``g = p * nq + q`` holds ``ct_dim * piece`` tiles interleaved across
+    ``ct_dim`` columns per ``k``. Pages are striped over the 8 DRAM banks: bank ``g % 8``, slot ``g // 8``.
     """
     bank_chunks: List[List[torch.Tensor]] = [[] for _ in range(N_DRAM_BANKS)]
-    for w_kn, np_pairs, piece, col_fn in ops_spec:
-        wt = w_tiles(w_kn.to(torch.bfloat16))  # [Kt, Nt, 32, 32]
+    for spec in ops_spec:
+        if len(spec) == 4:
+            w_kn, np_items, piece, col_fn = spec
+            ct_dim = 2
+        else:
+            w_kn, np_items, piece, col_fn, ct_dim = spec
+        wt = w_tiles(w_kn.to(dtype))  # [Kt, Nt, 32, 32]
         kt = wt.shape[0]
         assert kt % piece == 0, (kt, piece)
         nq = kt // piece
-        total_pages = np_pairs * nq
+        total_pages = np_items * nq
         pages_per_bank = (total_pages + N_DRAM_BANKS - 1) // N_DRAM_BANKS
-        pt = 2 * piece
-        region = torch.zeros(N_DRAM_BANKS, pages_per_bank, pt, TILE, TILE, dtype=torch.bfloat16)
-        for p in range(np_pairs):
-            c0 = col_fn(p, 0)
-            c1 = col_fn(p, 1)
+        pt = ct_dim * piece
+        region = torch.zeros(N_DRAM_BANKS, pages_per_bank, pt, TILE, TILE, dtype=dtype)
+        for p in range(np_items):
+            cols = [col_fn(p, t) for t in range(ct_dim)]
             for q in range(nq):
                 g = p * nq + q
                 b = g % N_DRAM_BANKS
                 s = g // N_DRAM_BANKS
                 k0 = q * piece
                 k1 = k0 + piece
-                # Interleave [c0, c1] per k: matches llk_unpack_AB_matmul(..., 2*k, 2, rp, kt)
-                region[b, s, 0::2] = wt[k0:k1, c0]
-                region[b, s, 1::2] = wt[k0:k1, c1]
+                for t in range(ct_dim):
+                    region[b, s, t::ct_dim] = wt[k0:k1, cols[t]]
         for b in range(N_DRAM_BANKS):
             bank_chunks[b].append(region[b].reshape(-1, TILE, TILE))
     return torch.stack([torch.cat(bank_chunks[b], dim=0) for b in range(N_DRAM_BANKS)], dim=0)

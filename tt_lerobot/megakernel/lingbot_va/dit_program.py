@@ -46,12 +46,12 @@ CB_Q, CB_KV, CB_PEER, CB_PART, CB_TMP, CB_SS, CB_M = 6, 7, 8, 9, 10, 11, 12
 CB_OACC, CB_OCUR, CB_MACC, CB_LACC, CB_MCUR = 13, 14, 15, 16, 17
 CB_CONST, CB_SYNC, CB_OPD, CB_ARENA = 18, 19, 20, 21
 CB_ACT, CB_XRES, CB_XLOC, CB_FF, CB_QK, CB_STAT_MC = 22, 23, 24, 25, 26, 27
-CB_O16, CB_O32, CB_SUM = 28, 29, 30
+CB_O16, CB_O32, CB_SUM, CB_O8 = 28, 29, 30, 31
 
-CST_N = 25
+CST_N = 42
 OPD_BYTES = 256
 SYNC_ALLOC = 1024
-CTRL_WORDS = 64
+CTRL_WORDS = 80
 T8, T16, T32 = 1088, 2048, 4096
 
 # CTRL_BUF word indices (must match lva_defs.hpp!)
@@ -65,19 +65,21 @@ CTRL_PRED_WRITE_SLOT = 6
 CTRL_G_POS_BITS = 7
 CTRL_G_NEG_BITS = 8
 CTRL_DELTA0 = 10
+CTRL_KV_BITS0 = 62
+CTRL_PRED_KV_BITS0 = 67
 
 
 def make_constants_tensor(device):
-    """Build static 25-tile ``CB_CONST`` bf16 tensor on Blackhole DRAM."""
+    """Build static 26-tile ``CB_CONST`` bf16 tensor on Blackhole DRAM."""
     import ttnn
 
     ct = torch.zeros(CST_N, TILE, TILE, dtype=torch.float32)
     ct[0] = 1.0  # CST_ONES
     ct[1] = torch.eye(TILE)  # CST_IDENT
     ct[2] = 0.0  # CST_ZERO
-    ct[3][:, 0:8] = 1.0  # CST_L0
-    ct[4][:, 8:16] = 1.0  # CST_L1
-    ct[5][0, :] = 1.0  # CST_B0 (exact 1.0; scaled by fp32 1/3072 in TRISC!)
+    ct[3][:, 0] = 1.0  # CST_L0: sum across cols -> col 0
+    ct[4][:, 1] = 1.0  # CST_L1: sum across cols -> col 1
+    ct[5][0, :] = 1.0  # CST_B0 (legacy alias)
     ct[6][8, :] = 1.0  # CST_B1
     for k in range(6):
         ct[7 + k][:, k] = 1.0  # CST_E0..E5: row k (t=t_s) broadcast to all 32 rows
@@ -85,6 +87,11 @@ def make_constants_tensor(device):
         # CST_EF0..EF5: rows 0..3 pick row 6+k (t=0), rows 4..31 pick row k (t=t_s) (Action is_first)
         ct[19 + k][:4, 6 + k] = 1.0
         ct[19 + k][4:, k] = 1.0
+    # CST_ACT_MSK (tile 25): cols 0..15 = 0.0, cols 16..31 = -1e4 (Action half-valid KV tile mask!)
+    ct[25][:, C.ACT_TOKENS_PER_CHUNK :] = C.MASK_NEG
+    # CST_R0..R15 (tiles 26..41): 1.0 in row k (all 32 cols) -> extract compact stat col k from P^T!
+    for k in range(16):
+        ct[26 + k][k, :] = 1.0
     return ttnn.from_torch(
         ct.to(torch.bfloat16).reshape(-1, TILE).contiguous(),
         dtype=ttnn.bfloat16,
@@ -92,6 +99,16 @@ def make_constants_tensor(device):
         device=device,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
+
+
+def _pack_kv_codes(codes: Optional[List[int]], active_kv: int) -> List[int]:
+    words = [0, 0, 0, 0, 0]
+    if codes is None:
+        # Default interleaved [4 video (1), 1 action (2)] pattern for warmup/benchmarking!
+        codes = [2 if (kt % C.TILES_PER_COMMITTED_CHUNK == C.VID_MT_SINGLE) else 1 for kt in range(active_kv)]
+    for kt, code in enumerate(codes[: C.MAX_KV_TILES]):
+        words[kt >> 4] |= (int(code) & 3) << ((kt & 15) << 1)
+    return words
 
 
 def build_ctrl_tensor(
@@ -105,8 +122,10 @@ def build_ctrl_tensor(
     pred_write_slot: int = 0,
     guidance_scale: float = 1.0,
     deltas: Optional[torch.Tensor] = None,
+    kv_codes: Optional[List[int]] = None,
+    pred_kv_codes: Optional[List[int]] = None,
 ):
-    """Build host ``[1, 64]`` uint32 ROW_MAJOR control block for fixed-address ``CTRL_BUF``."""
+    """Build host ``[1, 80]`` uint32 ROW_MAJOR control block for fixed-address ``CTRL_BUF``."""
     import ttnn
 
     w = torch.zeros(CTRL_WORDS, dtype=torch.int64)
@@ -125,8 +144,12 @@ def build_ctrl_tensor(
         w[CTRL_G_NEG_BITS] = f32_bits(0.0)
     if deltas is not None:
         d_list = deltas.float().reshape(-1).tolist()
-        for i, dv in enumerate(d_list[: CTRL_WORDS - CTRL_DELTA0]):
+        for i, dv in enumerate(d_list[: CTRL_KV_BITS0 - CTRL_DELTA0]):
             w[CTRL_DELTA0 + i] = f32_bits(dv)
+    for i, bw in enumerate(_pack_kv_codes(kv_codes, int(active_kv))):
+        w[CTRL_KV_BITS0 + i] = bw
+    for i, bw in enumerate(_pack_kv_codes(pred_kv_codes if pred_kv_codes is not None else kv_codes, int(pred_active_kv))):
+        w[CTRL_PRED_KV_BITS0 + i] = bw
     t_i32 = w.to(torch.uint32).view(torch.int32).reshape(1, CTRL_WORDS).contiguous()
     return ttnn.from_torch(t_i32, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
 
@@ -251,11 +274,11 @@ class WanDiTWeightsOnDevice:
                 ),
             )
 
-        # 4. Head-first streaming KV cache (30 layers x 2 CFG x 24 heads x 80 tiles x 128 dims bf16 = 1.84 GB)
+        # 4. Head-first streaming bfp8 KV cache (30 layers x 2 CFG x 24 heads x 80 tiles x 128 dims bfp8 = 0.98 GB!)
         kv_rows = C.NUM_LAYERS * 2 * C.NUM_HEADS * C.MAX_KV_TILES * TILE
-        self.k_cache = alloc("lva/k_cache", [kv_rows, C.HEAD_DIM], ttnn.bfloat16)
-        self.v_cache = alloc("lva/v_cache", [kv_rows, C.HEAD_DIM], ttnn.bfloat16)
-        self.kv_mask = alloc("lva/kv_mask", [TILE, C.MAX_KV_TILES * TILE], ttnn.bfloat16)
+        self.k_cache = alloc("lva/k_cache", [kv_rows, C.HEAD_DIM], ttnn.bfloat8_b)
+        self.v_cache = alloc("lva/v_cache", [kv_rows, C.HEAD_DIM], ttnn.bfloat8_b)
+        self.kv_mask = alloc("lva/kv_mask", [TILE, TILE], ttnn.bfloat16)  # unused dummy (2-bit codes in CTRL_BUF!)
 
         # 5. Precomputed pad-collapsed Text Cross-Attention KV (30 x 2 x 24 x 64 x 128 bf16 = 47 MB)
         txt_rows = C.NUM_LAYERS * 2 * C.NUM_HEADS * C.TXT_KV_SLOTS
@@ -381,7 +404,7 @@ class WanDiTStageProgram:
         self.action_mode = int(action_mode)
         self.kv_commit = int(kv_commit)
 
-        # Arena covers max(K_REDUCE_L1 = 416 KB for MT=8, K_ATTN1 = 402 KB for all MT)
+        # Arena covers max(K_FF1 = 400 KB w/ W_SLOTS=4 + 2*5*MT CB_PART, K_ATTN1 = 330 KB w/ 4-way Split-K)
         self.arena_bytes = 425_984
 
         self._noc: Dict[Tuple[int, int], Tuple[int, int]] = {}
@@ -516,6 +539,7 @@ class WanDiTStageProgram:
             cbd(SYNC_ALLOC, CB_SYNC, bf16, SYNC_ALLOC),
             cbd(2 * OPD_BYTES, CB_OPD, bf16, OPD_BYTES),
             cbd(T8, CB_W8, bfp8, T8),
+            cbd(T8, CB_O8, bfp8, T8),
         ]
         # Virtual descriptors (each re-pointed into CB_ARENA at runtime; NEVER alias across distinct producer/mode groups!)
         for idx in (CB_W16, CB_S16, CB_O16):
@@ -553,19 +577,19 @@ class WanDiTStageProgram:
                 ],
             )
         )
-        # Static L1 arenas & persistent owner buffers
+        # Static L1 arenas & persistent owner buffers (bfp8 CB_ACT/CB_XLOC/CB_FF cuts K-block NoC traffic by 1.88x!)
         cbs.append(cbd(self.arena_bytes, CB_ARENA, bf16, self.arena_bytes))
-        cbs.append(cbd(2 * C.K_BLOCK * self.mt * T16, CB_ACT, bf16, T16))
+        cbs.append(cbd(3 * C.K_BLOCK * self.mt * T8, CB_ACT, bfp8, T8))
         cbs.append(cbd(2 * self.mt * T32, CB_XRES, fp32, T32))
-        cbs.append(cbd(self.mt * T16, CB_XLOC, bf16, T16))
-        # Aliased CB_FF (5*MT bf16) & CB_QK (2*MT fp32); round up to T32 (4096 B) multiple for odd MT!
-        ff_bytes = ((5 * self.mt * T16 + T32 - 1) // T32) * T32
+        cbs.append(cbd(self.mt * T8, CB_XLOC, bfp8, T8))
+        # Aliased CB_FF (5*MT bfp8) & CB_QK (2*MT fp32): lcm(1088, 4096) = 69,632 B (64 bfp8 tiles, 17 fp32 tiles)!
+        ff_bytes = 69_632
         cbs.append(
             ttnn.CBDescriptor(
                 total_size=ff_bytes,
                 core_ranges=cores,
                 format_descriptors=[
-                    ttnn.CBFormatDescriptor(buffer_index=CB_FF, data_format=bf16, page_size=T16),
+                    ttnn.CBFormatDescriptor(buffer_index=CB_FF, data_format=bfp8, page_size=T8),
                     ttnn.CBFormatDescriptor(buffer_index=CB_QK, data_format=fp32, page_size=T32),
                 ],
             )

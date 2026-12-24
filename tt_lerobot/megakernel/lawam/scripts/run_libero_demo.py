@@ -56,7 +56,7 @@ def main() -> None:
         for _ in range(2):
             model.predict_chunk(z, z, "pick up the black bowl and place it on the plate", num_steps=args.num_steps, seed=0)
 
-        call_state = {"ep_idx": 0, "call_idx": 0}
+        call_state: Dict[str, Any] = {"ep_idx": 0, "call_idx": 0, "device_ms": [], "e2e_ms": []}
 
         def reset_fn() -> None:
             call_state["ep_idx"] += 1
@@ -74,7 +74,9 @@ def main() -> None:
                 seed=seed,
                 postprocess=True,
             )
-            return res["actions"], res["device_ms"]
+            call_state["device_ms"].append(float(res["device_ms"]))
+            call_state["e2e_ms"].append(float(res["e2e_ms"]))
+            return res["actions"], res["e2e_ms"]
 
         backend_stamp = (
             f"ttnn.generic_op modular persistent megakernel (6 stages, 1 Metal trace/bucket, "
@@ -96,11 +98,26 @@ def main() -> None:
             fps=20,
             reset_fn=reset_fn,
         )
+        dev_arr = np.asarray(call_state["device_ms"], dtype=np.float64)
+        e2e_arr = np.asarray(call_state["e2e_ms"], dtype=np.float64)
+        if dev_arr.size:
+            manifest["device_ms_median"] = round(float(np.median(dev_arr)), 2)
+            manifest["device_ms_p10"] = round(float(np.percentile(dev_arr, 10)), 2)
+            manifest["device_ms_p90"] = round(float(np.percentile(dev_arr, 90)), 2)
+            manifest["e2e_ms_median"] = round(float(np.median(e2e_arr)), 2)
+            manifest["e2e_ms_p10"] = round(float(np.percentile(e2e_arr, 10)), 2)
+            manifest["e2e_ms_p90"] = round(float(np.percentile(e2e_arr, 90)), 2)
+            manifest_path = out_dir / "manifest.json"
+            if manifest_path.exists():
+                manifest_path.write_text(json.dumps(manifest, indent=2))
         print(
             f"\n[SUMMARY] LIBERO-Spatial: {manifest['n_success']}/{manifest['n_episodes']} "
             f"({manifest['success_rate_pct']:.1f}%, CI95={manifest['wilson_ci95_pct']}) | "
-            f"median={manifest['infer_ms_median']:.2f} ms (p10={manifest['infer_ms_p10']:.2f}, "
-            f"p90={manifest['infer_ms_p90']:.2f}, calls={manifest['policy_calls_total']})",
+            f"device_ms={manifest.get('device_ms_median', 0.0):.2f} "
+            f"(p10={manifest.get('device_ms_p10', 0.0):.2f}, p90={manifest.get('device_ms_p90', 0.0):.2f}) | "
+            f"e2e_ms={manifest.get('e2e_ms_median', manifest['infer_ms_median']):.2f} "
+            f"(p10={manifest.get('e2e_ms_p10', manifest['infer_ms_p10']):.2f}, "
+            f"p90={manifest.get('e2e_ms_p90', manifest['infer_ms_p90']):.2f}, calls={manifest['policy_calls_total']})",
             flush=True,
         )
 

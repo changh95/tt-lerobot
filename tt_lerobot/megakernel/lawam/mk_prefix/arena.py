@@ -86,9 +86,21 @@ def column_stream(
 
 
 def layer_arena(lw: Dict[str, torch.Tensor], g: G.Geometry) -> torch.Tensor:
+    """Return ``[8, T_bank, 32, 32]`` page-striped across all 8 DRAM banks (page ``p`` -> bank ``p & 7``, offset ``p >> 3``)."""
     t = layer_tiles(lw)
     tiles = torch.cat([column_stream(lw, c, t, gupk=g.gupk, vfirst=g.kvg) for c in g.cols])
-    return tilize(tiles).reshape(-1, G.PAGE_TILES * 1024).contiguous()
+    n_pages = tiles.shape[0] // G.PAGE_TILES
+    assert tiles.shape[0] == n_pages * G.PAGE_TILES
+    pb = -(-n_pages // 8)
+    pad_pages = pb * 8 - n_pages
+    if pad_pages:
+        tiles = torch.cat([tiles, torch.zeros(pad_pages * G.PAGE_TILES, TILE, TILE, dtype=tiles.dtype)], dim=0)
+    return (
+        tiles.reshape(pb, 8, G.PAGE_TILES, TILE, TILE)
+        .permute(1, 0, 2, 3, 4)
+        .contiguous()
+        .reshape(8, pb * G.PAGE_TILES, TILE, TILE)
+    )
 
 
 def row_bcast_tiles(v: torch.Tensor) -> torch.Tensor:

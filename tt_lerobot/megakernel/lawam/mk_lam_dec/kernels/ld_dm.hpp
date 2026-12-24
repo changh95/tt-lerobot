@@ -12,8 +12,8 @@ namespace ldx {
 
 constexpr uint32_t C = get_compile_time_arg_val(CT_C);
 constexpr uint32_t SLOTS = get_compile_time_arg_val(CT_SLOTS);
-constexpr uint32_t T16 = 2048, T32 = 4096;
-constexpr uint32_t PAGE_BYTES = PAGE_TILES * T16;
+constexpr uint32_t T8 = 1088, T16 = 2048, T32 = 4096;
+constexpr uint32_t PAGE_BYTES = PAGE_TILES * T8;
 constexpr uint32_t STAGE_PAGE = HD_T * T16;
 static_assert(C >= 8 && C <= C_MAX, "grid columns");
 
@@ -44,11 +44,11 @@ FORCE_INLINE uint64_t mcast_addr(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t
         DYNAMIC_NOC_X(1, x1), DYNAMIC_NOC_Y(1, y1), DYNAMIC_NOC_X(1, x0), DYNAMIC_NOC_Y(1, y0), addr);
 }
 
-FORCE_INLINE uint32_t ring_outstanding_tiles() {
+FORCE_INLINE uint32_t ring_outstanding_tiles(uint32_t cb = CB_W) {
     invalidate_l1_cache();
     asm volatile("" ::: "memory");
-    const uint16_t received = (uint16_t)get_cb_tiles_received_ptr(CB_W)[0];
-    const uint16_t acked = (uint16_t)reg_read((uintptr_t)get_cb_tiles_acked_ptr(CB_W));
+    const uint16_t received = (uint16_t)get_cb_tiles_received_ptr(cb)[0];
+    const uint16_t acked = (uint16_t)reg_read((uintptr_t)get_cb_tiles_acked_ptr(cb));
     return (uint16_t)(received - acked);
 }
 

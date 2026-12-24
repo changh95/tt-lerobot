@@ -183,17 +183,19 @@ def describe(op: int, ps: PShape) -> Op:
     elif what == W_PROJ:  # noqa: F821
         mm(MM_R, ps.s_m, S_R, S_D, V_D // 2, S_PIECE, E_BIAS, 0, 1)  # noqa: F821
     elif what == W_VQKV:  # noqa: F821
-        mm(MM_R, ps.mt, ps.rv, V_D, V_NQKV // 2, V_PIECE, E_ROPE, 1, 1)  # noqa: F821
+        mm(MM_R, ps.mt, ps.rv, V_D, V_NQKV // 2, V_PIECE, E_ROPE, 1, 0)  # noqa: F821
     elif what == W_VO:  # noqa: F821
-        mm(MM_R, ps.mt, ps.rv, V_D, V_D // 2, V_PIECE, E_RES, 0, 1)  # noqa: F821
+        mm(MM_R, ps.mt, ps.rv, V_D, V_D // 2, V_PIECE, E_RES, 0, 0)  # noqa: F821
     elif what == W_VGU:  # noqa: F821
-        mm(MM_R, ps.mt, ps.rv, V_D, V_I, V_PIECE, E_GEGLU, 0, 1)  # noqa: F821
+        mm(MM_R, ps.mt, ps.rv, V_D, V_I, V_PIECE, E_GEGLU, 0, 0)  # noqa: F821
     elif what == W_VDOWN:  # noqa: F821
-        mm(MM_S, ps.mt, ps.rv, V_I, V_D // 2, V_PIECE, E_RES, 0, 1)  # noqa: F821
+        mm(MM_S, ps.mt, ps.rv, V_I, V_D // 2, V_PIECE, E_RES, 0, 0)  # noqa: F821
     elif what in (W_SLN1, W_SLN2, W_POSTLN):  # noqa: F821
         o.kind, o.nkind, o.nk, o.items = K_NORM, N_LN, S_D, ps.s_m * NCG_S  # noqa: F821
-    elif what in (W_VRMS1, W_VRMS2, W_VFINAL):  # noqa: F821
+    elif what in (W_VRMS1, W_VRMS2):  # noqa: F821
         o.kind, o.nkind, o.nk, o.items = K_NORM, N_RMS, V_D, ps.mt * ps.ncg  # noqa: F821
+    elif what == W_VFINAL:  # noqa: F821
+        o.kind, o.nkind, o.nk, o.items = K_NORM, N_RMS, V_D, ps.ncg  # noqa: F821
     elif what == W_SATTN:  # noqa: F821
         o.kind, o.items = K_ATTN, ps.img * S_HEADS * 3  # noqa: F821
     elif what == W_VATTN:  # noqa: F821
@@ -268,6 +270,18 @@ def _al(b: int) -> int:
     return (b + 63) & ~63
 
 
+def in0_is_bfp8(what: int) -> bool:
+    return what in (W_SQKV, W_SO, W_SFC1, W_SFC2, W_PROJ, W_VDOWN)  # noqa: F821
+
+
+def mm_s_grp(rp: int) -> int:
+    return 4 if rp <= 3 else 2
+
+
+def mm_in0_slots(rp: int) -> int:
+    return 2 * mm_s_grp(rp)
+
+
 def layout(o: Op, ps: PShape) -> Dict[str, int]:
     y: Dict[str, int] = {}
     a = 0
@@ -279,12 +293,13 @@ def layout(o: Op, ps: PShape) -> Dict[str, int]:
 
     if o.kind == K_MM:  # noqa: F821
         rp = o.rpb
-        y["in0_bytes"] = IN0_SLOTS * mm_in0_page_tiles(o) * T8 if o.mode == MM_S else rp * o.kt * T16  # noqa: F821
+        in0_tb = T8 if in0_is_bfp8(o.what) else T16
+        y["in0_bytes"] = mm_in0_slots(rp) * mm_in0_page_tiles(o) * T8 if o.mode == MM_S else rp * o.kt * in0_tb  # noqa: F821
         take("in0", y["in0_bytes"])
         y["w_slots"] = min(8, W_BUDGET // mm_page_bytes(o))
         take("w", y["w_slots"] * mm_page_bytes(o))
         take("s16", (8 * (ps.mt // ps.rv) if ps.mt // ps.rv > 3 else 24) * T16)
-        take("s32", 4 * rp * T32)
+        take("s32", 4 * rp * (T32 if o.what >= W_VRMS1 else T16))  # noqa: F821
         take("o16", 4 * rp * T16)
         take("o8", 4 * rp * T8)
         take("o32", 4 * rp * T32)
@@ -292,37 +307,35 @@ def layout(o: Op, ps: PShape) -> Dict[str, int]:
             take("part", (4 if rp > 4 else 3) * 2 * rp * T32)
         elif o.epi == E_ROPE and ps.mt // ps.rv > 3:  # noqa: F821
             take("part", 2 * rp * T32)
-        stage = max(mm_page_bytes(o), rp * o.piece * T16)
+        stage = max(mm_page_bytes(o), rp * o.piece * in0_tb)
         if o.mode == MM_S:  # noqa: F821
             stage = max(stage, mm_in0_page_tiles(o) * T8)
         y["stage_bytes"] = stage
         y["stage"] = 0
     elif o.kind == K_NORM:  # noqa: F821
-        take("x32", o.nk * T32)
-        take("o16", (24 if ps.norm_rounds == 2 else 8) * T16)
+        take("x32", o.nk * (T32 if o.what >= W_VRMS1 else T16))  # noqa: F821
+        take("o16", (24 if ps.norm_rounds == 2 else 8) * (T16 if o.what >= W_VRMS1 else T8))  # noqa: F821
         take("scr", 2 * T32)
         take("r", 2 * (NCG_S if o.nkind == N_LN else ps.ncg) * ps.norm_rounds * T32)  # noqa: F821
         take("o32", 2 * T32)
         take("cst", PC_N * T16)  # noqa: F821
     elif o.kind == K_ATTN:  # noqa: F821
         v = o.what == W_VATTN  # noqa: F821
-        take("q", (2 * V_DH if v else 3 * S_DH) * T16)  # noqa: F821
-        take("kv", 2 * ps.ptv * V_DH * T8 if v else 2 * S_NK * S_DH * T16)  # noqa: F821
+        ss_n = ps.ptv if v else 16
+        dh = V_DH if v else S_DH  # noqa: F821
+        take("q", 2 * V_DH * T16 if v else 3 * S_DH * T8)  # noqa: F821
+        take("kv", 2 * (ps.ptv * V_DH if v else S_NK * S_DH) * T8)  # noqa: F821
         take("msk", (ps.ptv if v else 1) * T16)
-        take("ss", 8 * T16)
-        take("m", T16)
+        take("ss", ss_n * T16)
+        take("m", (1 if v else 2) * T16)
         take("mf", T16)
         take("l", T32)
-        np_ = ps.v_np if v else -(-S_NK // S_CH)
-        dh = V_DH if v else S_DH  # noqa: F821
-        take("op", 2 * np_ * dh * T16)
-        take("pm", 2 * np_ * T16)
-        take("pl", 2 * np_ * T32)
-        take("d", np_ * T32)
-        take("o16", 2 * dh * T16)
+        take("op", ss_n * T16)
+        take("pm", T16)
+        take("pl", (1 if v else 2) * T32)
+        take("d", T32)
+        take("o16", 2 * dh * (T16 if v else T8))
         take("cst", PC_N * T16)  # noqa: F821
-        if v and ps.merge_spill:
-            take("part", 8 * T32)
     elif o.kind == K_EMBED:  # noqa: F821
         take("tok", max(ps.ntok * 4, 64))
         take("rm", 16 * T16)

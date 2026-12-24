@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// pi0 expert megakernel, BRISC (NoC 1): exchanges, 2D causal state/action mask load, state_in load,
-// 2-phase H0 suffix embedding relay (h_at -> x_new), KV chunk prefetch, and output writeback.
+// pi0 expert megakernel, BRISC (NoC 1): exchanges, 2D causal state/action mask load,
+// boot-once owner state_in + owner_side load, distributed 32-Owner W_at2 relay (h_at -> x_new),
+// KV chunk prefetch, and output writeback.
 #include "mk_dm.hpp"
 
 using namespace mk;
@@ -28,6 +29,8 @@ constexpr auto acc_out = TensorAccessorArgs<acc_noise.next_compile_time_args_off
 constexpr auto acc_const = TensorAccessorArgs<acc_out.next_compile_time_args_offset()>();
 constexpr auto acc_dbg = TensorAccessorArgs<acc_const.next_compile_time_args_offset()>();
 constexpr auto acc_state = TensorAccessorArgs<acc_dbg.next_compile_time_args_offset()>();
+constexpr auto acc_oside = TensorAccessorArgs<acc_state.next_compile_time_args_offset()>();
+constexpr auto acc_ctrl = TensorAccessorArgs<acc_oside.next_compile_time_args_offset()>();
 
 #define WAIT_GE(word, value, tag)      \
     do {                               \
@@ -52,6 +55,7 @@ FORCE_INLINE void mcast_round(
     const Rect& r, uint32_t src, uint32_t dst, uint32_t bytes, uint32_t src_word, uint32_t flag_word, uint32_t value) {
     if (bytes) {
         noc_async_write_multicast(src, mcast_addr(r.x0, r.y0, r.x1, r.y1, dst), bytes, r.n, true /* linked */);
+        noc_async_writes_flushed();
     }
     *sync_ptr(src_word) = value;
     noc_semaphore_set_multicast(sync_addr(src_word), mcast_addr(r.x0, r.y0, r.x1, r.y1, sync_addr(flag_word)), r.n);
@@ -197,21 +201,35 @@ FORCE_INLINE void send_part() {
 
 void compute_gen(uint32_t g) {
     const uint32_t l = g % N_LAYERS;
+    const uint32_t s = g / N_LAYERS;
     const uint32_t in0 = cb_base(CB_IN0);
-    // 1. x round
-    if (me.has(R_PAIR) || me.has(R_OWNER)) {
+    // 0. distributed W_at2 on 32 Owners at step start (l == 0)
+    if (me.has(R_OWNER) && l == 0) {
+        dbg_mark(g, 0);
+        WAYPOINT("OHRS");
+        cb_reserve_back(CB_IN0, IN0_PAGES);
+        inc_at(me.h0x, me.h0y, S_HAT_RDY);
+        WAIT_GE(S_HAT_FLAG, s + 1, "OHFG");
+        cb_push_back(CB_IN0, IN0_PAGES);
+        WAYPOINT("OXNS");
+        cb_wait_front(CB_XS, RT);
+        for (uint32_t r = 0; r < RT; ++r) {
+            write_to(get_read_ptr(CB_XS) + r * T16, me.h0x, me.h0y, in0 + (r * 32 + me.n) * T16, T16);
+        }
+        noc_async_write_barrier();
+        inc_at(me.h0x, me.h0y, S_XN_ARR);
+        cb_pop_front(CB_XS, RT);
+    }
+    // 1. x round (40 R_PAIR cores ONLY — Owners already keep x_new in CB_XRES!)
+    if (me.has(R_PAIR)) {
         dbg_mark(g, 1);
         WAYPOINT("XRSV");
         cb_reserve_back(CB_IN0, IN0_PAGES);
         inc_at(me.h0x, me.h0y, S_X_RDY);
-        if (me.has(R_PAIR) || l == 0) {
-            WAIT_GE(S_X_FLAG, g + 1, "XFLG");
-            cb_push_back(CB_IN0, IN0_PAGES);
-        }
-        if (me.has(R_PAIR)) {
-            WAIT_GE(S_R_FLAG, g + 1, "RFLG");
-            cb_push_back(CB_RTOK, 1);
-        }
+        WAIT_GE(S_X_FLAG, g + 1, "XFLG");
+        cb_push_back(CB_IN0, IN0_PAGES);
+        WAIT_GE(S_R_FLAG, g + 1, "RFLG");
+        cb_push_back(CB_RTOK, 1);
     }
     // 2. pair send
     if (me.has(R_PAIR)) {
@@ -374,13 +392,13 @@ void compute_gen(uint32_t g) {
             WAIT_GE(S_H_FLAG, g + 1, "HFLG");
             cb_push_back(CB_HG, 16 * RT);
         }
-        // 12. down partials -> owners
+        // 12. down partials -> owners (bf16!)
         dbg_mark(g, 12);
         WAYPOINT("DPSD");
         cb_wait_front(CB_DP, 4 * RT);
         for (uint32_t i = 0; i < 4; ++i) {
             write_to(
-                get_read_ptr(CB_DP) + i * RT * T32, me.ox[i], me.oy[i], cb_base(CB_RED) + me.kg * RT * T32, RT * T32);
+                get_read_ptr(CB_DP) + i * RT * T16, me.ox[i], me.oy[i], cb_base(CB_RED) + me.kg * RT * T16, RT * T16);
         }
         noc_async_write_barrier();
         for (uint32_t i = 0; i < 4; ++i) {
@@ -435,55 +453,40 @@ void run_h0() {
     const uint32_t rows[2] = {cb_base(CB_PART), cb_base(CB_HG)};
     for (uint32_t g = 0; g < me.ngen; ++g) {
         const uint32_t l = g % N_LAYERS;
+        const uint32_t s = g / N_LAYERS;
         dbg_mark(g, 20);
         if (l == 0) {
             if (g > 0) {
                 h0_gather(S_X_ARR, 32 * g);  // x_final of previous step -> TRISC h0_tail(false)
                 STAMP(1, g - 1);
             }
-            // Phase 1: TRISC h_at = silu(x_t @ W_fused_in + b_fused_in[s]) -> CB_PART/CB_HG; BRISC relays to CB_IN0
+            // Phase 1: TRISC h_at = silu(x_t @ W_fused_in + b_fused_in[s]) -> CB_PART/CB_HG
+            // Multicast h_at to the 32 Owners (me.ro) for parallel W_at2 + hoisted state_proj!
             WAYPOINT("H0P1");
             cb_wait_front(CB_PART, DH_T * (NCH - 1));
             if (RT == 2) {
                 cb_wait_front(CB_HG, 16 * RT);
             }
-            cb_reserve_back(CB_IN0, IN0_PAGES);
-            for (uint32_t r = 0; r < RT; ++r) {
-                write_to(rows[r], me.h0x, me.h0y, in0 + r * 32 * T16, 32 * T16);
-            }
-            noc_async_write_barrier();
-            cb_push_back(CB_IN0, IN0_PAGES);
-            cb_pop_front(CB_PART, DH_T * (NCH - 1));
-            if (RT == 2) {
-                cb_pop_front(CB_HG, 16 * RT);
-            }
-            // Phase 2: TRISC x_new = M_ROW0*state_proj + M_ROWS1*(h_at @ W_at2 + b_at2) -> CB_PART/CB_HG
-            WAYPOINT("H0IP");
-            cb_wait_front(CB_PART, DH_T * (NCH - 1));
-            if (RT == 2) {
-                cb_wait_front(CB_HG, 16 * RT);
-            }
-            cb_reserve_back(CB_IN0, IN0_PAGES);
-            for (uint32_t r = 0; r < RT; ++r) {
-                write_to(rows[r], me.h0x, me.h0y, in0 + r * 32 * T16, 32 * T16);
-            }
-            noc_async_write_barrier();
-            cb_push_back(CB_IN0, IN0_PAGES);
-            WAIT_GE(S_X_RDY, me.n_xrdy * (g + 1), "H0XR");
+            WAIT_GE(S_HAT_RDY, 32 * (s + 1), "H0HR");
             for (uint32_t r = 0; r < RT; ++r) {
                 noc_async_write_multicast(
                     rows[r],
-                    mcast_addr(me.rx.x0, me.rx.y0, me.rx.x1, me.rx.y1, in0 + r * 32 * T16),
+                    mcast_addr(me.ro.x0, me.ro.y0, me.ro.x1, me.ro.y1, in0 + r * 32 * T16),
                     32 * T16,
-                    me.rx.n,
+                    me.ro.n,
                     true);
             }
-            mcast_round(me.rx, 0, 0, 0, S_SRC0 + 0, S_X_FLAG, g + 1);
+            noc_async_writes_flushed();
+            mcast_round(me.ro, 0, 0, 0, S_SRC0 + 4, S_HAT_FLAG, s + 1);
             noc_async_write_barrier();
             cb_pop_front(CB_PART, DH_T * (NCH - 1));
             if (RT == 2) {
                 cb_pop_front(CB_HG, 16 * RT);
             }
+            // Gather x_new from the 32 Owners -> H0 CB_IN0, mcast to 40 R_PAIR cores + r_in
+            h0_gather(S_XN_ARR, 32 * (s + 1));
+            WAIT_GE(S_X_RDY, me.n_xrdy * (g + 1), "H0XR");
+            mcast_round(me.rx, in0, in0, X_TILES * T16, S_SRC0 + 0, S_X_FLAG, g + 1);
             WAYPOINT("H0RI");
             cb_wait_front(CB_ROUT, RT);
             mcast_round(me.rx, rout, in0 + X_TILES * T16, RT * T16, S_SRC0 + 1, S_R_FLAG, g + 1);
@@ -516,7 +519,7 @@ void run_h0() {
 #ifdef MK_STAMPS
     STAMP(1, me.ngen - 1);
     stamps_out(0, 2);
-#else
+#elif defined(MK_DBGOUT)
     {
         const auto dbg = TensorAccessor(acc_dbg, ct_arg(C_DBGOUT));
         for (uint32_t t = 0; t < X_TILES; ++t) {
@@ -580,15 +583,36 @@ void kernel_main() {
     if (me.has(R_H0)) {
         WAYPOINT("BOOT");
         noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_arr), me.n_cores);
+        const uint32_t ctrl_addr = ct_arg(C_CTRL);
+        if (ctrl_addr) {
+            noc_async_read_page(0, TensorAccessor(acc_ctrl, ctrl_addr, 64), sync_addr(S_CTRL));
+            noc_async_read_barrier();
+            invalidate_l1_cache();
+        } else {
+            sync_ptr(S_CTRL)[0] = ct_arg(C_DEBUG);
+            sync_ptr(S_CTRL)[1] = ct_arg(C_DT_BITS);
+        }
+        noc_async_write_multicast(
+            sync_addr(S_CTRL),
+            mcast_addr(me.ra.x0, me.ra.y0, me.ra.x1, me.ra.y1, sync_addr(S_CTRL)),
+            64,
+            me.ra.n,
+            false);
+        noc_async_write_barrier();
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_go) = 1;
         noc_semaphore_set_multicast(sem_go, mcast_addr(me.ra.x0, me.ra.y0, me.ra.x1, me.ra.y1, sem_go), me.ra.n);
         noc_async_writes_flushed();
     }
     WAYPOINT("BTGO");
     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_go), 1);
+    invalidate_l1_cache();
+    asm volatile("" ::: "memory");
+    me.ngen = sync_ptr(S_CTRL)[0];
 
     const bool computes = (me.bits & (R_PAIR | R_UNIT | R_OWNER | R_MLP | R_H0)) != 0;
     if (computes) {
+        cb_reserve_back(CB_SYNC, 1);
+        cb_push_back(CB_SYNC, 1);
         read_tiles_into(CB_CONST, N_CONST, TensorAccessor(acc_const, ct_arg(C_CONSTS)), 0);
     }
     if (me.has(R_PAIR) && me.kind != PK_V) {
@@ -604,6 +628,19 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         cb_push_back(CB_TAB, 4 * RT);
+    }
+    // Owners load state_in (1 tile) + [W_state[n], b_state[n], b_at2[n]] (3 tiles) ONCE at boot into unused CB_TAB!
+    if (me.has(R_OWNER)) {
+        const auto st_acc = TensorAccessor(acc_state, ct_arg(C_STATE));
+        const auto os_acc = TensorAccessor(acc_oside, ct_arg(C_OWNER_SIDE));
+        cb_reserve_back(CB_TAB, 4);
+        const uint32_t a = get_write_ptr(CB_TAB);
+        noc_async_read_page(0, st_acc, a + 0 * T16);
+        noc_async_read_page(3 * me.n + 0, os_acc, a + 1 * T16);
+        noc_async_read_page(3 * me.n + 1, os_acc, a + 2 * T16);
+        noc_async_read_page(3 * me.n + 2, os_acc, a + 3 * T16);
+        noc_async_read_barrier();
+        cb_push_back(CB_TAB, 4);
     }
     if (me.has(R_UNIT)) {
         const auto mask_acc = TensorAccessor(acc_mask, ct_arg(C_MASK));
@@ -625,7 +662,6 @@ void kernel_main() {
     }
     if (me.has(R_H0)) {
         read_tiles_into(CB_Q, RT, TensorAccessor(acc_noise, ct_arg(C_NOISE)), 0);
-        read_tiles_into(CB_MASK, 1, TensorAccessor(acc_state, ct_arg(C_STATE)), 0);
         run_h0();
     } else if (me.has(R_H1)) {
         run_h1();

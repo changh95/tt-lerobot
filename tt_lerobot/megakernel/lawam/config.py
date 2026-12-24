@@ -114,7 +114,7 @@ class LaWAMCompiledPreset:
     lam_dec_layers: int = LAM_DEC_LAYERS
     dit_layers: int = DIT_LAYERS
     action_horizon: int = DIT_ACTION_HORIZON
-    mm_fidelity: int = 4  # HiFi4 default across all 5 persistent programs
+    mm_fidelity: int = 2  # HiFi2 default (LoFi MLP, HiFi4 stats/norm/masks) across all persistent programs
 
     def to_common_preset(self, prompt_bucket: int) -> CompiledPreset:
         return CompiledPreset(

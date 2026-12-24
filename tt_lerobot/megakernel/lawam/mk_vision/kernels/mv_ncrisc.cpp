@@ -116,8 +116,9 @@ void feeder(uint32_t total, bool full) {
             }
             if (ok) {
                 noc_async_read_set_trid(1 + (rd_issued % DEPTH));
-                const auto acc = TensorAccessor(acc_dram, seg.addr, PAGE_BYTES);
-                noc_async_read_page(seg.p0 + lp, acc, base + (rd_issued % SLOTS) * PAGE_BYTES);
+                const uint32_t g = seg.p0 + lp;
+                const uint64_t src = get_noc_addr_from_bank_id<true>(g & 7u, seg.addr + (g >> 3) * PAGE_BYTES);
+                noc_async_read(src, base + (rd_issued % SLOTS) * PAGE_BYTES, PAGE_BYTES);
                 ++rd_issued;
                 if (++lp == seg.np) {
                     lp = 0;

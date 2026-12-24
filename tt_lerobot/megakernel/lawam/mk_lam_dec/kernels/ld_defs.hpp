@@ -27,7 +27,8 @@ constexpr uint32_t FB_BLKS = 3;    // 3 * 4 = 12 >= NF_MAX
 constexpr uint32_t PAGE_TILES = 8;
 constexpr uint32_t OUT_CAP = 6;
 constexpr uint32_t FO_CAP = 4;
-constexpr uint32_t INF_CAP = 128;  // covers CB_INF(128), CB_INA(32), CB_HT(24), QFormer h_act(64)
+constexpr uint32_t INF_CAP = 128;  // bfp8 [128] = 139,264 B = 4 * lcm(1088, 2048) (CB_INF = F_T!)
+constexpr uint32_t INA_CAP = 68;   // bf16 [68] = 139,264 B (CB_INA=32, CB_HT=24, QFormer h_act=64!)
 
 // QFormer weight pages in C_QFW (bf16 TILE layout):
 //   0..63   : W_k' [2048, 32] (64 tiles)
@@ -96,7 +97,12 @@ constexpr uint32_t CB_S16 = 23;    // bf16 [8] scores for max
 constexpr uint32_t CB_M = 24;      // bf16 [1] row max
 constexpr uint32_t CB_MF = 25;     // fp32 [1] row max broadcast (UnpackToDestFp32)
 constexpr uint32_t CB_SYNC = 26;   // raw sync words
-constexpr uint32_t CB_QFW = 27;    // bf16 [16] QFormer streaming scratch (on R_QF core only)
+constexpr uint32_t CB_QFW = 27;    // bf16 [32] QFormer streaming scratch (on R_QF core only)
+constexpr uint32_t CB_WMOD = 28;   // bfp8 [32] per-row AdaLN mod weight ring (rows y=0..5 only)
+constexpr uint32_t CB_MODO = 29;   // fp32 [3] TRISC -> BRISC AdaLN mod slice for column mcast
+constexpr uint32_t MOD_SLOTS = 4;
+constexpr uint32_t QFW_SLOT = 16;
+constexpr uint32_t QFW_CAP = 32;   // 2 x QFW_SLOT double-buffered (always aligned to 0 or 16, never wraps!)
 
 constexpr uint32_t A32_P = 8;
 constexpr uint32_t MU_MU = 0;
@@ -145,8 +151,16 @@ constexpr uint32_t SRC_QF = 7;
 constexpr uint32_t W_SRCV = 76;    // 76..83
 constexpr uint32_t N_SRCV = 8;
 constexpr uint32_t W_DBG = 84;     // 84..87
-constexpr uint32_t N_SYNC = 88;
-constexpr uint32_t SYNC_BYTES = 1536;
+constexpr uint32_t W_MOD = 88;     // 88..93: column-hub y=0 gathers AdaLN mod p=0..5
+constexpr uint32_t W_SRCMOD = 94;  // local source word for W_MOD_DONE mcast
+constexpr uint32_t W_ST_DONE = 95;
+constexpr uint32_t W_IX_DONE = 96;
+constexpr uint32_t W_IA_DONE = 97;
+constexpr uint32_t W_IF_DONE = 98;
+constexpr uint32_t W_MOD_DONE = 99;
+constexpr uint32_t W_SRCU = 100;
+constexpr uint32_t N_SYNC = 104;
+constexpr uint32_t SYNC_BYTES = 1792;
 
 // ---------------------------------------------------------------- roles
 constexpr uint32_t R_BAND = 1;
@@ -191,7 +205,10 @@ constexpr uint32_t A_P0I = 38;     // proj_in arena
 constexpr uint32_t A_NPI = 39;
 constexpr uint32_t A_P0O = 40;     // proj_out arena
 constexpr uint32_t A_NPO = 41;
-constexpr uint32_t N_RT_ARGS = 42;
+constexpr uint32_t A_P0M = 42;     // per-row (y=0..5) mod slice first page in mod arena
+constexpr uint32_t A_NPM = 43;     // per-row mod slice pages per block (0 for y >= 6)
+constexpr uint32_t A_MPAD = 44;    // per-row mod slice pad tiles
+constexpr uint32_t N_RT_ARGS = 45;
 
 // ---------------------------------------------------------------- common runtime args
 constexpr uint32_t C_ALL_X0 = 0;
@@ -218,8 +235,9 @@ constexpr uint32_t C_HT1 = 20;     // bf16 [256, 768] output h_t1_pred
 constexpr uint32_t C_NBAND = 21;
 constexpr uint32_t C_IARENA = 22;  // proj_in arena
 constexpr uint32_t C_OARENA = 23;  // proj_out arena
-constexpr uint32_t C_BARENA0 = 24; // 24..35 (12 block arenas)
-constexpr uint32_t N_COMMON_ARGS = 36;
+constexpr uint32_t C_BARENA0 = 24; // 24..35 (12 shared block arenas: qkv+proj+fc1+fc2)
+constexpr uint32_t C_MARENA0 = 36; // 36..47 (12 mod arenas: 6 AdaLN modulations parallelized across y=0..5)
+constexpr uint32_t N_COMMON_ARGS = 48;
 
 // ---------------------------------------------------------------- compile-time args
 constexpr uint32_t CT_C = 0;

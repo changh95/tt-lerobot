@@ -1,7 +1,8 @@
-"""Stage 2 (``G05_PREFIX``) host driver: weight arenas, DRAM scratch, & persistent ``ttnn.generic_op``."""
+"""Stage 2 (``G05_PREFIX``) host driver: fused GDN_AB, bfp8 activations/KV, 96-core GDN_CONV, 1x triangle_solve GDN_SCAN."""
 
 from __future__ import annotations
 
+import os
 import struct
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -29,18 +30,18 @@ from .weights import (
 KDIR = Path(__file__).resolve().parent / "kernels"
 GP_KERNELS = {r: str(KDIR / f"gp_{r}.cpp") for r in ("ncrisc", "brisc", "trisc")}
 
-# Must match gp_defs.hpp (immutable producer->consumer CB partitioning 0..30)
+# Must match gp_defs.hpp (immutable producer->consumer CB partitioning 0..31)
 CB_IN0, CB_W8, CB_W16, CB_S16, CB_S32, CB_X32, CB_R, CB_Q, CB_KV, CB_MSK, CB_G_IN = (
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
 )
-CB_O16, CB_O32 = 11, 12
-CB_SS, CB_M, CB_PL, CB_SCR, CB_IR, CB_IRS = 13, 14, 15, 16, 17, 18
+CB_O16, CB_O32, CB_O8 = 11, 12, 31
+CB_SS, CB_M, CB_PL, CB_SCR, CB_IR, CB_IN08 = 13, 14, 15, 16, 17, 18
 CB_G_F0, CB_G_F1, CB_G_F2, CB_G_F3, CB_G_F4, CB_G_F5, CB_G_L, CB_G_U0 = 19, 20, 21, 22, 23, 24, 25, 26
 CB_CONST, CB_SYNC, CB_OPD, CB_ARENA = 27, 28, 29, 30
 OPD_BYTES = 256
 SYNC_BYTES = 96 * 16
 T8, T16, T32 = 1088, 2048, 4096
-ARENA_BYTES = 786_432  # 768 KB (max op W_VDOWN=620 KB, W_GDN_SCAN=428 KB)
+ARENA_BYTES = 786_432  # 768 KB
 
 
 def _pair_col(p: int, t: int) -> int:
@@ -61,11 +62,13 @@ class G05PrefixWeightsOnDevice:
         max_pt: int,
         registry: PersistentBufferRegistry,
         consts: Optional[Any] = None,
+        ncol: int = 11,
     ) -> None:
         import ttnn
 
         self.device = device
         self.max_pt = int(max_pt)
+        self.ncol = int(ncol)
         dram = ttnn.DRAM_MEMORY_CONFIG
 
         def up_bf16(name: str, t: torch.Tensor):
@@ -103,7 +106,7 @@ class G05PrefixWeightsOnDevice:
             "gp/wprop1",
             upload_bank_striped_arena(
                 device,
-                pack_pair_striped_arena([(weights.w_prop1, C.P_D // 2, 1, _pair_col)], dtype=torch.bfloat16),
+                pack_pair_striped_arena([(weights.w_prop1, C.P_D // 2, 1, _pair_col)], dtype=torch.bfloat16, ncol=self.ncol),
                 dtype=ttnn.bfloat16,
             ),
         )
@@ -111,16 +114,15 @@ class G05PrefixWeightsOnDevice:
             "gp/wprop2",
             upload_bank_striped_arena(
                 device,
-                pack_pair_striped_arena([(weights.w_prop2, C.P_D // 2, 16, _pair_col)], dtype=torch.bfloat16),
+                pack_pair_striped_arena([(weights.w_prop2, C.P_D // 2, 16, _pair_col)], dtype=torch.bfloat16, ncol=self.ncol),
                 dtype=ttnn.bfloat16,
             ),
         )
         self.bprop1 = up_bf16("gp/bprop1", row_bcast_tiles(weights.b_prop1).reshape(-1, TILE))
         self.bprop2 = up_bf16("gp/bprop2", row_bcast_tiles(weights.b_prop2).reshape(-1, TILE))
 
-        # 24 VLM layer arenas (bfp8) + 18 GDN AB arenas (bf16) + QK-norm / conv1d / GDN norm_w / GDN scalars
+        # 24 VLM layer arenas (bfp8; W_GDN_AB fused into W_GDN_IN as pair 128!)
         self.wl = []
-        self.wab = []
         qknorm_tiles: List[torch.Tensor] = []
         convw_tiles: List[torch.Tensor] = []
         gdnnw_tiles: List[torch.Tensor] = []
@@ -129,24 +131,24 @@ class G05PrefixWeightsOnDevice:
         gdn_i = 0
         for l, lay in enumerate(weights.vlm_layers):
             if isinstance(lay, GDNLayerWeights):
+                w_ab_64 = pad_k_n(lay.w_in_ab, C.P_HIDDEN, 64)
+                w_in_fused = torch.cat([lay.w_in_qkvz, w_ab_64], dim=1).contiguous()  # [2048, 8256] = 129 pairs!
                 specs = [
-                    (lay.w_in_qkvz, C.GDN_IN_DT // 2, 16, _pair_col),
+                    (w_in_fused, C.GDN_IN_DT // 2 + 1, 16, _pair_col),
                     (lay.w_o, C.P_D // 2, 16, _pair_col),
                     (lay.w_gu, C.P_I, 16, _gu_col),
                     (lay.w_down, C.P_D // 2, 24, _pair_col),
                 ]
-                a = pack_pair_striped_arena(specs, dtype=torch.float32)
+                a = pack_pair_striped_arena(specs, dtype=torch.float32, ncol=self.ncol)
                 self.wl.append(registry.register(f"gp/wl_{l}", upload_bank_striped_arena(device, a, dtype=ttnn.bfloat8_b)))
 
-                w_ab_64 = pad_k_n(lay.w_in_ab, C.P_HIDDEN, 64)
-                a_ab = pack_pair_striped_arena([(w_ab_64, 1, 16, _pair_col)], dtype=torch.bfloat16)
-                self.wab.append(
-                    registry.register(f"gp/wab_{gdn_i}", upload_bank_striped_arena(device, a_ab, dtype=ttnn.bfloat16))
-                )
-
-                # conv_w: [4, 6144] -> 4 * 192 = 768 row-broadcast tiles
-                for tap in range(4):
-                    convw_tiles.append(row_bcast_tiles(lay.conv_w[tap]))
+                # Compact 1-tile-per-(h,comp) conv_w: [4, 6144] -> 48 tiles (rows 0..15 = tap*4 + d) -> 16x less DRAM!
+                cw = lay.conv_w.reshape(4, 3, C.GDN_H, C.GDN_HD, TILE)  # [tap, comp, h, d, 32]
+                for h in range(C.GDN_H):
+                    for comp in range(3):
+                        tile = torch.zeros(TILE, TILE, dtype=torch.float32)
+                        tile[:16] = cw[:, comp, h, :, :].reshape(16, TILE)
+                        convw_tiles.append(tile.unsqueeze(0))
                 gdnnw_tiles.append(row_bcast_tiles(lay.norm_w))  # 4 tiles
                 for h in range(C.GDN_H):
                     gdn_scalars_u32[gdn_i, h] = struct.unpack("<i", struct.pack("<f", float(lay.neg_a[h])))[0]
@@ -166,7 +168,7 @@ class G05PrefixWeightsOnDevice:
                         (lay.w_gu, C.P_I, 16, _gu_col),
                         (lay.w_down, C.P_D // 2, 24, _pair_col),
                     ]
-                a = pack_pair_striped_arena(specs, dtype=torch.float32)
+                a = pack_pair_striped_arena(specs, dtype=torch.float32, ncol=self.ncol)
                 self.wl.append(registry.register(f"gp/wl_{l}", upload_bank_striped_arena(device, a, dtype=ttnn.bfloat8_b)))
 
         self.qknorm = up_bf16("gp/qknorm", torch.cat(qknorm_tiles, dim=0).reshape(-1, TILE))
@@ -184,28 +186,30 @@ class G05PrefixWeightsOnDevice:
         )
         self.consts = consts if consts is not None else registry.register("gp/consts", make_g05_constants_tensor(device))
 
-        # DRAM scratch tensors (sized for max_pt)
+        # DRAM scratch tensors (sized for max_pt):
+        #   - XN_V, CTX_V, H_V in bfp8 (2x less DRAM/NoC BW across all 24 layers!)
+        #   - GDN_Q/K/V in bf16 (2x less DRAM BW in GDN_CONV + GDN_SCAN!)
         rows = self.max_pt * TILE
         self.prop_h = scratch("gp/prop_h", [TILE, C.P_HIDDEN], ttnn.float32)
         self.prop_n = scratch("gp/prop_n", [TILE, C.P_HIDDEN], ttnn.bfloat16)
         self.prop_out = scratch("gp/prop_out", [TILE, C.P_HIDDEN], ttnn.float32)
-        self.x_v = scratch("gp/x_v", [rows, C.P_HIDDEN], ttnn.float32)
-        self.xn_v = scratch("gp/xn_v", [rows, C.P_HIDDEN], ttnn.bfloat16)
+        self.x_v = scratch("gp/x_v", [rows, C.P_HIDDEN], ttnn.bfloat16)
+        self.xn_v = scratch("gp/xn_v", [rows, C.P_HIDDEN], ttnn.bfloat8_b)
         self.q_raw = scratch("gp/q_raw", [rows, C.P_HIDDEN], ttnn.bfloat16)
         self.k_raw = scratch("gp/k_raw", [rows, C.P_HIDDEN], ttnn.bfloat16)
         self.v_raw = scratch("gp/v_raw", [rows, C.P_HIDDEN], ttnn.bfloat16)
         self.z_v = scratch("gp/z_v", [rows, C.P_HIDDEN], ttnn.bfloat16)
         self.ab_raw = scratch("gp/ab_raw", [rows, 64], ttnn.bfloat16)
-        self.gdn_q = scratch("gp/gdn_q", [rows, C.P_HIDDEN], ttnn.float32)
-        self.gdn_k = scratch("gp/gdn_k", [rows, C.P_HIDDEN], ttnn.float32)
-        self.gdn_v = scratch("gp/gdn_v", [rows, C.P_HIDDEN], ttnn.float32)
+        self.gdn_q = scratch("gp/gdn_q", [rows, C.P_HIDDEN], ttnn.bfloat16)
+        self.gdn_k = scratch("gp/gdn_k", [rows, C.P_HIDDEN], ttnn.bfloat16)
+        self.gdn_v = scratch("gp/gdn_v", [rows, C.P_HIDDEN], ttnn.bfloat16)
         self.q_v = scratch("gp/q_v", [rows, C.P_HIDDEN], ttnn.bfloat16)
-        self.ctx_v = scratch("gp/ctx_v", [rows, C.P_HIDDEN], ttnn.bfloat16)
-        self.h_v = scratch("gp/h_v", [rows, 6144], ttnn.bfloat16)
+        self.ctx_v = scratch("gp/ctx_v", [rows, C.P_HIDDEN], ttnn.bfloat8_b)
+        self.h_v = scratch("gp/h_v", [rows, 6144], ttnn.bfloat8_b)
 
-        # 6 persistent KV caches shared with Stage 3 (G05_EXPERT): bf16 [max_pt*32, 512]
-        self.k_caches = [scratch(f"gp/kc_{i}", [rows, 512], ttnn.bfloat16) for i in range(C.P_N_FULL)]
-        self.v_caches = [scratch(f"gp/vc_{i}", [rows, 512], ttnn.bfloat16) for i in range(C.P_N_FULL)]
+        # 6 persistent KV caches shared with Stage 3 (G05_EXPERT): bfp8 [max_pt*32, 512]
+        self.k_caches = [scratch(f"gp/kc_{i}", [rows, 512], ttnn.bfloat8_b) for i in range(C.P_N_FULL)]
+        self.v_caches = [scratch(f"gp/vc_{i}", [rows, 512], ttnn.bfloat8_b) for i in range(C.P_N_FULL)]
 
 
 class G05PrefixProgram:
@@ -296,7 +300,6 @@ class G05PrefixProgram:
             addr(sh.gdnsc),
             addr(sh.wprop1),
             addr(sh.wprop2),
-            *[addr(t) for t in sh.wab],
             *[addr(t) for t in sh.wl],
             *[addr(t) for t in sh.k_caches],
             *[addr(t) for t in sh.v_caches],
@@ -321,19 +324,19 @@ class G05PrefixProgram:
             cbd(SYNC_BYTES, CB_SYNC, bf16, SYNC_BYTES),
             cbd(2 * OPD_BYTES, CB_OPD, bf16, OPD_BYTES),
             cbd(T8, CB_W8, bfp8, T8),
+            cbd(T8, CB_IN08, bfp8, T8),
+            cbd(T8, CB_O8, bfp8, T8),
         ]
-        for idx in (CB_IN0, CB_W16, CB_S16, CB_Q, CB_KV, CB_MSK, CB_O16, CB_SS, CB_M):
+        for idx in (CB_IN0, CB_W16, CB_S16, CB_Q, CB_KV, CB_MSK, CB_G_IN, CB_O16, CB_SS, CB_M):
             cbs.append(cbd(T16, idx, bf16, T16))
         for idx in (
             CB_S32,
             CB_X32,
             CB_R,
-            CB_G_IN,
             CB_O32,
             CB_PL,
             CB_SCR,
             CB_IR,
-            CB_IRS,
             CB_G_F0,
             CB_G_F1,
             CB_G_F2,
@@ -385,6 +388,8 @@ class G05PrefixProgram:
             ("G05_ATT_FID", str(self.preset.att_fidelity)),
             ("G05_KVER", f"0x{kver[:8]}"),
         ]
+        if os.environ.get("G05_PROF_GP") == "1":
+            defines.append(("G05_PROF_GP", "1"))
         fp = ttnn.KernelDescriptor.SourceType.FILE_PATH
         dm = ttnn.DataMovementConfigDescriptor
         kernels = [
@@ -458,7 +463,6 @@ class G05PrefixProgram:
             sh.gdnsc,
             sh.wprop1,
             sh.wprop2,
-            *sh.wab,
             *sh.wl,
             *sh.k_caches,
             *sh.v_caches,

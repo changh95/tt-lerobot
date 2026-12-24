@@ -480,6 +480,35 @@ def pack_pair_striped_arena(
     return torch.stack([torch.cat(bank_chunks[b], dim=0) for b in range(N_DRAM_BANKS)], dim=0)
 
 
+def pack_general_striped_arena(
+    ops_spec: Sequence[Tuple[torch.Tensor, int, int, int, Any]],
+) -> torch.Tensor:
+    """Pack matmul ops with arbitrary ``ct in {1, 2, 4}`` into 8-bank striped ``[8, T_per_bank, 32, 32]`` fp32 arena."""
+    bank_chunks: List[List[torch.Tensor]] = [[] for _ in range(N_DRAM_BANKS)]
+    for w_kn, np_blocks, ct, piece, col_fn in ops_spec:
+        wt = w_tiles(w_kn)
+        kt = wt.shape[0]
+        assert kt % piece == 0, (kt, piece)
+        nq = kt // piece
+        total_pages = np_blocks * nq
+        pages_per_bank = (total_pages + N_DRAM_BANKS - 1) // N_DRAM_BANKS
+        pt = ct * piece
+        region = torch.zeros(N_DRAM_BANKS, pages_per_bank, pt, TILE, TILE, dtype=torch.float32)
+        for p in range(np_blocks):
+            cols = [col_fn(p, t) for t in range(ct)]
+            for q in range(nq):
+                g = p * nq + q
+                b = g % N_DRAM_BANKS
+                s = g // N_DRAM_BANKS
+                k0 = q * piece
+                k1 = k0 + piece
+                for t in range(ct):
+                    region[b, s, t::ct] = wt[k0:k1, cols[t]]
+        for b in range(N_DRAM_BANKS):
+            bank_chunks[b].append(region[b].reshape(-1, TILE, TILE))
+    return torch.stack([torch.cat(bank_chunks[b], dim=0) for b in range(N_DRAM_BANKS)], dim=0)
+
+
 def pack_direct_regions(regions: Sequence[List[torch.Tensor]], *, dtype=torch.bfloat16) -> torch.Tensor:
     """Pack direct per-item tile blocks across 8 DRAM banks (Stage 3 ``DM05_EXPERT``)."""
     bank_chunks: List[List[torch.Tensor]] = [[] for _ in range(N_DRAM_BANKS)]

@@ -1,13 +1,18 @@
-"""``Cosmos3EdgeMegakernel``: 2-stage modular persistent Blackhole megakernel with sealed buffers & Metal trace replay.
+"""``Cosmos3EdgeMegakernel``: 3-stage modular persistent Blackhole megakernel with sealed buffers & Metal trace replay.
 
 Modular persistent ``ttnn.generic_op`` stages captured in sealed Metal traces per prompt bucket:
+  0. ``C3E_VAE_ENC``      (persistent ``ttnn.generic_op``): On-device Blackhole Wan2.2 2D VAE Encoder
+                          (`192x320 -> 10x20x48`) + Fused `quant_conv`/standardize + Direct In-Place 2x2
+                          patchify into `x_vid[0..49]` (~4.1 ms vs ~120 ms Host CPU!)
   1. ``C3E_PREFIX``       (persistent ``ttnn.generic_op``): On-device Token Embedding + 28L Nemotron-3 Dense VL
-                          Understanding Pathway (bfp8 QKV/O/UP/DOWN, ReLU^2, fused fp32 residual, dual K_und &
-                          k_norm_und_for_gen M-RoPE, single-chunk GQA 2:1 FlashAttn) -> 28 K_und_for_gen / V_und caches
+                          Understanding Pathway (50/50 West/East bank-local 8-bank bfp8 QKV/O/UP/DOWN,
+                          100% L1-resident activations, fused RMSNorm, dual K_und & k_norm_und_for_gen M-RoPE,
+                          1-pass rt=2 ROW_MOP causal FlashAttn) -> 28 consolidated bfp8 `(K_und_for_gen, V_und)` caches
   2. ``C3E_GEN_DENOISE``  (persistent ``ttnn.generic_op``): Multi-step Flow/UniPC/Euler Generation Denoising Loop
                           (vae2llm + action2llm/modality + masked timestep embed + 28L Nemotron-3 Dense VL Gen
-                          over GT=9 tile-aligned [video(256) | action(32)] on 99 compute cores + Joint Bidirectional
-                          GQA 2:1 FlashAttn over [PT | 9] + llm2vae/llm2action + exact fp32 UniPC/Euler ODE step)
+                          over GT=9 tile-aligned [video(256) | action(32)] on 99 compute cores, 50/50 West/East
+                          bank-local 8-bank feeder, sharded 28L bfp8 prefix KV in L1, 1-pass rt=2 ROW_MOP Joint
+                          Bidirectional FlashAttn over [PT | 9], llm2vae/llm2action, exact fp32 UniPC/Euler ODE step)
 
 Dynamic runtime parameters (``num_steps``, ``sampler``, ``sampling_shift``, ``dt``) live in fixed-address
 ``CTRL_SCHED`` & ``T_EMB`` DRAM buffers -> ZERO C++ recompilation AND ZERO Metal trace recapture on reconfigure!
@@ -33,9 +38,13 @@ from tt_lerobot.megakernel.common import (
 from . import config as C
 from .gen_program import C3EGenProgram, C3EGenWeightsOnDevice
 from .prefix_program import C3EPrefixProgram, C3EPrefixWeightsOnDevice
+from .vae_program import (
+    C3EVAEProgram,
+    C3EVAEWeightsOnDevice,
+    patchify_canvas_for_bh_vae,
+)
 from .weights import (
     Cosmos3EdgeFoldedWeights,
-    build_wan_vae_encoder,
     load_cosmos3_edge_weights,
 )
 
@@ -57,7 +66,7 @@ class Cosmos3EdgePrediction:
 
 
 class Cosmos3EdgeMegakernel:
-    """Modular persistent Blackhole megakernel host for NVIDIA Cosmos3-Edge (`lerobot/Cosmos3-Edge-Policy-LIBERO`)."""
+    """3-stage modular persistent Blackhole megakernel host for NVIDIA Cosmos3-Edge (`lerobot/Cosmos3-Edge-Policy-LIBERO`)."""
 
     def __init__(
         self,
@@ -77,6 +86,7 @@ class Cosmos3EdgeMegakernel:
     ) -> None:
         import ttnn
 
+        del load_vae  # Wan2.2 VAE Encoder always runs on-device on Blackhole via Stage 0 (C3E_VAE_ENC)!
         self.device = device
         self.weights = weights
         self.profile_name, self.dispatch_mode, self.grid_x = resolve_dispatch_profile(dispatch)
@@ -122,18 +132,25 @@ class Cosmos3EdgeMegakernel:
         }
         max_pt = max(p.pt for p in self.presets.values())
 
-        # Allocate EVERY persistent buffer across ALL buckets BEFORE any Metal trace capture!
+        # Allocate EVERY persistent buffer across ALL 3 stages & ALL buckets BEFORE any Metal trace capture!
         self.registry = PersistentBufferRegistry()
+        self.vae_shared = C3EVAEWeightsOnDevice(device, weights, registry=self.registry)
         self.prefix_shared = C3EPrefixWeightsOnDevice(
-            device, weights, max_pt=max_pt, registry=self.registry
+            device, weights, max_pt=max_pt, registry=self.registry, ncol=self.grid_x
         )
         self.gen_shared = C3EGenWeightsOnDevice(
-            device, weights, max_pt=max_pt, registry=self.registry, consts=self.prefix_shared.consts
+            device,
+            weights,
+            max_pt=max_pt,
+            registry=self.registry,
+            consts=self.prefix_shared.consts,
+            ncol=self.grid_x,
         )
         self.gen_shared.upload_schedule(
             self.num_steps, sampler=self.sampler, sampling_shift=self.sampling_shift, dt=self.dt
         )
 
+        self.vae_prog = C3EVAEProgram(device, self.vae_shared, ncol=self.grid_x)
         self.prefix_progs: Dict[int, C3EPrefixProgram] = {
             b: C3EPrefixProgram(device, self.prefix_shared, self.presets[b]) for b in self.prompt_buckets
         }
@@ -193,19 +210,13 @@ class Cosmos3EdgeMegakernel:
                 ),
             }
 
-        self.traces: Dict[int, Any] = {}      # full pipeline trace: C3E_PREFIX + C3E_GEN_DENOISE
-        self.gen_traces: Dict[int, Any] = {}  # cached-prompt trace: C3E_GEN_DENOISE only
+        self.vae_trace: Optional[Any] = None  # isolated Stage 0: C3E_VAE_ENC
+        self.traces: Dict[int, Any] = {}      # full pipeline trace: C3E_VAE_ENC + C3E_PREFIX + C3E_GEN_DENOISE
+        self.gen_traces: Dict[int, Any] = {}  # cached-prompt trace: C3E_VAE_ENC + C3E_GEN_DENOISE
         self._resident_prompt_kv: Optional[Tuple[int, str]] = None
         self._host_prompt_cache: Dict[Tuple[int, str], Dict[str, Any]] = {}
-        self._vae: Any = None
-        self._vae_mean = torch.tensor(weights.vae_config["latents_mean"], dtype=torch.float32).view(1, -1, 1, 1, 1)
-        self._vae_inv_std = (
-            1.0 / torch.tensor(weights.vae_config["latents_std"], dtype=torch.float32)
-        ).view(1, -1, 1, 1, 1)
         self._owns_device = False
 
-        if load_vae:
-            self._ensure_vae()
         if warmup:
             self.warmup()
 
@@ -227,18 +238,13 @@ class Cosmos3EdgeMegakernel:
         inst._owns_device = own_dev
         return inst
 
-    def _ensure_vae(self) -> None:
-        if self._vae is None:
-            torch.set_num_threads(min(8, os.cpu_count() or 8))
-            self._vae = build_wan_vae_encoder(self.weights)
-
-    @torch.no_grad()
-    def encode_condition_frame(self, pixel_values_videos_gen: torch.Tensor) -> torch.Tensor:
-        """Encode 1 condition canvas frame ``[1, 3, 1, 192, 320]`` -> normalized ``[1, 48, 1, 10, 20]`` fp32."""
-        self._ensure_vae()
-        lat = self._vae.encode(pixel_values_videos_gen.to(torch.bfloat16)).latent_dist.mode()
-        lat = (lat.float() - self._vae_mean) * self._vae_inv_std
-        return lat[..., : C.LATENT_H, : C.LATENT_W].contiguous()
+    def _enqueue_vae(self) -> None:
+        self.vae_prog.run(
+            self.vae_shared.pix_patch,
+            self.vae_shared.cond_lat,
+            self.gen_shared.x_vid,
+            patch_xvid=True,
+        )
 
     def _enqueue_prefix(self, bucket: int) -> None:
         bb = self.bucket_bufs[bucket]
@@ -253,6 +259,24 @@ class Cosmos3EdgeMegakernel:
             bb["cos_g"],
             bb["sin_g"],
         )
+
+    @torch.no_grad()
+    def encode_condition_frame(self, pixel_values_videos_gen: torch.Tensor) -> torch.Tensor:
+        """Encode 1 condition canvas frame ``[1, 3, 1, 192, 320]`` -> normalized ``[1, 48, 1, 10, 20]`` fp32 on Blackhole."""
+        import ttnn
+
+        pix_host = patchify_canvas_for_bh_vae(pixel_values_videos_gen)
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(pix_host, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT),
+            self.vae_shared.pix_patch,
+        )
+        if self.vae_trace is not None:
+            ttnn.execute_trace(self.device, self.vae_trace, cq_id=0, blocking=True)
+        else:
+            self._enqueue_vae()
+            ttnn.synchronize_device(self.device)
+        raw = ttnn.to_torch(self.vae_shared.cond_lat).float()  # [10*32, 64]
+        return raw.reshape(C.LATENT_H, TILE, 64)[:, : C.LATENT_W, : C.VAE_Z_DIM].permute(2, 0, 1).unsqueeze(0).unsqueeze(2).contiguous()
 
     def _get_cached_prompt_host(self, bucket: int, instruction: str, ids: Sequence[int]) -> Dict[str, Any]:
         import ttnn
@@ -295,7 +319,7 @@ class Cosmos3EdgeMegakernel:
         )
 
     def warmup(self) -> float:
-        """Eager-compile all buckets, seal persistent registry, & capture full + gen-only Metal traces per bucket."""
+        """Eager-compile all 3 stages & buckets, seal persistent registry, & capture Metal traces."""
         import ttnn
 
         t0 = time.perf_counter()
@@ -304,7 +328,9 @@ class Cosmos3EdgeMegakernel:
         # Use a fast 1-step dummy schedule during eager compile + trace capture, then restore configured schedule!
         self.gen_shared.upload_schedule(1, sampler="euler", sampling_shift=self.sampling_shift)
 
-        # Populate safe finite warmup inputs per bucket (short empty-task prompt fits even bucket=128!)
+        # Populate safe finite warmup inputs
+        zero_pix = torch.zeros(C.CANVAS_H // 2 * C.CANVAS_W // 2, TILE, dtype=torch.bfloat16)
+        put(ttnn.from_torch(zero_pix, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), self.vae_shared.pix_patch)
         for b in self.prompt_buckets:
             warm_str = "" if b < 192 else "Execute the robot action."
             ids = self.tokenizer.tokenize(warm_str)
@@ -314,7 +340,8 @@ class Cosmos3EdgeMegakernel:
                 put(ph[k], bb[k])
         ttnn.synchronize_device(self.device)
 
-        # 1. Eager compile ALL buckets FIRST (before sealing!)
+        # 1. Eager compile ALL stages & buckets FIRST (before sealing!)
+        self._enqueue_vae()
         for b in self.prompt_buckets:
             if b not in self.traces:
                 self._enqueue_prefix(b)
@@ -324,12 +351,23 @@ class Cosmos3EdgeMegakernel:
         # 2. Seal persistent buffer addresses!
         self.registry.seal()
 
-        # 3. Capture full-pipeline & gen-only Metal traces per bucket
+        # 3. Capture isolated Stage 0 + full-pipeline & cached-prompt Metal traces per bucket
+        if self.vae_trace is None:
+            self.device.set_program_cache_misses_allowed(False)
+            tid_v = ttnn.begin_trace_capture(self.device, cq_id=0)
+            try:
+                self._enqueue_vae()
+            finally:
+                ttnn.end_trace_capture(self.device, tid_v, cq_id=0)
+                self.device.set_program_cache_misses_allowed(True)
+            self.vae_trace = tid_v
+
         for b in self.prompt_buckets:
             if b not in self.traces:
                 self.device.set_program_cache_misses_allowed(False)
                 tid = ttnn.begin_trace_capture(self.device, cq_id=0)
                 try:
+                    self._enqueue_vae()
                     self._enqueue_prefix(b)
                     self._enqueue_gen(b)
                 finally:
@@ -341,6 +379,7 @@ class Cosmos3EdgeMegakernel:
                 self.device.set_program_cache_misses_allowed(False)
                 tid_g = ttnn.begin_trace_capture(self.device, cq_id=0)
                 try:
+                    self._enqueue_vae()
                     self._enqueue_gen(b)
                 finally:
                     ttnn.end_trace_capture(self.device, tid_g, cq_id=0)
@@ -392,7 +431,7 @@ class Cosmos3EdgeMegakernel:
         reuse_prompt_kv: bool = True,
         return_video: bool = False,
     ) -> Cosmos3EdgePrediction:
-        """Run one closed-loop Cosmos3-Edge chunk prediction via Metal trace replay on Blackhole."""
+        """Run one closed-loop Cosmos3-Edge chunk prediction via 3-stage Metal trace replay on Blackhole."""
         import ttnn
 
         del state  # use_state=False in Cosmos3-Edge-Policy-LIBERO
@@ -406,13 +445,11 @@ class Cosmos3EdgeMegakernel:
         bucket, ids = self.select_prompt_bucket(instruction, override=prompt_bucket)
         prompt_host = self._get_cached_prompt_host(bucket, instruction, ids)
 
-        # 1. Video canvas preprocessing + frozen Wan2.2 VAE encoding of condition frame 0
+        # 1. Video canvas preprocessing + patch_size=2 unshuffle (VAE runs ON-DEVICE in Stage 0!)
         pixel_gen = C.compose_libero_canvas(images[0], images[1])
-        t_vae0 = time.perf_counter()
-        cond_lat = self.encode_condition_frame(pixel_gen)  # [1, 48, 1, 10, 20] fp32
-        t_vae1 = time.perf_counter()
+        pix_host = patchify_canvas_for_bh_vae(pixel_gen)
 
-        # 2. Initialize noisy flow state (clean condition frame 0 + Gaussian noise on frames 1..4 & actions)
+        # 2. Initialize noisy flow state (Stage 0 C3E_VAE_ENC overwrites frame 0 rows 0..49 in-place!)
         g = torch.Generator().manual_seed(0 if seed is None else int(seed)) if (video_noise is None or action_noise is None) else None
         if video_noise is None:
             vid_lat = torch.randn(
@@ -420,7 +457,6 @@ class Cosmos3EdgeMegakernel:
             )
         else:
             vid_lat = video_noise.float().clone()
-        vid_lat[:, :, 0:1] = cond_lat
 
         if action_noise is None:
             act_nz = torch.randn(C.CHUNK_SIZE, C.ORIGINAL_ACTION_DIM, generator=g, dtype=torch.float32)
@@ -431,13 +467,15 @@ class Cosmos3EdgeMegakernel:
         act_pad = torch.zeros(TILE, C.MAX_ACTION_DIM, dtype=torch.float32)
         act_pad[: C.CHUNK_SIZE, : C.ORIGINAL_ACTION_DIM] = act_nz
 
+        h_pix = ttnn.from_torch(pix_host, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
         h_vid = ttnn.from_torch(vid_pad, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
         h_act = ttnn.from_torch(act_pad, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
         t_pre1 = time.perf_counter()
 
-        # 3. Verify sealed persistent addresses & upload inputs
+        # 3. Verify sealed persistent addresses & stream inputs on cq_id=0 (NO redundant pre-replay sync!)
         self.registry.verify()
         put = ttnn.copy_host_to_device_tensor
+        put(h_pix, self.vae_shared.pix_patch)
         put(h_vid, self.gen_shared.x_vid)
         put(h_act, self.gen_shared.x_act)
 
@@ -447,10 +485,9 @@ class Cosmos3EdgeMegakernel:
             bb = self.bucket_bufs[bucket]
             for k in ("tokens", "mask_2d", "cos_p", "sin_p", "mask_gen", "cos_g", "sin_g"):
                 put(prompt_host[k], bb[k])
-        ttnn.synchronize_device(self.device)
         t_up1 = time.perf_counter()
 
-        # 4. Replay sealed Metal trace!
+        # 4. Replay sealed 3-stage Metal trace (VAE -> [PREFIX] -> GEN) on cq_id=0!
         tid = self.traces[bucket] if need_prefix else self.gen_traces[bucket]
         ttnn.execute_trace(self.device, tid, cq_id=0, blocking=False)
         ttnn.synchronize_device(self.device)
@@ -477,7 +514,7 @@ class Cosmos3EdgeMegakernel:
             num_steps=self.num_steps,
             sampler=self.sampler,
             device_ms=(t_dev1 - t_up1) * 1e3,
-            vae_ms=(t_vae1 - t_vae0) * 1e3,
+            vae_ms=0.0,  # On-device Blackhole Stage 0 (included in device_ms!)
             upload_ms=(t_up1 - t_pre1) * 1e3,
             preprocess_ms=(t_pre1 - t_total0) * 1e3,
             total_ms=(t_end - t_total0) * 1e3,
@@ -539,12 +576,18 @@ class Cosmos3EdgeMegakernel:
             "mm_fidelity": self.mm_fidelity,
             "att_fidelity": self.att_fidelity,
             "kernel_digest": self.kernel_digest,
-            "stages": ["C3E_PREFIX", "C3E_GEN_DENOISE"],
+            "stages": ["C3E_VAE_ENC", "C3E_PREFIX", "C3E_GEN_DENOISE"],
         }
 
     def release_traces(self) -> None:
         import ttnn
 
+        if self.vae_trace is not None:
+            try:
+                ttnn.release_trace(self.device, self.vae_trace)
+            except Exception:
+                pass
+            self.vae_trace = None
         for d in (self.traces, self.gen_traces):
             for tid in d.values():
                 try:

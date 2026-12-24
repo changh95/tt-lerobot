@@ -1,11 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// pi0 expert megakernel, NCRISC (NoC 0): step-invariant shared weight streaming + H0 per-step time/state stream.
-//
-// In pi0 (standard GemmaRMSNorm, shift=0, gates=1), all 18-layer expert weights are step-invariant and uploaded ONCE
-// into a single shared (w8, w16) pair. Only H0 reads CB_WC (per-step b_fused_in[s] + side [b_at2, W_state, b_state])
-// from C_H0_WC_ADDR at offset s * H0_WC_PAGES * PAGE_TILES * 2048. Compute cores have A_WC_PAGES == 0.
+// pi0 expert megakernel, NCRISC (NoC 0): step-invariant shared bfp8 weight streaming (depth-8 trid)
+// + H0 step-invariant bf16 W_fused_in/W_out/b_out + H0 per-step time bias b_fused_in[s].
 #include "mk_dm.hpp"
 
 using namespace mk;
@@ -96,36 +93,55 @@ void kernel_main() {
     if (n8 + n16 + nc == 0) {
         return;
     }
-    Ring w8, w16, wc;
-    w8.init(CB_W8, PAGE_TILES * 1088, 1, 4, n8, rt(A_W8_OFF), bank);
-    w16.init(CB_W16, PAGE_TILES * 2048, 5, 4, n16, rt(A_W16_OFF), bank);
-    wc.init(CB_WC, PAGE_TILES * 2048, 9, 2, nc, rt(A_WC_OFF), bank);
-    const uint32_t ngen = ct_arg(C_DEBUG);
-    const bool per_step = (rt(A_ROLE) & R_H0) != 0;
+    const uint32_t role = rt(A_ROLE);
+    const bool is_h0 = (role & R_H0) != 0;
+    const bool is_owner = (role & R_OWNER) != 0;
+    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);
+    invalidate_l1_cache();
+    asm volatile("" ::: "memory");
+    const uint32_t ngen = sync_ptr(S_CTRL)[0];
     const uint32_t a8 = ct_arg(C_W8_ADDR);
     const uint32_t a16 = ct_arg(C_W16_ADDR);
     const uint32_t awc = ct_arg(C_H0_WC_ADDR);
     const uint32_t h0_wc_step_bytes = H0_WC_PAGES * PAGE_TILES * 2048;
-    for (uint32_t s = 0; s < N_STEPS; ++s) {
-        if (ngen <= s * N_LAYERS) {
-            break;
-        }
-        const uint32_t layers = (ngen - s * N_LAYERS < N_LAYERS) ? ngen - s * N_LAYERS : N_LAYERS;
-        w8.pages = per_step ? n8 : n8 / N_LAYERS * layers;
-        w16.pages = per_step ? n16 : n16 / N_LAYERS * layers;
-        wc.pages = per_step ? nc : 0;
-        if (per_step) {
+
+    if (is_h0) {
+        Ring w16, wc;
+        w16.init(CB_W16, PAGE_TILES * 2048, 1, 2, n16, rt(A_W16_OFF), bank);
+        wc.init(CB_WC, PAGE_TILES * 2048, 3, 2, nc, rt(A_WC_OFF), bank);
+        for (uint32_t s = 0; s < N_STEPS; ++s) {
+            if (ngen <= s * N_LAYERS) {
+                break;
+            }
+            w16.pages = n16;
+            wc.pages = nc;
             wc.off = s * h0_wc_step_bytes;
+            w16.issued = wc.issued = 0;
+            while (!(w16.step_done() && wc.step_done())) {
+                WAYPOINT("NWST");
+                wc.try_complete();
+                wc.try_issue(awc);
+                w16.try_complete();
+                w16.try_issue(a16);
+            }
         }
-        w8.issued = w16.issued = wc.issued = 0;
-        while (!(w8.step_done() && w16.step_done() && wc.step_done())) {
-            WAYPOINT("NWST");
-            wc.try_complete();
-            wc.try_issue(awc);
-            w8.try_complete();
-            w8.try_issue(a8);
-            w16.try_complete();
-            w16.try_issue(a16);
+    } else {
+        Ring w8;
+        w8.init(CB_W8, PAGE_TILES * 1088, 1, 8, n8, rt(A_W8_OFF), bank);
+        const uint32_t owner_extra = is_owner ? 4u : 0u;
+        const uint32_t per_layer = (n8 - owner_extra) / N_LAYERS;
+        for (uint32_t s = 0; s < N_STEPS; ++s) {
+            if (ngen <= s * N_LAYERS) {
+                break;
+            }
+            const uint32_t layers = (ngen - s * N_LAYERS < N_LAYERS) ? ngen - s * N_LAYERS : N_LAYERS;
+            w8.pages = owner_extra + per_layer * layers;
+            w8.issued = 0;
+            while (!w8.step_done()) {
+                WAYPOINT("NWST");
+                w8.try_complete();
+                w8.try_issue(a8);
+            }
         }
     }
     noc_async_read_set_trid(0);

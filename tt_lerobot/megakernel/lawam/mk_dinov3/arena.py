@@ -38,6 +38,18 @@ def _ext(row0: torch.Tensor, row1: Optional[torch.Tensor] = None) -> torch.Tenso
     return e
 
 
+def _round_bfp8(w: torch.Tensor) -> torch.Tensor:
+    """Emulate exact bfloat8_b per-16-element tile-face row shared-exponent quantization for exact LN colsum."""
+    k, n = w.shape
+    t = w.float().reshape(k // 16, 16, n // 16, 16).permute(0, 2, 1, 3)
+    amax = t.abs().amax(dim=-1, keepdim=True)
+    nz = amax > 0
+    exp = torch.where(nz, torch.floor(torch.log2(torch.where(nz, amax, torch.ones_like(amax)))), torch.zeros_like(amax))
+    step = torch.ldexp(torch.ones_like(exp), (exp - 6).to(torch.int32))
+    q = torch.where(nz, torch.round(t / step).clamp(-127.0, 127.0) * step, torch.zeros_like(t))
+    return q.permute(0, 2, 1, 3).reshape(k, n)
+
+
 def _ln_fold(
     wt: torch.Tensor,
     b: torch.Tensor,
@@ -52,8 +64,8 @@ def _ln_fold(
     if col_scale is not None:
         wf = wf * col_scale[None]
         bias = bias * col_scale
-    wb = wf.to(wdtype)
-    return wb, _ext(wb.float().sum(0), bias)
+    wq = _round_bfp8(wf)
+    return wf.to(wdtype), _ext(wq.sum(0), bias)
 
 
 def fold_dinov3(
@@ -150,7 +162,20 @@ def block_stream(b: Dict, col: G.Column, tiles: Optional[Tuple[torch.Tensor, ...
 
 
 def arena(streams: Sequence[torch.Tensor]) -> torch.Tensor:
-    return tilize(torch.cat(list(streams))).reshape(-1, G.PAGE_TILES * 1024).contiguous()
+    """Return ``[8, T_bank, 32, 32]`` page-striped across all 8 DRAM banks (page ``p`` -> bank ``p & 7``, offset ``p >> 3``)."""
+    tiles = torch.cat(list(streams), dim=0)
+    n_pages = tiles.shape[0] // G.PAGE_TILES
+    assert tiles.shape[0] == n_pages * G.PAGE_TILES
+    pb = -(-n_pages // 8)
+    pad_pages = pb * 8 - n_pages
+    if pad_pages:
+        tiles = torch.cat([tiles, torch.zeros(pad_pages * G.PAGE_TILES, TILE, TILE, dtype=tiles.dtype)], dim=0)
+    return (
+        tiles.reshape(pb, 8, G.PAGE_TILES, TILE, TILE)
+        .permute(1, 0, 2, 3, 4)
+        .contiguous()
+        .reshape(8, pb * G.PAGE_TILES, TILE, TILE)
+    )
 
 
 def block_arena(b: Dict, g: G.Geometry) -> torch.Tensor:

@@ -132,10 +132,10 @@ class G05Megakernel:
         self.registry = PersistentBufferRegistry()
         self.vision_prog = G05VisionProgram(device, weights, self.presets[self.prompt_buckets[0]], self.registry)
         self.prefix_shared = G05PrefixWeightsOnDevice(
-            device, weights, max_pt=max_pt, registry=self.registry, consts=self.vision_prog.consts
+            device, weights, max_pt=max_pt, registry=self.registry, consts=self.vision_prog.consts, ncol=self.grid_x
         )
         self.expert_shared = G05ExpertWeightsOnDevice(
-            device, weights, registry=self.registry, consts=self.vision_prog.consts
+            device, weights, registry=self.registry, consts=self.vision_prog.consts, ncol=self.grid_x
         )
         self.expert_shared.upload_step_schedule(self.num_steps, self.dt)
 
@@ -325,7 +325,7 @@ class G05Megakernel:
         return time.perf_counter() - t0
 
     def reconfigure_runtime_steps(self, num_steps: int, dt: Optional[float] = None) -> None:
-        """Change runtime ``num_steps`` (1..16) & ``dt`` without recompiling ANY C++ binary!"""
+        """Change runtime ``num_steps`` (1..16) & ``dt`` via 64B DRAM ctrl_buf (ZERO recompile, ZERO trace recapture!)."""
         import ttnn
 
         if not 1 <= int(num_steps) <= C.MAX_NUM_STEPS:
@@ -334,24 +334,11 @@ class G05Megakernel:
         new_dt = (-1.0 / float(new_steps)) if dt is None else float(dt)
         if new_steps == self.num_steps and abs(new_dt - self.dt) < 1e-9:
             return
-        self.release_traces()
         self.num_steps = new_steps
         self.dt = new_dt
         self.expert_shared.upload_step_schedule(self.num_steps, self.dt)
-        for b in self.prompt_buckets:
-            self._enqueue_bucket(b)
         ttnn.synchronize_device(self.device)
         self.registry.verify()
-        for b in self.prompt_buckets:
-            self.device.set_program_cache_misses_allowed(False)
-            tid = ttnn.begin_trace_capture(self.device, cq_id=0)
-            try:
-                self._enqueue_bucket(b)
-            finally:
-                ttnn.end_trace_capture(self.device, tid, cq_id=0)
-                self.device.set_program_cache_misses_allowed(True)
-            self.traces[b] = tid
-        ttnn.synchronize_device(self.device)
 
     def select_prompt_bucket(self, instruction: str, override: Optional[int] = None) -> Tuple[int, List[int], List[int]]:
         ids, types = self.preprocessor.serialize_instruction(instruction)
@@ -461,7 +448,6 @@ class G05Megakernel:
             put(text_host["cos_e"], self.cos_e_buf)
             put(text_host["sin_e"], self.sin_e_buf)
             self._resident_expert_pos = text_host["max_valid_pos"]
-        ttnn.synchronize_device(self.device)
         t_up1 = time.perf_counter()
 
         # Replay ONE Metal trace containing G05_VISION -> G05_PREFIX -> G05_EXPERT!

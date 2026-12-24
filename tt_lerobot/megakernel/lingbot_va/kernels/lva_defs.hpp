@@ -39,6 +39,7 @@ constexpr uint32_t NCORES = NCOL * GRID_Y;
 constexpr uint32_t HUB_X = NCOL - 1;
 constexpr uint32_t HUB_Y = 9;
 constexpr uint32_t HUB_LIN = HUB_Y * NCOL + HUB_X;
+constexpr uint32_t HUB1_LIN = HUB_LIN - 1;  // core (NCOL-2, 9): Dual-NoC odd-q K-block hub on NoC-0!
 
 // Compile-time stage geometry
 constexpr uint32_t MT = LVA_MT;                // total row tiles: 8 (vid B=2), 1 (act B=1), 2 (act B=2)
@@ -55,6 +56,8 @@ constexpr uint32_t HD_T = 4;          // 128 / 32
 constexpr uint32_t F_T = 448;         // 14336 / 32
 constexpr uint32_t N_LAYERS = 30;     // 30 transformer blocks
 constexpr uint32_t K_BLOCK = 16;      // K-block multicast width (16 K-tiles)
+constexpr uint32_t ACT_SLOTS = 3;     // 3-slot pipelined CB_ACT + 3 Hub staging slots!
+constexpr uint32_t W_SLOTS = 4;       // depth-4 trid weight prefetch ring slots
 constexpr uint32_t N_KB_D = 6;        // 96 / 16
 constexpr uint32_t N_KB_F = 28;       // 448 / 16
 constexpr uint32_t N_REDUCERS = 8;    // cores 96..103 (each sums 12 owners; 8 * 12 = 96)
@@ -62,21 +65,24 @@ constexpr uint32_t RED_BASE = 96;
 constexpr uint32_t OWN_PER_RED = 12;
 constexpr uint32_t LVEC_N = 15;       // bf16 bias/norm tiles per (layer, owner core)
 constexpr uint32_t KV_CHUNK = 8;      // streaming KV FlashAttention chunk size (8 key tiles)
-constexpr uint32_t KV_SLOT_T = 2 * KV_CHUNK * HD_T + KV_CHUNK;  // 32 K + 32 V + 8 MSK = 72 tiles
+constexpr uint32_t KV8_SLOT_T = 2 * KV_CHUNK * HD_T;  // 32 K + 32 V bfp8 tiles = 64 tiles (zero kv_mask!)
 constexpr uint32_t MAX_KV_TILES = 80;
 constexpr uint32_t TXT_KV_TILES = 2;  // 64 exact pad-collapsed text slots
 constexpr uint32_t TXT_SLOT_T = 2 * TXT_KV_TILES * HD_T + TXT_KV_TILES;  // 8 K + 8 V + 2 MSK = 18 tiles
 
-// Number of attention worker cores:
-//   Video (MT=8, MT_S=4): 96 cores (h = c/4, r_local = c%4, loops cfg=0..1)
-//   Action B=1 (MT=1):    24 cores (h = c, r_local = 0, cfg = 0)
-//   Action B=2 (MT=2):    48 cores (cfg = c/24, h = c%24, r_local = 0)
-constexpr uint32_t ATTN_CORES = ACTION_MODE ? (B_CFG * N_HEADS) : (N_HEADS * MT_S);
+// Attention worker counts:
+//   Video (ACTION_MODE=0): 96 cores = 24 disjoint 4-core head rects (h=0..23, rl=0..3, loops cfg=0..1)
+//   Action K_ATTN1:        96 cores = B_CFG * 24 heads * ACT_SPLITS (4 splits for B=1, 2 splits for B=2!)
+//   Action K_ATTN2:        B_CFG * 24 cores (24 for B=1, 48 for B=2)
+constexpr uint32_t ACT_SPLITS = ACTION_MODE ? (4u / B_CFG) : 1u;
+constexpr uint32_t ATTN1_CORES = ACTION_MODE ? (B_CFG * N_HEADS * ACT_SPLITS) : (N_HEADS * MT_S);
+constexpr uint32_t ATTN2_CORES = ACTION_MODE ? (B_CFG * N_HEADS) : (N_HEADS * MT_S);
 constexpr uint32_t ATTN_CFG_LOOP = ACTION_MODE ? 1 : B_CFG;
+constexpr uint32_t SPLIT_TILES = HD_T + 2;  // 4 O_acc + 1 m_acc + 1 l_acc = 6 fp32 tiles
 
-// ------------------------------------------------------------------ CTRL_BUF layout (64 uint32 = 256 B)
-constexpr uint32_t CTRL_BYTES = 256;
-constexpr uint32_t CTRL_WORDS = 64;
+// ------------------------------------------------------------------ CTRL_BUF layout (80 uint32 = 320 B)
+constexpr uint32_t CTRL_BYTES = 320;
+constexpr uint32_t CTRL_WORDS = 80;
 constexpr uint32_t CTRL_NUM_STEPS = 0;        // 1..50
 constexpr uint32_t CTRL_DO_PRED_KV = 1;       // 0 or 1 (extra clean t=0 KV pass after video denoising)
 constexpr uint32_t CTRL_IS_FIRST = 2;         // 0 or 1 (frame_st_id == 0 conditioning)
@@ -87,6 +93,8 @@ constexpr uint32_t CTRL_PRED_WRITE_SLOT = 6;  // write KV slot during pred-KV pa
 constexpr uint32_t CTRL_G_POS_BITS = 7;       // f32_bits(guidance_scale) or 1.0
 constexpr uint32_t CTRL_G_NEG_BITS = 8;       // f32_bits(1.0 - guidance_scale) or 0.0
 constexpr uint32_t CTRL_DELTA0 = 10;          // 10..61: f32_bits(sigma_{s+1} - sigma_s) per step
+constexpr uint32_t CTRL_KV_BITS0 = 62;        // 62..66: 5 uint32 = 80 x 2-bit KV tile codes (0=skip,1=all,2=act)
+constexpr uint32_t CTRL_PRED_KV_BITS0 = 67;   // 67..71: 5 uint32 = 80 x 2-bit pred-KV tile codes
 
 // ------------------------------------------------------------------ op sequence per pass
 // op 0: K_IN (patch_emb / action_emb -> CB_XRES + 2-level LN stats -> Hub mcast [mu, rstd])
@@ -179,7 +187,9 @@ constexpr uint32_t CB_O16 = 28;     // bf16 out
 constexpr uint32_t CB_O32 = 29;     // fp32 out
 // TRISC PACK -> TRISC UNPACK (non-UnpackToDestFp32 fp32 FPU operand for LN/RMS stat reductions!):
 constexpr uint32_t CB_SUM = 30;
-constexpr uint32_t N_CBS = 31;
+constexpr uint32_t CB_O8 = 31;      // bfp8 out (K_cache, V_cache writes!)
+constexpr uint32_t CB_KV8 = CB_W8;  // alias CB_W8 (bfp8, T8) for K_ATTN1 streaming KV!
+constexpr uint32_t N_CBS = 32;
 
 constexpr uint32_t OPD_BYTES = 256;
 constexpr uint32_t OD_KIND = 0;
@@ -209,10 +219,12 @@ constexpr uint32_t OA_LACC = 15;
 constexpr uint32_t OA_MCUR = 16;
 constexpr uint32_t OA_O16 = 17;
 constexpr uint32_t OA_O32 = 18;
-constexpr uint32_t OA_N = 19;
-constexpr uint32_t OD_N = OD_A + OA_N;  // 26
+constexpr uint32_t OA_O8 = 19;
+constexpr uint32_t OA_N = 20;
+constexpr uint32_t OD_KVB = OD_A + OA_N;  // 5 words (27..31): 2-bit KV tile codes for K_ATTN1
+constexpr uint32_t OD_N = OD_KVB + 5;     // 32 (128 B <= 256 B OPD_BYTES)
 
-// ------------------------------------------------------------------ sync words (16B stride for words 0..15)
+// ------------------------------------------------------------------ sync words (16B stride for words 0..23)
 constexpr uint32_t STRIDE = 16;
 constexpr uint32_t S_GO = 0;
 constexpr uint32_t S_ARR = 1;
@@ -222,16 +234,28 @@ constexpr uint32_t S_STAT = 4;       // reducer: 12 owner arrivals; hub: 8 reduc
 constexpr uint32_t S_PEER = 5;       // K_QK_ROPE: 1 peer arrival
 constexpr uint32_t S_KB_PROD0 = 6;   // hub: even K-block (slot 0) 16 producer arrivals
 constexpr uint32_t S_KB_PROD1 = 7;   // hub: odd K-block (slot 1) 16 producer arrivals
-constexpr uint32_t S_KB_READY = 8;   // hub -> all: K-block ready seq
-constexpr uint32_t S_KB_DONE = 9;    // hub: consumer-done arrivals
-constexpr uint32_t S_KB_FREE = 10;   // hub -> all: K-block slot free seq
+constexpr uint32_t S_KB_READY0 = 8;  // hub0 (NoC-1) -> all: even K-block (slot 0) ready seq
+constexpr uint32_t S_KB_DONE0 = 9;   // hub0: even K-block (slot 0) consumer-done arrivals
+constexpr uint32_t S_H0_FREE = 10;   // hub0 -> producers: hub0 staging slot free seq
 constexpr uint32_t S_SRC_GO = 11;
 constexpr uint32_t S_SRC_KBR = 12;
 constexpr uint32_t S_SRC_KBF = 13;
 constexpr uint32_t S_CTRL_RDY = 14;  // NCRISC -> BRISC: CTRL loaded
-constexpr uint32_t S_SHARE_OFF = 16 * STRIDE;         // 256 B: Op + Lay (32 uint32 = 128 B)
-constexpr uint32_t S_CTRL_OFF = S_SHARE_OFF + 128;    // 384 B: CTRL_BUF copy (64 uint32 = 256 B)
+constexpr uint32_t S_KB_DONE1 = 15;  // slot 1 consumer-done arrivals (sent to next owner Hub)
+constexpr uint32_t S_KV_FREE = 16;   // 4-row video KV all-gather slot 0 free
+constexpr uint32_t S_KV_GO = 17;     // 4-row video KV all-gather slot 1 free
+constexpr uint32_t S_KV_RDY0 = 18;   // 18..19: 4-row video KV all-gather slot 0/1 ready
+constexpr uint32_t S_KB_PROD2 = 20;  // hub: staging slot 2 (m % 3 == 2) 16 producer arrivals
+constexpr uint32_t S_KB_DONE2 = 21;  // slot 2 consumer-done arrivals (sent to next owner Hub)
+constexpr uint32_t S_SRC_KV = 22;    // local scratch
+constexpr uint32_t S_SPLIT_RDY = 23; // action Split-K: leader counts non-leader split arrivals
+constexpr uint32_t S_KB_READY1 = 24; // hub1 (NoC-0) -> all: odd K-block (slot 1) ready seq
+constexpr uint32_t S_H1_FREE = 25;   // hub1 -> producers: hub1 staging slot free seq
+constexpr uint32_t S_N_WORDS = 26;
+constexpr uint32_t S_SHARE_OFF = S_N_WORDS * STRIDE;               // 416 B: Op + Lay (<= 128 B)
+constexpr uint32_t S_CTRL_OFF = (S_SHARE_OFF + 128u + 63u) & ~63u; // 576 B (64B-aligned for BH DRAM!): 320 B -> 896 B!
 constexpr uint32_t SYNC_ALLOC = 1024;
+static_assert((S_CTRL_OFF % 64u) == 0u && (S_CTRL_OFF + CTRL_BYTES) <= SYNC_ALLOC, "S_CTRL_OFF must be 64B-aligned!");
 
 // ------------------------------------------------------------------ compile-time args
 constexpr uint32_t CT_EPS = 0;       // f32_bits(1e-6)
@@ -307,15 +331,50 @@ FORCE_INLINE uint32_t lvec_page(uint32_t l, uint32_t n, uint32_t idx) {
 }
 FORCE_INLINE uint32_t ff1_ncols(uint32_t n) { return (n < (F_T - 4 * D_T)) ? 5u : 4u; }
 
+FORCE_INLINE uint32_t kv_code(const uint32_t* kv_bits, uint32_t kt) {
+    return (kv_bits[kt >> 4] >> ((kt & 15u) << 1)) & 3u;
+}
+
+// 24 disjoint 4-core rectangles on 11x10 / 12x10 grid for Video 4-row KV multicast!
+//   Heads  0..10: vertical 1x4 columns x=h,      y=0..3 (rl=y)
+//   Heads 11..21: vertical 1x4 columns x=h-11,   y=4..7 (rl=y-4)
+//   Head  22    : horizontal 4x1 strip x=0..3,   y=8    (rl=x)
+//   Head  23    : horizontal 4x1 strip x=4..7,   y=8    (rl=x-4)
+struct AttnHead {
+    bool active;
+    uint32_t h, rl;
+    uint32_t x0, y0, x1, y1;  // logical rect bounds (leader is (x0, y0)!)
+};
+
+FORCE_INLINE AttnHead make_attn_head(uint32_t x, uint32_t y) {
+    AttnHead a{};
+    if (x < 11 && y < 4) {
+        a = {true, x, y, x, 0, x, 3};
+    } else if (x < 11 && y < 8) {
+        a = {true, 11u + x, y - 4u, x, 4, x, 7};
+    } else if (y == 8 && x < 4) {
+        a = {true, 22u, x, 0, 8, 3, 8};
+    } else if (y == 8 && x < 8) {
+        a = {true, 23u, x - 4u, 4, 8, 7, 8};
+    }
+    return a;
+}
+
 struct Op {
     uint32_t kind, layer, sub_mode;
 };
 
 struct Lay {
     uint32_t w, s16, s32, x32, stat, q, kv, peer;
-    uint32_t part, tmp, ss, m, oacc, ocur, macc, lacc, mcur, o16, o32;
+    uint32_t part, tmp, ss, m, oacc, ocur, macc, lacc, mcur, o16, o32, o8;
     uint32_t end;
 };
+
+constexpr uint32_t RED_STAT_OFF = 0;
+constexpr uint32_t RED_O32_OFF = OWN_PER_RED * lva::T32;        // 48 KB (1 compact tile per owner!)
+constexpr uint32_t HUB_STAT_OFF = 0;
+constexpr uint32_t HUB_SUM_OFF = N_REDUCERS * lva::T32;         // 32 KB (1 transposed P^T tile on Hub!)
+constexpr uint32_t HUB_O32_OFF = (N_REDUCERS + 1u) * lva::T32;  // 36 KB (output [mu, rstd] tiles on Hub!)
 
 #if !defined(COMPILE_FOR_TRISC)
 LVA_OS Op describe(uint32_t op) {
@@ -353,13 +412,7 @@ LVA_OS Op describe(uint32_t op) {
 }
 
 // Note: on stat-reducing ops (K_IN, K_QKV1, K_O1, K_Q2, K_O2, K_FF2), reducers (96..103) and Hub (109)
-// are DISJOINT from owners (0..95), so reducers/Hub place CB_STAT at offset 0 and CB_O32 right after CB_STAT
-// (using L.stat = 0, and L.o32 = 12 * MT * T32 for reducers/Hub), while owners use L.o32 inside their own layout!
-// To keep a single clean L.o32 field shared across all cores, we compute separate reducer/hub o32 offset:
-constexpr uint32_t RED_STAT_OFF = 0;
-constexpr uint32_t RED_O32_OFF = OWN_PER_RED * MT * lva::T32;  // 384 KB for MT=8 -> +32 KB = 416 KB!
-constexpr uint32_t HUB_STAT_OFF = 0;
-constexpr uint32_t HUB_O32_OFF = N_REDUCERS * MT * lva::T32;   // 256 KB for MT=8 -> +64 KB = 320 KB!
+// are DISJOINT from owners (0..95) and use RED_*/HUB_* offsets defined above.
 
 LVA_OS Lay layout(const Op& o) {
     Lay y{};
@@ -382,40 +435,45 @@ LVA_OS Lay layout(const Op& o) {
             y.s16 = take(1 * lva::T16);  // 1 packed MOD tile (unused for NORM_2_PLAIN)
             break;
         case K_QKV1:
-            y.w = take(2 * K_BLOCK * lva::T8);
+            y.w = take(W_SLOTS * K_BLOCK * lva::T8);
             y.s16 = take(3 * lva::T16);
-            y.part = take(2 * 3 * MT * lva::T32);  // ping-pong 3 cols x MT fp32 (192 KB max)
-            y.o16 = take(MT * lva::T16);           // V -> DRAM V_cache
+            y.part = take((MT <= 2 ? 2 * MT : 2 * 3 * MT) * lva::T32);  // double-buffered CB_PART (MT=8) & CB_SUM
+            y.o8 = take(MT * lva::T8);             // bfp8 V -> DRAM V_cache!
             y.o32 = take(MT * lva::T32);           // packed [sum(Q^2), sum(K^2)] -> reducer
             break;
         case K_QK_ROPE:
             y.s16 = take((2 + 2 * MT_S) * lva::T16);  // w_q, w_k, cos[MT_S], sin[MT_S]
             y.ss = take(2 * MT * lva::T16);           // local Q_norm, K_norm (bf16!)
             y.peer = take(2 * MT * lva::T16);         // peer Q_norm, K_norm (bf16!)
-            y.o16 = take(2 * MT * lva::T16);          // BRISC sends peer then writes Q_BUF & K_cache
+            y.o16 = take(2 * MT * lva::T16);          // Phase 1 peer send (2*MT) & Phase 2 rotated Q (MT)
+            y.o8 = take(MT * lva::T8);                // Phase 2 rotated K (MT bfp8 -> DRAM K_cache!)
             break;
         case K_ATTN1:
             y.q = take(HD_T * lva::T16);
-            y.kv = take(2 * KV_SLOT_T * lva::T16);    // 2 * 72 * 2 KB = 288 KB
+            y.kv = take(2 * KV8_SLOT_T * lva::T8);    // 2 * 64 * 1088 = 136 KB bfp8!
             y.ss = take(KV_CHUNK * lva::T16);         // 16 KB
             y.m = take(1 * lva::T16);                 // 2 KB
-            y.oacc = take(2 * HD_T * lva::T32);       // 32 KB
-            y.ocur = take(HD_T * lva::T32);           // 16 KB
+            y.oacc = take(2 * HD_T * lva::T32);       // 32 KB (O_cur fused directly into O_acc!)
             y.macc = take(2 * lva::T32);              // 8 KB
             y.lacc = take(2 * lva::T32);              // 8 KB
-            y.mcur = take(4 * lva::T32);              // 16 KB ([m_cur, l_cur, alpha, beta])
-            y.o16 = take(HD_T * lva::T16);            // 8 KB
+            y.mcur = take(4 * lva::T32);              // 16 KB ([m_cur] / [alpha, beta])
+            y.o8 = take(HD_T * lva::T8);              // 4.25 KB bfp8 attn out -> owner CB_XLOC!
+            if constexpr (ACTION_MODE != 0 && ACT_SPLITS > 1) {
+                y.o32 = take(SPLIT_TILES * lva::T32);                    // 24 KB non-leader split out
+                y.s32 = take((ACT_SPLITS - 1) * SPLIT_TILES * lva::T32); // 72 KB (B=1) / 24 KB (B=2) leader merge in
+            }
             break;
         case K_O1:
         case K_O2:
         case K_FF2:
-            y.w = take(2 * K_BLOCK * lva::T8);
+            y.w = take(W_SLOTS * K_BLOCK * lva::T8);
             y.s16 = take(2 * lva::T16);               // bias + optional MOD tile
-            y.tmp = take(2 * MT * lva::T32);          // temp matmul output [0..MT-1] & [x, x^2] stats
+            y.tmp = take(MT * lva::T32);              // temp matmul output [0..MT-1]
+            y.part = take(2 * MT * lva::T32);         // CB_SUM [x_new(MT), x_new^2(MT)] fused directly in Step 2!
             y.o32 = take(MT * lva::T32);              // packed [sum(x), sum(x^2)] -> reducer
             break;
         case K_Q2:
-            y.w = take(2 * K_BLOCK * lva::T8);
+            y.w = take(W_SLOTS * K_BLOCK * lva::T8);
             y.s16 = take(1 * lva::T16);               // b_q2_folded
             y.o32 = take(MT * lva::T32);              // packed [sum(Q2^2)] -> reducer
             break;
@@ -430,12 +488,12 @@ LVA_OS Lay layout(const Op& o) {
             y.m = take(1 * lva::T16);                 // 2 KB
             y.ocur = take(HD_T * lva::T32);           // 16 KB
             y.mcur = take(2 * lva::T32);              // 8 KB (l_cur)
-            y.o16 = take(HD_T * lva::T16);            // 8 KB
+            y.o8 = take(HD_T * lva::T8);              // 4.25 KB bfp8 attn out -> owner CB_XLOC!
             break;
         case K_FF1:
-            y.w = take(2 * K_BLOCK * lva::T8);
+            y.w = take(W_SLOTS * K_BLOCK * lva::T8);
             y.s16 = take(5 * lva::T16);               // up to 5 bias tiles
-            y.part = take(2 * 5 * MT * lva::T32);     // ping-pong 5 cols x MT fp32 (320 KB max)
+            y.part = take((MT == 1 ? 1u : 2 * 5 * MT) * lva::T32);  // double-buffered 5 cols x MT fp32 (unused for MT=1)
             break;
         case K_OUT:
             y.w = take(2 * K_BLOCK * lva::T16);

@@ -69,19 +69,20 @@ def run_all(
     weights_repo: str = C.DEFAULT_DEMO_WEIGHTS_REPO,
     stage_dir: str = "/home/ttuser/experiments/tt-lerobot/outputs/hf_packages/longwam-base-p150",
     hf_repo: str = "changh95/longwam-base-p150",
+    demo_dir: str = "/tmp/opt_longwam_chip3/demo_work",
     episodes_per_task: int = 2,
     push: bool = True,
     mm_fidelity: int = 2,
     att_fidelity: int = 2,
 ) -> Dict:
     out_root = Path(stage_dir)
-    demo_work_dir = Path("/tmp/longwam_demo_work_chip1")
+    demo_work_dir = Path(demo_dir)
     if demo_work_dir.exists():
         shutil.rmtree(demo_work_dir)
     demo_work_dir.mkdir(parents=True, exist_ok=True)
 
     print(
-        f"[longwam] Loading {weights_repo} onto Blackhole Chip 1 "
+        f"[longwam] Loading {weights_repo} onto Blackhole "
         f"(mm_fid={mm_fidelity}, att_fid={att_fidelity})...",
         flush=True,
     )
@@ -143,6 +144,11 @@ def run_all(
         model.reconfigure_runtime(num_steps=C.DEFAULT_NUM_STEPS, imagine_steps=C.DEFAULT_IMAGINE_STEPS)
 
         # 2. Closed-loop LIBERO-Spatial MuJoCo evaluation (all 10 tasks x episodes_per_task = 20 episodes!)
+        e2e_ms_all: List[float] = []
+        dev_ms_all: List[float] = []
+        pre_ms_all: List[float] = []
+        up_ms_all: List[float] = []
+
         def predict_chunk_fn(obs: Dict) -> Tuple[np.ndarray, float]:
             pred = model.predict(
                 images=[obs["agentview_rgb"], obs["wrist_rgb"]],
@@ -151,6 +157,10 @@ def run_all(
                 seed=C.DEFAULT_INFERENCE_SEED,
                 step_stride=C.N_ACTION_STEPS,
             )
+            e2e_ms_all.append(float(pred.total_ms))
+            dev_ms_all.append(float(pred.device_ms))
+            pre_ms_all.append(float(pred.preprocess_ms))
+            up_ms_all.append(float(pred.upload_ms))
             return pred.actions, pred.device_ms
 
         backend_stamp = (
@@ -175,10 +185,24 @@ def run_all(
             fps=20,
             reset_fn=model.reset,
         )
+        e2e_arr = np.asarray(e2e_ms_all, dtype=np.float64)
+        dev_arr = np.asarray(dev_ms_all, dtype=np.float64)
+        pre_arr = np.asarray(pre_ms_all, dtype=np.float64)
+        up_arr = np.asarray(up_ms_all, dtype=np.float64)
+        manifest["device_ms_median"] = round(float(np.median(dev_arr)), 2) if len(dev_arr) else 0.0
+        manifest["device_ms_p10"] = round(float(np.percentile(dev_arr, 10)), 2) if len(dev_arr) else 0.0
+        manifest["device_ms_p90"] = round(float(np.percentile(dev_arr, 90)), 2) if len(dev_arr) else 0.0
+        manifest["e2e_ms_median"] = round(float(np.median(e2e_arr)), 2) if len(e2e_arr) else 0.0
+        manifest["e2e_ms_p10"] = round(float(np.percentile(e2e_arr, 10)), 2) if len(e2e_arr) else 0.0
+        manifest["e2e_ms_p90"] = round(float(np.percentile(e2e_arr, 90)), 2) if len(e2e_arr) else 0.0
+        manifest["preprocess_ms_median"] = round(float(np.median(pre_arr)), 2) if len(pre_arr) else 0.0
+        manifest["upload_ms_median"] = round(float(np.median(up_arr)), 2) if len(up_arr) else 0.0
         print(
             f"[libero_spatial] DONE: {manifest['n_success']}/{manifest['n_episodes']} "
             f"({manifest['success_rate_pct']}%, CI95={manifest['wilson_ci95_pct']}) "
-            f"median={manifest['infer_ms_median']} ms (p10={manifest['infer_ms_p10']}, p90={manifest['infer_ms_p90']})",
+            f"device_ms={manifest['device_ms_median']} ms (p10={manifest['device_ms_p10']}, p90={manifest['device_ms_p90']}) "
+            f"e2e_ms={manifest['e2e_ms_median']} ms (p10={manifest['e2e_ms_p10']}, p90={manifest['e2e_ms_p90']}) "
+            f"[pre={manifest['preprocess_ms_median']} ms, up={manifest['upload_ms_median']} ms]",
             flush=True,
         )
 
@@ -284,6 +308,7 @@ def run_all(
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--weights", default=C.DEFAULT_DEMO_WEIGHTS_REPO)
+    parser.add_argument("--demo-dir", default="/tmp/opt_longwam_chip3/demo_work")
     parser.add_argument("--episodes-per-task", type=int, default=2)
     parser.add_argument("--no-push", action="store_true")
     parser.add_argument("--mm-fid", type=int, default=2)
@@ -291,6 +316,7 @@ def main() -> None:
     args = parser.parse_args()
     summary = run_all(
         weights_repo=args.weights,
+        demo_dir=args.demo_dir,
         episodes_per_task=args.episodes_per_task,
         push=not args.no_push,
         mm_fidelity=args.mm_fid,

@@ -47,8 +47,11 @@ def _to_uint8_hwc(img: ImageLike) -> np.ndarray:
     raise TypeError(f"Unsupported image type {type(img).__name__}")
 
 
-def _pil_resize_center_crop(img_hwc_u8: np.ndarray, height: int = C.CAM_H, width: int = C.CAM_W) -> torch.Tensor:
-    """Bit-exact match to ``LongWAMObservations`` PIL BILINEAR resize + center crop -> bf16 ``[3, H, W]`` in ``[-1, 1]``."""
+_U8_TO_BF16_LUT = torch.arange(256, dtype=torch.bfloat16).mul(2.0 / 255.0).sub(1.0)
+
+
+def _pil_resize_center_crop_u8(img_hwc_u8: np.ndarray, height: int = C.CAM_H, width: int = C.CAM_W) -> np.ndarray:
+    """Bit-exact match to ``LongWAMObservations`` PIL BILINEAR resize + center crop -> uint8 ``[H, W, 3]``."""
     ih, iw = img_hwc_u8.shape[:2]
     scale = max(width / iw, height / ih)
     rh, rw = round(ih * scale), round(iw * scale)
@@ -56,8 +59,16 @@ def _pil_resize_center_crop(img_hwc_u8: np.ndarray, height: int = C.CAM_H, width
     pil = Image.fromarray(img_hwc_u8, mode="RGB")
     if (ih, iw) != (rh, rw):
         pil = pil.resize((rw, rh), Image.BILINEAR)
-    arr = np.asarray(pil, dtype=np.uint8)[top : top + height, left : left + width].copy()
-    t = torch.from_numpy(arr).permute(2, 0, 1)  # uint8 [3, H, W]
+    arr = np.asarray(pil, dtype=np.uint8)
+    if top == 0 and left == 0 and rh == height and rw == width:
+        return arr
+    return np.ascontiguousarray(arr[top : top + height, left : left + width])
+
+
+def _pil_resize_center_crop(img_hwc_u8: np.ndarray, height: int = C.CAM_H, width: int = C.CAM_W) -> torch.Tensor:
+    """Bit-exact match to ``LongWAMObservations`` PIL BILINEAR resize + center crop -> bf16 ``[3, H, W]`` in ``[-1, 1]``."""
+    arr = _pil_resize_center_crop_u8(img_hwc_u8, height=height, width=width)
+    t = torch.from_numpy(arr.copy()).permute(2, 0, 1)  # uint8 [3, H, W]
     return t.to(torch.bfloat16).mul(2.0 / 255.0).sub(1.0)
 
 
@@ -66,6 +77,23 @@ def prepare_frame_pair(agentview_rgb: ImageLike, wrist_rgb: ImageLike) -> torch.
     cam0 = _pil_resize_center_crop(_to_uint8_hwc(agentview_rgb))
     cam1 = _pil_resize_center_crop(_to_uint8_hwc(wrist_rgb))
     return torch.cat([cam0, cam1], dim=-1).contiguous()
+
+
+def prepare_frame_patchified_1(agentview_rgb: ImageLike, wrist_rgb: ImageLike) -> torch.Tensor:
+    """Bit-exact single-frame camera resize + WanVAE 2x2 patchify -> ``[112 * 224, 32]`` bf16."""
+    h0 = _pil_resize_center_crop_u8(_to_uint8_hwc(agentview_rgb))
+    h1 = _pil_resize_center_crop_u8(_to_uint8_hwc(wrist_rgb))
+    hwc = np.concatenate([h0, h1], axis=1)  # [224, 448, 3] uint8
+    idx = (
+        torch.from_numpy(hwc)
+        .view(C.PATCH_H, 2, C.PATCH_W, 2, 3)
+        .permute(0, 2, 4, 3, 1)
+        .reshape(C.PATCH_H * C.PATCH_W, 12)
+        .long()
+    )
+    out = torch.zeros(C.PATCH_H * C.PATCH_W, 32, dtype=torch.bfloat16)
+    out[:, :12] = _U8_TO_BF16_LUT[idx]
+    return out
 
 
 def patchify_video_13(frames_13: Sequence[torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:

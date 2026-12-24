@@ -27,7 +27,7 @@ FP_KERNELS = {r: str(KDIR / f"fp_{r}.cpp") for r in ("ncrisc", "brisc", "trisc")
 
 # Must match fp_defs.hpp
 OP_DONE, OP_COPY_CTX, OP_MM, OP_NORM, OP_ATTN, OP_INIT_X = 0, 1, 2, 3, 4, 5
-MF_LARGEK, MF_WBF16, MF_GELU, MF_RES_ADD, MF_RES_GATE, MF_HAS_BIAS = 1, 2, 4, 8, 16, 32
+MF_LARGEK, MF_WBF16, MF_GELU, MF_RES_ADD, MF_RES_GATE, MF_HAS_BIAS, MF_SINGLE = 1, 2, 4, 8, 16, 32, 128
 NF_RMS, NF_ROPE, NF_IN_FP32, NF_AFFINE = 1, 2, 4, 8
 
 (
@@ -37,47 +37,47 @@ NF_RMS, NF_ROPE, NF_IN_FP32, NF_AFFINE = 1, 2, 4, 8
 ) = range(19)
 
 CB_IN0, CB_W8, CB_W16, CB_S16, CB_S32, CB_PART = 0, 1, 2, 3, 4, 5
-CB_O16, CB_O32, CB_X32, CB_X16, CB_STAT, CB_TOT, CB_MR = 6, 7, 8, 9, 10, 11, 12
-CB_Q, CB_K, CB_V, CB_SC, CB_M, CB_MF, CB_PF, CB_MSK = 13, 14, 15, 16, 17, 18, 19, 20
-CB_CONST, CB_OPD, CB_SYNC, CB_ARENA = 21, 22, 23, 24
+CB_O16, CB_O32, CB_X32, CB_X16, CB_STAT, CB_MR = 6, 7, 8, 9, 10, 11
+CB_Q, CB_K, CB_V, CB_SC, CB_M, CB_MF, CB_PF, CB_MSK = 12, 13, 14, 15, 16, 17, 18, 19
+CB_CONST, CB_OPD, CB_SYNC, CB_OPTAB, CB_ARENA = 20, 21, 22, 23, 24
 
 PIECE = 16
 T8, T16, T32 = 1088, 2048, 4096
 ARENA_BYTES = 696_320
+OPTAB_BYTES = 560 * 128
 OPD_BYTES = 128
 SYNC_BYTES = 2048
 
 
 def pack_pair_striped_regions(
-    specs: Sequence[Tuple[torch.Tensor, int, bool]],
+    specs: Sequence[Tuple[Any, ...]],
     *,
     dtype=torch.bfloat16,
     tile_bytes: int = T8,
 ) -> Tuple[torch.Tensor, List[int]]:
-    """Pack a sequence of ``(w_kn, piece, q_outer)`` matrices into 8-bank striped ``[8, T_per_bank, 32, 32]``.
+    """Pack a sequence of ``(w_kn, piece, q_outer[, col_w])`` matrices into swizzled 8-bank striped ``[8, T_per_bank, 32, 32]``.
 
-    Returns ``(arena_8_t_32_32, byte_offsets_per_spec)``.
-      - For ``q_outer=False`` (Case A): page ``g = p * nq + q``
-      - For ``q_outer=True``  (Case B): page ``g = q * n_pairs + p``
+    Swizzled bank bijection: ``slot = g // 8``, ``bank = (g + slot) % 8`` -> eliminates 2-bank stampedes when
+    multiple columns step by even strides (e.g. ``nq = 6`` or ``np * 6 % 8 == 4``)!
     """
     bank_chunks: List[List[torch.Tensor]] = [[] for _ in range(N_DRAM_BANKS)]
     offsets: List[int] = []
     cur_tiles = 0
 
-    for w_kn, piece, q_outer in specs:
+    for spec in specs:
+        w_kn, piece, q_outer = spec[0], spec[1], spec[2]
+        col_w = spec[3] if len(spec) > 3 else 2
         offsets.append(cur_tiles * tile_bytes)
         wt = w_tiles(w_kn.to(dtype))  # [kt, nt, 32, 32]
         kt, nt = wt.shape[0], wt.shape[1]
-        assert nt % 2 == 0 and kt % piece == 0, (kt, nt, piece)
-        n_pairs = nt // 2
+        assert nt % col_w == 0 and kt % piece == 0, (kt, nt, piece, col_w)
+        n_items = nt // col_w
         nq = kt // piece
-        pt = 2 * piece
-        n_pages = n_pairs * nq
+        pt = col_w * piece
+        n_pages = n_items * nq
         slots = (n_pages + N_DRAM_BANKS - 1) // N_DRAM_BANKS
 
-        # Build [n_pages, pt, 32, 32] in exact interleaved [W[k, 2p], W[k, 2p+1]] order
-        # wt: [nq, piece, n_pairs, 2, 32, 32]
-        wt6 = wt.reshape(nq, piece, n_pairs, 2, TILE, TILE)
+        wt6 = wt.reshape(nq, piece, n_items, col_w, TILE, TILE)
         if q_outer:
             pages = wt6.permute(0, 2, 1, 3, 4, 5).reshape(n_pages, pt, TILE, TILE)
         else:
@@ -86,10 +86,14 @@ def pack_pair_striped_regions(
         pad_pages = slots * N_DRAM_BANKS - n_pages
         if pad_pages:
             pages = torch.cat([pages, torch.zeros(pad_pages, pt, TILE, TILE, dtype=dtype)], dim=0)
-        # Reshape [slots, 8, pt, 32, 32] -> [8, slots*pt, 32, 32]
-        striped = pages.reshape(slots, N_DRAM_BANKS, pt, TILE, TILE).permute(1, 0, 2, 3, 4).reshape(
-            N_DRAM_BANKS, slots * pt, TILE, TILE
-        )
+        # Apply swizzled bank bijection: slot = g // 8, bank = (g + slot) % 8!
+        p_grid = pages.reshape(slots, N_DRAM_BANKS, pt, TILE, TILE)
+        s_idx = torch.arange(slots)[:, None]
+        b_idx = torch.arange(N_DRAM_BANKS)[None, :]
+        # We want striped[bank, slot] = p_grid[slot, (bank - slot) % 8] so g=(slot*8 + orig) lands at bank=(orig+slot)%8!
+        src_orig = (b_idx - s_idx) % N_DRAM_BANKS  # [slots, 8]
+        swizzled = p_grid[s_idx, src_orig]  # [slots, 8(bank), pt, 32, 32]
+        striped = swizzled.permute(1, 0, 2, 3, 4).reshape(N_DRAM_BANKS, slots * pt, TILE, TILE)
         for b in range(N_DRAM_BANKS):
             bank_chunks[b].append(striped[b])
         cur_tiles += slots * pt
@@ -140,6 +144,7 @@ class FastWAMVideoWeightsOnDevice:
                 dst0_r0, dst1_r0, dst2_r0, split_nt,
                 w_arena_id, w_off, vec0_off, vec1_off,
                 src_r0, aux0, aux1, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0,
             ))
 
         # ---- Arena 30: Misc bf16 (proprio + video.text_embedding + action.text_embedding) ----
@@ -230,14 +235,15 @@ class FastWAMVideoWeightsOnDevice:
                 b_f0 = add_vec(lay.ffn0_b)
                 b_f2 = add_vec(lay.ffn2_b)
 
+                # Use col_w=1 (MF_SINGLE) on n_t=96 ops (sa_o, ca_q, ca_o, ffn2) to cut 22-col imbalance 37.5% -> 14.6%!
                 lspecs = [
-                    (w_sqkv, PIECE, False),     # 0: self_attn Q|K|V
-                    (lay.sa_o_w, PIECE, False), # 1: self_attn O
-                    (lay.ca_q_w, PIECE, False), # 2: cross_attn Q
-                    (w_ckv, PIECE, False),      # 3: cross_attn K|V
-                    (lay.ca_o_w, PIECE, False), # 4: cross_attn O
-                    (lay.ffn0_w, PIECE, False), # 5: ffn.0
-                    (lay.ffn2_w, PIECE, True),  # 6: ffn.2 (Case B q_outer=True!)
+                    (w_sqkv, PIECE, False, 2),     # 0: self_attn Q|K|V (288 -> 144 pairs)
+                    (lay.sa_o_w, PIECE, False, 1), # 1: self_attn O (96 singles!)
+                    (lay.ca_q_w, PIECE, False, 1), # 2: cross_attn Q (96 singles!)
+                    (w_ckv, PIECE, False, 2),      # 3: cross_attn K|V (M=5)
+                    (lay.ca_o_w, PIECE, False, 1), # 4: cross_attn O (96 singles!)
+                    (lay.ffn0_w, PIECE, False, 2), # 5: ffn.0 (448 -> 224 pairs)
+                    (lay.ffn2_w, PIECE, True, 1),  # 6: ffn.2 (Case B, 96 singles, DST[0..4] 1-sync!)
                 ]
                 la, loffs = pack_pair_striped_regions(lspecs, dtype=torch.bfloat16, tile_bytes=T8)
                 self.w_video.append(registry.register(f"fp/wv_{l}", upload_bank_striped_arena(device, la, dtype=ttnn.bfloat8_b)))
@@ -250,39 +256,39 @@ class FastWAMVideoWeightsOnDevice:
                 emit(OP_MM, MF_HAS_BIAS, m_t=4, k_t=96, n_t=288, src_buf=B_XNV,
                      dst0_buf=B_QV, dst1_buf=B_KTMP, dst2_buf=B_VV_ALL, dst2_r0=l * 4, split_nt=96,
                      w_arena_id=l, w_off=loffs[0], vec0_off=b_sqkv)
-                # 3. norm_q + 3D RoPE: B_QV -> B_QV (wait: out-of-place via B_XNV? B_XNV is dead! Write to B_XNV!)
+                # 3. norm_q + 3D RoPE: B_QV -> B_XNV
                 emit(OP_NORM, NF_RMS | NF_ROPE, m_t=4, k_t=96, n_t=96, src_buf=B_QV, dst0_buf=B_XNV,
                      vec0_off=v_snq, aux0=24, aux1=4)
                 # 4. norm_k + 3D RoPE: B_KTMP -> B_KV_ALL[l*4]
                 emit(OP_NORM, NF_RMS | NF_ROPE, m_t=4, k_t=96, n_t=96, src_buf=B_KTMP, dst0_buf=B_KV_ALL,
                      dst0_r0=l * 4, vec0_off=v_snk, aux0=24, aux1=4)
-                # 5. self_attn SDPA (24h, KV_MT=4): Q=B_XNV, K=B_KV_ALL[l*4], V=B_VV_ALL[l*4] -> B_CTXV
+                # 5. self_attn SDPA (24h, KV_MT=4)
                 emit(OP_ATTN, 0, m_t=4, k_t=4, n_t=96, src_buf=B_XNV, dst0_buf=B_KV_ALL, dst1_buf=B_VV_ALL,
                      dst2_buf=B_CTXV, dst0_r0=l * 4, dst1_r0=l * 4, aux0=0)
-                # 6. self_attn O + gated residual: x_v += gate_msa * out
-                emit(OP_MM, MF_HAS_BIAS | MF_RES_GATE, m_t=4, k_t=96, n_t=96, src_buf=B_CTXV, dst0_buf=B_XV,
+                # 6. self_attn O + gated residual (MF_SINGLE!)
+                emit(OP_MM, MF_SINGLE | MF_HAS_BIAS | MF_RES_GATE, m_t=4, k_t=96, n_t=96, src_buf=B_CTXV, dst0_buf=B_XV,
                      w_arena_id=l, w_off=loffs[1], vec0_off=b_so, vec1_off=v_g_msa)
                 # 7. norm3 (affine LN): x_v -> xn_v
                 emit(OP_NORM, NF_IN_FP32 | NF_AFFINE, m_t=4, k_t=96, n_t=96, src_buf=B_XV, dst0_buf=B_XNV,
                      vec0_off=v_n3w, vec1_off=v_n3b, aux0=24, aux1=4)
-                # 8. cross_attn Q: xn_v -> B_QV
-                emit(OP_MM, MF_HAS_BIAS, m_t=4, k_t=96, n_t=96, src_buf=B_XNV, dst0_buf=B_QV,
+                # 8. cross_attn Q: xn_v -> B_QV (MF_SINGLE!)
+                emit(OP_MM, MF_SINGLE | MF_HAS_BIAS, m_t=4, k_t=96, n_t=96, src_buf=B_XNV, dst0_buf=B_QV,
                      w_arena_id=l, w_off=loffs[2], vec0_off=b_cq)
                 # 9. cross_attn norm_q: B_QV -> B_XNV
                 emit(OP_NORM, NF_RMS, m_t=4, k_t=96, n_t=96, src_buf=B_QV, dst0_buf=B_XNV,
                      vec0_off=v_cnq, aux0=24, aux1=4)
-                # 10. cross_attn K|V: B_VCTX [5, 96] -> B_TBUF (pre-norm K), B_VCV
+                # 10. cross_attn K|V: B_VCTX [5, 96] -> B_TBUF, B_VCV
                 emit(OP_MM, MF_HAS_BIAS, m_t=5, k_t=96, n_t=192, src_buf=B_VCTX,
                      dst0_buf=B_TBUF, dst1_buf=B_VCV, split_nt=96,
                      w_arena_id=l, w_off=loffs[3], vec0_off=b_ckv)
-                # 11. cross_attn norm_k: B_TBUF -> B_VCK (M=5 -> 16 groups x 6 tiles = 80 cores)
+                # 11. cross_attn norm_k: B_TBUF -> B_VCK
                 emit(OP_NORM, NF_RMS, m_t=5, k_t=96, n_t=96, src_buf=B_TBUF, dst0_buf=B_VCK,
                      vec0_off=v_cnk, aux0=16, aux1=6)
-                # 12. cross_attn SDPA (24h, KV_MT=5): Q=B_XNV, K=B_VCK, V=B_VCV -> B_CTXV
+                # 12. cross_attn SDPA (24h, KV_MT=5)
                 emit(OP_ATTN, 0, m_t=4, k_t=5, n_t=96, src_buf=B_XNV, dst0_buf=B_VCK, dst1_buf=B_VCV,
                      dst2_buf=B_CTXV, aux0=1)
-                # 13. cross_attn O + residual: x_v += out
-                emit(OP_MM, MF_HAS_BIAS | MF_RES_ADD, m_t=4, k_t=96, n_t=96, src_buf=B_CTXV, dst0_buf=B_XV,
+                # 13. cross_attn O + residual (MF_SINGLE!)
+                emit(OP_MM, MF_SINGLE | MF_HAS_BIAS | MF_RES_ADD, m_t=4, k_t=96, n_t=96, src_buf=B_CTXV, dst0_buf=B_XV,
                      w_arena_id=l, w_off=loffs[4], vec0_off=b_co)
                 # 14. norm2 + t=0 mod: x_v -> xn_v
                 emit(OP_NORM, NF_IN_FP32 | NF_AFFINE, m_t=4, k_t=96, n_t=96, src_buf=B_XV, dst0_buf=B_XNV,
@@ -290,8 +296,8 @@ class FastWAMVideoWeightsOnDevice:
                 # 15. ffn.0 + GELU-tanh: xn_v [4, 96] -> B_HV [4, 448]
                 emit(OP_MM, MF_HAS_BIAS | MF_GELU, m_t=4, k_t=96, n_t=448, src_buf=B_XNV, dst0_buf=B_HV,
                      w_arena_id=l, w_off=loffs[5], vec0_off=b_f0)
-                # 16. ffn.2 (Case B!) + gated residual: x_v += gate_mlp * out
-                emit(OP_MM, MF_LARGEK | MF_HAS_BIAS | MF_RES_GATE, m_t=4, k_t=448, n_t=96, src_buf=B_HV, dst0_buf=B_XV,
+                # 16. ffn.2 (Case B + MF_SINGLE, DST[0..4] 1-sync!) + gated residual: x_v += gate_mlp * out
+                emit(OP_MM, MF_LARGEK | MF_SINGLE | MF_HAS_BIAS | MF_RES_GATE, m_t=4, k_t=448, n_t=96, src_buf=B_HV, dst0_buf=B_XV,
                      w_arena_id=l, w_off=loffs[6], vec0_off=b_f2, vec1_off=v_g_mlp)
             else:
                 # Layer 29: ONLY norm1 + K|V + norm_k + 3D RoPE!
@@ -473,7 +479,6 @@ class FastWAMVideoPrefillProgram:
             ttnn.CBFormatDescriptor(buffer_index=CB_X32, data_format=ttnn.float32, page_size=T32),
             ttnn.CBFormatDescriptor(buffer_index=CB_X16, data_format=ttnn.bfloat16, page_size=T16),
             ttnn.CBFormatDescriptor(buffer_index=CB_STAT, data_format=ttnn.float32, page_size=T32),
-            ttnn.CBFormatDescriptor(buffer_index=CB_TOT, data_format=ttnn.float32, page_size=T32),
             ttnn.CBFormatDescriptor(buffer_index=CB_MR, data_format=ttnn.float32, page_size=T32),
             ttnn.CBFormatDescriptor(buffer_index=CB_Q, data_format=ttnn.bfloat16, page_size=T16),
             ttnn.CBFormatDescriptor(buffer_index=CB_K, data_format=ttnn.bfloat16, page_size=T16),
@@ -499,6 +504,10 @@ class FastWAMVideoPrefillProgram:
                 total_size=SYNC_BYTES, core_ranges=cores,
                 format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=CB_SYNC, data_format=ttnn.uint32, page_size=SYNC_BYTES)],
             ),
+            ttnn.CBDescriptor(
+                total_size=OPTAB_BYTES, core_ranges=cores,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=CB_OPTAB, data_format=ttnn.uint32, page_size=OPTAB_BYTES)],
+            ),
         ]
 
         ct = [
@@ -510,10 +519,13 @@ class FastWAMVideoPrefillProgram:
         gx0, gy0 = self._noc[(0, 0)]
         gx1, gy1 = self._noc[(self.ncol - 1, 9)]
         hubx, huby = self._noc[(self.ncol - 1, 9)]
+        nocx = [self._noc[(xx, 0)][0] if xx < self.ncol else 0 for xx in range(12)]
         nocy = [self._noc[(0, yy)][1] for yy in range(10)]
         rt = ttnn.RuntimeArgs()
         for x in range(self.ncol):
             wfx, wfy = self._noc[(x, 8)]
+            wf0y = self._noc[(x, 4)][1]   # Group 0 feeder at y=4 (noc_y=6  -> NoC-1 -Y -> 5..2)
+            wf1y = self._noc[(x, 9)][1]   # Group 1 feeder at y=9 (noc_y=11 -> NoC-1 -Y -> 10..7)
             colx = self._noc[(x, 0)][0]
             for y in range(10):
                 ifx, ify = self._noc[(min(y, 4), 9)]
@@ -521,10 +533,10 @@ class FastWAMVideoPrefillProgram:
                 rowx1 = self._noc[(self.ncol - 1, y)][0]
                 rowy = self._noc[(x, y)][1]
                 rt[x][y] = [
-                    x, y, y * self.ncol + x, wfx, wfy, ifx, ify, hubx, huby,
+                    x, y, y * self.ncol + x, wfx, wfy, wf0y, wf1y, ifx, ify, hubx, huby,
                     colx, rowy, min(rowx0, rowx1), max(rowx0, rowx1),
                     min(gx0, gx1), min(gy0, gy1), max(gx0, gx1), max(gy0, gy1),
-                    *nocy,
+                    *nocx, *nocy,
                 ]
 
         fid_map = {2: ttnn.MathFidelity.HiFi2, 3: ttnn.MathFidelity.HiFi3, 4: ttnn.MathFidelity.HiFi4}

@@ -13,8 +13,8 @@ namespace mvx {
 
 constexpr uint32_t C = get_compile_time_arg_val(CT_C);
 constexpr uint32_t SLOTS = get_compile_time_arg_val(CT_SLOTS);
-constexpr uint32_t T16 = 2048, T32 = 4096;
-constexpr uint32_t PAGE_BYTES = PAGE_TILES * T16;
+constexpr uint32_t T8 = 1088, T16 = 2048, T32 = 4096;
+constexpr uint32_t PAGE_BYTES = PAGE_TILES * T8;
 constexpr uint32_t STAGE_PAGE = HD_T * T16;  // q / k / v staging page (head unit, row tile) = its 2 tiles
 static_assert(C >= 8 && C <= C_MAX, "grid columns");
 

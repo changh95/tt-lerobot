@@ -149,12 +149,12 @@ class DM05CompiledPreset(CompiledPreset):
 
     @property
     def rpb_vlm(self) -> int:
-        """Fixed VLM rows per band (always 3 so 2*rpb=6 <= 8 DST tiles)."""
-        return 3
+        """VLM rows per band: 2 for PT <= 18 (99 active cores at l64!), 3 for PT > 18."""
+        return 2 if self.pt <= 18 else 3
 
     @property
     def nb_vlm(self) -> int:
-        """Number of VLM row bands (<= 8 for PT <= 24)."""
+        """Number of VLM row bands (<= 9 with WF_Y=9)."""
         return (self.pt + self.rpb_vlm - 1) // self.rpb_vlm
 
     @property

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Stage 2 (G05_PREFIX) persistent megakernel: constants, op sequence, and L1 arena layouts.
-// STRICT IMMUTABLE PRODUCER->CONSUMER CB PARTITIONING (0..30):
-//   - CB 0..10 : STRICTLY NCRISC -> TRISC0
-//   - CB 11..12: STRICTLY TRISC2 -> BRISC
-//   - CB 13..26: STRICTLY TRISC2 -> TRISC0 (internal scratch, zero mid-op cb_point!)
-//   - CB 27..30: Static (CB_CONST, CB_SYNC, CB_OPD, CB_ARENA)
+// Optimizations:
+//   - W_GDN_AB fused into W_GDN_IN (128 -> 129 pairs, kills 18 barriers & 6-core stall!)
+//   - 5 NOP slots removed -> 8 ops/layer (191 ops total vs 214!)
+//   - bfp8 XN_V / CTX_V / H_V / K_CACHES / V_CACHES (2x less DRAM/NoC traffic!)
+//   - bf16 GDN_Q/K/V + 96-core 2x-parallel W_GDN_CONV + double-buffered trid W_GDN_SCAN!
+//   - 1x SFPU triangle_solve_tile (L M = I) + FPU M @ [V_beta | dec_KB] (8x fewer SFPU solves!)
 #pragma once
 #include <cstdint>
 #include "g05_common.hpp"
@@ -43,11 +44,14 @@ constexpr uint32_t P_N_GDN = 18;      // all other 18 layers
 constexpr uint32_t GDN_H = 16;        // 16 heads
 constexpr uint32_t GDN_HD = 4;        // head_dim 128
 constexpr uint32_t GDN_DT = 64;       // 2048 / 32
-constexpr uint32_t GDN_IN_N = 256;    // [Q(64)|K(64)|V(64)|Z(64)] = 128 pairs
-constexpr uint32_t GDN_CONV_TILES_PER_LAYER = 4 * 192;
+constexpr uint32_t GDN_IN_N = 256;    // [Q(64)|K(64)|V(64)|Z(64)] = 128 pairs (+ 1 fused AB pair = 129 pairs!)
+constexpr uint32_t GDN_IN_PAIRS = GDN_IN_N / 2 + 1;  // 129 pairs
+constexpr uint32_t GDN_CONV_TILES_PER_LAYER = 48;  // compact 1 tile per (h, comp) -> 16x less DRAM!
+constexpr uint32_t GDN_SCAN_W = 6;                 // 6 workers/head x 16 heads = 96 cores!
 
-constexpr uint32_t PIECE_64 = 16;
-constexpr uint32_t PIECE_192 = 24;
+constexpr uint32_t PIECE_PROP2 = 16;
+constexpr uint32_t PIECE_64 = 16;     // 64 / 16 = 4 K-pieces (optimal trid pipeline overlap!)
+constexpr uint32_t PIECE_192 = 24;    // 192 / 24 = 8 K-pieces (optimal trid pipeline overlap!)
 
 // ------------------------------------------------------------------ op kinds & whats
 constexpr uint32_t K_NOP = 0;
@@ -66,23 +70,22 @@ constexpr uint32_t W_PROP2 = 3;
 constexpr uint32_t W_EMBED = 4;
 constexpr uint32_t W_VRMS1 = 5;
 constexpr uint32_t W_GDN_IN = 6;
-constexpr uint32_t W_GDN_AB = 7;
-constexpr uint32_t W_GDN_CONV = 8;
-constexpr uint32_t W_GDN_SCAN = 9;
-constexpr uint32_t W_FQKV = 10;
-constexpr uint32_t W_FQKNORM = 11;
-constexpr uint32_t W_FATTN = 12;
-constexpr uint32_t W_VO = 13;
-constexpr uint32_t W_VRMS2 = 14;
-constexpr uint32_t W_VGU = 15;
-constexpr uint32_t W_VDOWN = 16;
-constexpr uint32_t W_FQKV_LAST = 17;
-constexpr uint32_t W_FQKNORM_LAST = 18;
+constexpr uint32_t W_GDN_CONV = 7;
+constexpr uint32_t W_GDN_SCAN = 8;
+constexpr uint32_t W_FQKV = 9;
+constexpr uint32_t W_FQKNORM = 10;
+constexpr uint32_t W_FATTN = 11;
+constexpr uint32_t W_VO = 12;
+constexpr uint32_t W_VRMS2 = 13;
+constexpr uint32_t W_VGU = 14;
+constexpr uint32_t W_VDOWN = 15;
+constexpr uint32_t W_FQKV_LAST = 16;
+constexpr uint32_t W_FQKNORM_LAST = 17;
 
-constexpr uint32_t OPS_PER_LAYER = 9;
+constexpr uint32_t OPS_PER_LAYER = 8;
 constexpr uint32_t OP_L0 = 4;
-constexpr uint32_t OP_L23 = OP_L0 + 23 * OPS_PER_LAYER;  // 211
-constexpr uint32_t N_OPS = OP_L23 + 3;                   // 214
+constexpr uint32_t OP_L23 = OP_L0 + 23 * OPS_PER_LAYER;  // 188
+constexpr uint32_t N_OPS = OP_L23 + 3;                   // 191 (down from 214!)
 
 constexpr uint32_t E_NONE = 0;
 constexpr uint32_t E_RES = 1;
@@ -94,43 +97,44 @@ constexpr uint32_t TOK_FLAG_VISION = 0x80000000u;
 constexpr uint32_t TOK_FLAG_PROPRIO = 0x40000000u;
 constexpr uint32_t TOK_FLAG_PAD = 0x20000000u;
 
-// ------------------------------------------------------------------ circular buffers (0..30)
-// Group 1: STRICTLY NCRISC -> TRISC0 (0..10)
-constexpr uint32_t CB_IN0 = 0;     // bf16
-constexpr uint32_t CB_W8 = 1;      // bfp8
-constexpr uint32_t CB_W16 = 2;     // bf16
-constexpr uint32_t CB_S16 = 3;     // bf16 (side bias / QKNorm w+RoPE / GDN_SCAN A_i,B_i)
+// ------------------------------------------------------------------ circular buffers (0..31)
+// Group 1: STRICTLY NCRISC -> TRISC0 (0..10, 18)
+constexpr uint32_t CB_IN0 = 0;     // bf16 (W_PROP1/2)
+constexpr uint32_t CB_W8 = 1;      // bfp8 (weights; W_FATTN K|V!)
+constexpr uint32_t CB_W16 = 2;     // bf16 (W_PROP1/2 weights)
+constexpr uint32_t CB_S16 = 3;     // bf16 (bias / QKNorm w+RoPE / GDN_SCAN A_i,B_i)
 constexpr uint32_t CB_S32 = 4;     // fp32 UnpackToDestFp32 (MM residual)
 constexpr uint32_t CB_X32 = 5;     // fp32 FPU (RMS/LN input)
 constexpr uint32_t CB_R = 6;       // fp32 FPU (RMS/LN gathered stats)
 constexpr uint32_t CB_Q = 7;       // bf16 (QKNorm/FAttn Q+Gate; GDN_CONV raw x; GDN_SCAN norm_w)
-constexpr uint32_t CB_KV = 8;      // bf16 (FAttn K+V; GDN_CONV conv_w; GDN_SCAN Z_i)
+constexpr uint32_t CB_KV = 8;      // bf16 (GDN_CONV conv_w; GDN_SCAN Z_i)
 constexpr uint32_t CB_MSK = 9;     // bf16 (FAttn mask; RMS valid mask)
-constexpr uint32_t CB_G_IN = 10;   // fp32 FPU (GDN_SCAN Q,K,V[12])
-// Group 2: STRICTLY TRISC2 -> BRISC (11..12)
+constexpr uint32_t CB_G_IN = 10;   // bf16 (GDN_SCAN double-buffered Q,K,V[2x12])
+constexpr uint32_t CB_IN08 = 18;   // bfp8 (VLM matmuls in0: XN_V, CTX_V, H_V!)
+// Group 2: STRICTLY TRISC2 -> BRISC (11..12, 31)
 constexpr uint32_t CB_O16 = 11;    // bf16
 constexpr uint32_t CB_O32 = 12;    // fp32
-// Group 3: STRICTLY TRISC2 -> TRISC0 (13..26)
+constexpr uint32_t CB_O8 = 31;     // bfp8 (XN_V, CTX_V, H_V, K_cache, V_cache!)
+// Group 3: STRICTLY TRISC2 -> TRISC0 (13..17, 19..26)
 constexpr uint32_t CB_SS = 13;     // bf16 (FAttn scores/P)
 constexpr uint32_t CB_M = 14;      // bf16 (FAttn max)
 constexpr uint32_t CB_PL = 15;     // fp32 UnpackToDestFp32 (FAttn sum L; GDN_SCAN new_values[4])
-constexpr uint32_t CB_SCR = 16;    // fp32 FPU (RMS/LN/QKNorm/GDN_CONV rstd; GDN_SCAN out[4])
-constexpr uint32_t CB_IR = 17;     // fp32 FPU (QKNorm/GDN_CONV/GDN_SCAN sq_sum[1])
-constexpr uint32_t CB_IRS = 18;    // fp32 FPU (GDN_SCAN rstd[1])
+constexpr uint32_t CB_SCR = 16;    // fp32 FPU (RMS/LN/QKNorm/GDN_CONV rstd; GDN_SCAN V_beta[4] -> out[4])
+constexpr uint32_t CB_IR = 17;     // fp32 FPU (2-slot ping-pong sq_sum/rstd for QKNorm/GDN_CONV/GDN_SCAN!)
 constexpr uint32_t CB_G_F0 = 19;   // fp32 FPU (GDN_CONV conv[4]; GDN_SCAN ping-pong S[32])
-constexpr uint32_t CB_G_F1 = 20;   // fp32 FPU (GDN_SCAN K_beta[4] -> v_new[4], exact 4/4)
+constexpr uint32_t CB_G_F1 = 20;   // fp32 FPU (GDN_SCAN K_beta[4] -> v_new[4])
 constexpr uint32_t CB_G_F2 = 21;   // fp32 FPU (GDN_SCAN Q_dec[4])
 constexpr uint32_t CB_G_F3 = 22;   // fp32 FPU (GDN_SCAN scalars[7])
 constexpr uint32_t CB_G_F4 = 23;   // fp32 FPU (GDN_SCAN K_dec^T[4])
-constexpr uint32_t CB_G_F5 = 24;   // fp32 FPU (GDN_SCAN neg_KCD[4])
-constexpr uint32_t CB_G_L = 25;    // fp32 FPU (GDN_SCAN ut_system L[1] for triangle_solve)
-constexpr uint32_t CB_G_U0 = 26;   // fp32 UnpackToDestFp32 (GDN_SCAN cum_d, pw, V_beta[4], dec_KB[4] = 10t)
+constexpr uint32_t CB_G_F5 = 24;   // fp32 FPU (GDN_SCAN ping-pong dec_KB[4] / neg_KCD[4], cap 8!)
+constexpr uint32_t CB_G_L = 25;    // fp32 FPU (GDN_SCAN ut_system L[1] -> M=L^-1[1])
+constexpr uint32_t CB_G_U0 = 26;   // fp32 UnpackToDestFp32 (GDN_SCAN cum_d, pw = 2t)
 // Group 4: Static CBs (27..30)
 constexpr uint32_t CB_CONST = 27;  // bf16 (CST_GDN_N = 12)
 constexpr uint32_t CB_SYNC = 28;
 constexpr uint32_t CB_OPD = 29;
 constexpr uint32_t CB_ARENA = 30;
-constexpr uint32_t N_CBS = 31;
+constexpr uint32_t N_CBS = 32;
 
 constexpr uint32_t OPD_BYTES = 256;
 constexpr uint32_t OD_KIND = 0;
@@ -144,9 +148,10 @@ constexpr uint32_t OD_P0 = 7;
 constexpr uint32_t OD_EPI = 8;
 constexpr uint32_t OD_WBF16 = 9;
 constexpr uint32_t OD_WSLOTS = 10;
-constexpr uint32_t OD_ARG0 = 11;
-constexpr uint32_t OD_ARG1 = 12;
-constexpr uint32_t OD_A = 13;
+constexpr uint32_t OD_IN08 = 11;
+constexpr uint32_t OD_ARG0 = 12;
+constexpr uint32_t OD_ARG1 = 13;
+constexpr uint32_t OD_A = 14;
 constexpr uint32_t OA_IN0 = 0;
 constexpr uint32_t OA_W = 1;
 constexpr uint32_t OA_S16 = 2;
@@ -159,12 +164,12 @@ constexpr uint32_t OA_MSK = 8;
 constexpr uint32_t OA_GIN = 9;
 constexpr uint32_t OA_O16 = 10;
 constexpr uint32_t OA_O32 = 11;
-constexpr uint32_t OA_SS = 12;
-constexpr uint32_t OA_M = 13;
-constexpr uint32_t OA_PL = 14;
-constexpr uint32_t OA_SCR = 15;
-constexpr uint32_t OA_IR = 16;
-constexpr uint32_t OA_IRS = 17;
+constexpr uint32_t OA_O8 = 12;
+constexpr uint32_t OA_SS = 13;
+constexpr uint32_t OA_M = 14;
+constexpr uint32_t OA_PL = 15;
+constexpr uint32_t OA_SCR = 16;
+constexpr uint32_t OA_IR = 17;
 constexpr uint32_t OA_G0 = 18;
 constexpr uint32_t OA_G1 = 19;
 constexpr uint32_t OA_G2 = 20;
@@ -174,7 +179,7 @@ constexpr uint32_t OA_G5 = 23;
 constexpr uint32_t OA_GL = 24;
 constexpr uint32_t OA_GU0 = 25;
 constexpr uint32_t OA_N = 26;
-constexpr uint32_t OD_N = OD_A + OA_N;  // 39 (156 bytes <= 256)
+constexpr uint32_t OD_N = OD_A + OA_N;  // 40 (160 bytes <= 256)
 
 // ------------------------------------------------------------------ sync words
 constexpr uint32_t STRIDE = 16;
@@ -187,6 +192,10 @@ constexpr uint32_t S_NR = 5;
 constexpr uint32_t S_SRC_GO = 6;
 constexpr uint32_t S_SRC_W = 7;
 constexpr uint32_t S_SRC_I = 8;
+constexpr uint32_t S_KVX = 9;
+constexpr uint32_t S_SCAN_RDY = 10;
+constexpr uint32_t S_WF_PROD = 11;
+constexpr uint32_t S_WF_CONS = 12;
 constexpr uint32_t S_W_RDY0 = 16;  // 16..23
 constexpr uint32_t S_IV0 = 24;     // 24..31
 constexpr uint32_t S_SHARE = 48;   // 48..95
@@ -253,24 +262,23 @@ constexpr uint32_t C_GDNNW = 29;
 constexpr uint32_t C_GDNSC = 30;
 constexpr uint32_t C_WPROP1 = 31;
 constexpr uint32_t C_WPROP2 = 32;
-constexpr uint32_t C_WAB0 = 33;       // 33..50
-constexpr uint32_t C_WL0 = 51;        // 51..74
-constexpr uint32_t C_KC0 = 75;        // 75..80
-constexpr uint32_t C_VC0 = 81;        // 81..86
-constexpr uint32_t C_NOCX0 = 87;      // 87..87+NCOL-1
-constexpr uint32_t C_N = 87 + NCOL;
+constexpr uint32_t C_WL0 = 33;        // 33..56 (24 layer arenas!)
+constexpr uint32_t C_KC0 = 57;        // 57..62
+constexpr uint32_t C_VC0 = 63;        // 63..68
+constexpr uint32_t C_NOCX0 = 69;      // 69..69+NCOL-1
+constexpr uint32_t C_N = 69 + NCOL;
 
-constexpr uint32_t W_BUDGET = 262144;
+constexpr uint32_t W_BUDGET = 280000;
 
 struct Op {
     uint32_t op, kind, what, layer;
-    uint32_t mt, nb, rpb, kt, np, piece, wbf16, epi;
+    uint32_t mt, nb, rpb, kt, np, piece, wbf16, in0_8, epi;
     uint32_t items;
 };
 
 struct Lay {
     uint32_t in0, in0_bytes, w, w_slots, s16, s32, x32, r, q, kv, msk, gin;
-    uint32_t o16, o32, ss, m, pl, scr, ir, irs, g0, g1, g2, g3, g4, g5, gl, gu0;
+    uint32_t o16, o32, o8, ss, m, pl, scr, ir, g0, g1, g2, g3, g4, g5, gl, gu0;
     uint32_t stage, stage_bytes, end;
 };
 
@@ -286,15 +294,44 @@ FORCE_INLINE uint32_t mm_pairs(const Op& o, uint32_t x) { return split_n(o.np, x
 FORCE_INLINE uint32_t mm_pair0(const Op& o, uint32_t x) { return split_0(o.np, x); }
 FORCE_INLINE uint32_t mm_nq(const Op& o) { return o.kt / o.piece; }
 FORCE_INLINE uint32_t mm_wtile(const Op& o) { return o.wbf16 ? g05::T16 : g05::T8; }
+FORCE_INLINE uint32_t mm_itile(const Op& o) { return o.in0_8 ? g05::T8 : g05::T16; }
 FORCE_INLINE uint32_t mm_page_tiles(const Op& o) { return 2 * o.piece; }
 FORCE_INLINE uint32_t mm_page_bytes(const Op& o) { return mm_page_tiles(o) * mm_wtile(o); }
 FORCE_INLINE uint32_t op_bank_bytes(const Op& o) {
-    return g05::ceil_div(o.np * mm_nq(o), g05::N_BANKS) * mm_page_bytes(o);
+    const uint32_t nq = mm_nq(o);
+    uint32_t cnt[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (uint32_t x = 0; x < NCOL; ++x) {
+        const uint32_t pc = mm_pairs(o, x) * nq;
+        const uint32_t full = pc >> 3, rem = pc & 7u;
+        for (uint32_t b = 0; b < 8; ++b) {
+            cnt[b] += full;
+        }
+        for (uint32_t r = 0; r < rem; ++r) {
+            cnt[(x + r) & 7u] += 1;
+        }
+    }
+    uint32_t mx = 0;
+    for (uint32_t b = 0; b < 8; ++b) {
+        if (cnt[b] > mx) {
+            mx = cnt[b];
+        }
+    }
+    return mx * mm_page_bytes(o);
 }
 
 #if !defined(COMPILE_FOR_TRISC)
 constexpr uint32_t PT = get_compile_time_arg_val(CT_PT);
 constexpr uint32_t P_LEN = get_compile_time_arg_val(CT_P);
+
+// Full-attention 2D core map: (x=r in 0..PT-1, y=h in 0..7) -> 1D row KV multicast along x=0..PT-1!
+FORCE_INLINE bool fattn_map(uint32_t x, uint32_t y, uint32_t& r, uint32_t& h) {
+    if (x < PT && y < P_HQ) {
+        r = x;
+        h = y;
+        return true;
+    }
+    return false;
+}
 
 G05_OS Op describe(uint32_t op) {
     Op o{};
@@ -312,12 +349,10 @@ G05_OS Op describe(uint32_t op) {
         layer = (op - OP_L0) / OPS_PER_LAYER;
         const uint32_t sub = (op - OP_L0) % OPS_PER_LAYER;
         if (!is_full_layer(layer)) {
-            const uint32_t ws[9] = {
-                W_VRMS1, W_GDN_IN, W_GDN_AB, W_GDN_CONV, W_GDN_SCAN, W_VO, W_VRMS2, W_VGU, W_VDOWN};
+            const uint32_t ws[8] = {W_VRMS1, W_GDN_IN, W_GDN_CONV, W_GDN_SCAN, W_VO, W_VRMS2, W_VGU, W_VDOWN};
             what = ws[sub];
         } else {
-            const uint32_t ws[9] = {
-                W_VRMS1, W_FQKV, W_FQKNORM, W_FATTN, 0, W_VO, W_VRMS2, W_VGU, W_VDOWN};
+            const uint32_t ws[8] = {W_VRMS1, W_FQKV, W_FQKNORM, W_FATTN, W_VO, W_VRMS2, W_VGU, W_VDOWN};
             what = ws[sub];
         }
     } else {
@@ -327,7 +362,8 @@ G05_OS Op describe(uint32_t op) {
     }
     o.what = what;
     o.layer = layer;
-    auto mm = [&](uint32_t mt, uint32_t nb, uint32_t kt, uint32_t np, uint32_t piece, uint32_t wbf16, uint32_t epi) {
+    auto mm = [&](uint32_t mt, uint32_t nb, uint32_t kt, uint32_t np, uint32_t piece, uint32_t wbf16, uint32_t in0_8,
+                  uint32_t epi) {
         o.kind = K_MM;
         o.mt = mt;
         o.nb = nb;
@@ -336,15 +372,16 @@ G05_OS Op describe(uint32_t op) {
         o.np = np;
         o.piece = piece;
         o.wbf16 = wbf16;
+        o.in0_8 = in0_8;
         o.epi = epi;
     };
     switch (what) {
-        case W_PROP1: mm(1, 1, 1, P_D / 2, 1, 1, E_BIAS_GELU_EXACT); break;
+        case W_PROP1: mm(1, 1, 1, P_D / 2, 1, 1, 0, E_BIAS_GELU_EXACT); break;
         case W_PROPLN:
             o.kind = K_LN;
             o.items = NCG_P;
             break;
-        case W_PROP2: mm(1, 1, P_D, P_D / 2, PIECE_64, 1, E_BIAS); break;
+        case W_PROP2: mm(1, 1, P_D, P_D / 2, PIECE_PROP2, 1, 0, E_BIAS); break;
         case W_EMBED:
             o.kind = K_EMBED;
             o.items = PT * NCG_P;
@@ -354,18 +391,17 @@ G05_OS Op describe(uint32_t op) {
             o.kind = K_RMS;
             o.items = PT * NCG_P;
             break;
-        case W_GDN_IN: mm(PT, PT, P_D, GDN_IN_N / 2, PIECE_64, 0, E_NONE); break;
-        case W_GDN_AB: mm(PT, PT, P_D, 1, PIECE_64, 1, E_NONE); break;
+        case W_GDN_IN: mm(PT, PT, P_D, GDN_IN_PAIRS, PIECE_64, 0, 1, E_NONE); break;
         case W_GDN_CONV:
             o.kind = K_GDN_CONV;
-            o.items = GDN_H * 3;
+            o.items = GDN_H * 3 * 2;  // 96 cores (2x parallel over PT halves!)
             break;
         case W_GDN_SCAN:
             o.kind = K_GDN_SCAN;
-            o.items = GDN_H;
+            o.items = GDN_H * GDN_SCAN_W;  // 96 cores (6 parallel chunk workers per head!)
             break;
-        case W_FQKV: mm(PT, PT, P_D, P_FQKV_N / 2, PIECE_64, 0, E_NONE); break;
-        case W_FQKV_LAST: mm(PT, PT, P_D, P_NKV, PIECE_64, 0, E_NONE); break;
+        case W_FQKV: mm(PT, PT, P_D, P_FQKV_N / 2, PIECE_64, 0, 1, E_NONE); break;
+        case W_FQKV_LAST: mm(PT, PT, P_D, P_NKV, PIECE_64, 0, 1, E_NONE); break;
         case W_FQKNORM:
             o.kind = K_QKNORM;
             o.items = PT * (P_HQ + P_HKV);
@@ -378,21 +414,20 @@ G05_OS Op describe(uint32_t op) {
             o.kind = K_FATTN;
             o.items = PT * P_HQ;
             break;
-        case W_VO: mm(PT, PT, P_D, P_D / 2, PIECE_64, 0, E_RES); break;
-        case W_VGU: mm(PT, PT, P_D, P_I, PIECE_64, 0, E_SWIGLU); break;
-        case W_VDOWN: mm(PT, PT, P_I, P_D / 2, PIECE_192, 0, E_RES); break;
+        case W_VO: mm(PT, PT, P_D, P_D / 2, PIECE_64, 0, 1, E_RES); break;
+        case W_VGU: mm(PT, PT, P_D, P_I, PIECE_64, 0, 1, E_SWIGLU); break;
+        case W_VDOWN: mm(PT, PT, P_I, P_D / 2, PIECE_192, 0, 1, E_RES); break;
         default: o.kind = K_NOP; break;
     }
     return o;
 }
 
 G05_OS uint32_t mm_arena_off(const Op& o) {
-    if (o.what == W_PROP1 || o.what == W_PROP2 || o.what == W_GDN_AB || o.what == W_GDN_IN || o.what == W_FQKV ||
-        o.what == W_FQKV_LAST) {
+    if (o.what == W_PROP1 || o.what == W_PROP2 || o.what == W_GDN_IN || o.what == W_FQKV || o.what == W_FQKV_LAST) {
         return 0;
     }
     const uint32_t base = OP_L0 + o.layer * OPS_PER_LAYER;
-    const uint32_t subs[4] = {1, 5, 7, 8};
+    const uint32_t subs[4] = {1, 4, 6, 7};
     const uint32_t whats[4] = {is_full_layer(o.layer) ? W_FQKV : W_GDN_IN, W_VO, W_VGU, W_VDOWN};
     uint32_t off = 0;
     for (uint32_t i = 0; i < 4; ++i) {
@@ -414,7 +449,7 @@ G05_OS Lay layout(const Op& o) {
     };
     if (o.kind == K_MM) {
         const uint32_t rp = o.rpb;
-        y.in0_bytes = rp * o.kt * g05::T16;
+        y.in0_bytes = rp * o.kt * mm_itile(o);
         y.in0 = take(y.in0_bytes);
         y.w_slots = W_BUDGET / mm_page_bytes(o);
         if (y.w_slots > 6) {
@@ -428,21 +463,27 @@ G05_OS Lay layout(const Op& o) {
             y.s16 = take(16 * g05::T16);
         }
         if (o.epi == E_RES) {
-            y.s32 = take(4 * rp * g05::T32);
+            y.s16 = take(4 * rp * g05::T16);  // bf16 residual in CB_S16!
         }
-        if (o.what == W_GDN_IN || o.what == W_GDN_AB || o.what == W_FQKV || o.what == W_FQKV_LAST || o.what == W_VGU) {
+        if (o.what == W_VGU) {
+            y.o8 = take(4 * rp * g05::T8);
+        } else if (o.what == W_GDN_IN || o.what == W_FQKV || o.what == W_FQKV_LAST || o.what == W_VO ||
+                   o.what == W_VDOWN) {
             y.o16 = take(4 * rp * g05::T16);
+            if (o.what == W_FQKV || o.what == W_FQKV_LAST) {
+                y.o8 = take(4 * rp * g05::T8);
+            }
         } else {
             y.o32 = take(4 * rp * g05::T32);
         }
         y.stage = 0;
         y.stage_bytes = mm_page_bytes(o);
-        if (2 * y.stage_bytes > a) {
-            a = 2 * y.stage_bytes;
+        if (8 * y.stage_bytes > a) {
+            a = 8 * y.stage_bytes;
         }
     } else if (o.kind == K_RMS) {
-        y.x32 = take(8 * g05::T32);
-        y.o16 = take(8 * g05::T16);
+        y.q = take(8 * g05::T16);             // bf16 C_X_V input in CB_Q!
+        y.o8 = take(8 * g05::T8);
         y.scr = take(2 * g05::T32);
         y.r = take(NCG_P * g05::T32);
         y.o32 = take(1 * g05::T32);
@@ -455,49 +496,52 @@ G05_OS Lay layout(const Op& o) {
         y.o32 = take(2 * g05::T32);
     } else if (o.kind == K_EMBED) {
         y.stage = take(P_LEN * 4 > 64 ? P_LEN * 4 : 64);
-        y.s16 = take(32 * 512);
-        y.o32 = take(8 * g05::T32);
+        y.s16 = take(32 * 1024);              // 32 rows x 1024 B staging (fp32 vis/prop or bf16 text)
+        y.o16 = take(8 * g05::T16);           // 8 bf16 output tiles -> C_X_V!
     } else if (o.kind == K_QKNORM) {
         y.q = take(P_HD * g05::T16);
         y.s16 = take((P_HD + 4) * g05::T16);
-        y.ir = take(1 * g05::T32);
-        y.scr = take(2 * g05::T32);
+        y.ir = take(2 * g05::T32);
         y.o16 = take(P_HD * g05::T16);
+        y.o8 = take(P_HD * g05::T8);
     } else if (o.kind == K_FATTN) {
         y.q = take(2 * P_HD * g05::T16);
-        y.kv = take(2 * PT * P_HD * g05::T16);
+        y.kv = take(2 * PT * P_HD * g05::T8);
         y.msk = take(PT * g05::T16);
         y.ss = take(PT * g05::T16);
         y.m = take(g05::T16);
         y.pl = take(g05::T32);
-        y.o16 = take(P_HD * g05::T16);
+        y.o8 = take(P_HD * g05::T8);
     } else if (o.kind == K_GDN_CONV) {
-        y.q = take(PT * GDN_HD * g05::T16);     // CB_Q: raw x
-        y.kv = take(4 * GDN_HD * g05::T16);     // CB_KV: conv_w
-        y.g0 = take(GDN_HD * g05::T32);         // CB_G_F0: conv+silu [4]
-        y.ir = take(1 * g05::T32);              // CB_IR: sq_sum [1]
-        y.scr = take(1 * g05::T32);             // CB_SCR: rstd [1]
-        y.o32 = take(2 * GDN_HD * g05::T32);    // CB_O32: output [8]
+        const uint32_t max_q = (PT / 2 + 2) * GDN_HD;
+        y.q = take(max_q * g05::T16);
+        y.kv = take(1 * g05::T16);              // compact 1-tile conv_w!
+        y.g0 = take(GDN_HD * g05::T32);
+        y.ir = take(2 * g05::T32);
+        y.o16 = take(2 * GDN_HD * g05::T16);
     } else if (o.kind == K_GDN_SCAN) {
-        // Total = 392 KB <= 768 KB; STRICT immutable producer/consumer CBs!
-        y.gin = take(12 * g05::T32);            // CB_G_IN: Q,K,V[12] (NCRISC->TRISC0)
-        y.s16 = take(2 * g05::T16);             // CB_S16: A_i,B_i[2] (NCRISC->TRISC0)
-        y.q = take(4 * g05::T16);               // CB_Q: norm_w[4] (NCRISC->TRISC0)
-        y.kv = take(4 * g05::T16);              // CB_KV: Z_i[4] (NCRISC->TRISC0)
-        y.o16 = take(2 * GDN_HD * g05::T16);    // CB_O16: output[8] (TRISC2->BRISC)
-        y.g0 = take(32 * g05::T32);             // CB_G_F0: ping-pong S[32] (TRISC2->TRISC0)
-        y.g1 = take(4 * g05::T32);              // CB_G_F1: K_beta[4] then v_new[4] (TRISC2->TRISC0)
-        y.g2 = take(4 * g05::T32);              // CB_G_F2: Q_dec[4] (TRISC2->TRISC0)
-        y.g3 = take(7 * g05::T32);              // CB_G_F3: scalars[7] (TRISC2->TRISC0)
-        y.g4 = take(4 * g05::T32);              // CB_G_F4: K_dec^T[4] (TRISC2->TRISC0)
-        y.g5 = take(4 * g05::T32);              // CB_G_F5: neg_KCD[4] (TRISC2->TRISC0)
-        y.gl = take(1 * g05::T32);              // CB_G_L: ut_system L[1] (TRISC2->TRISC0)
-        y.gu0 = take(10 * g05::T32);            // CB_G_U0: cum_d,pw,V_beta[4],dec_KB[4] (TRISC2->TRISC0)
-        y.pl = take(4 * g05::T32);              // CB_PL: new_values[4] (TRISC2->TRISC0)
-        y.scr = take(4 * g05::T32);             // CB_SCR: out[4] (TRISC2->TRISC0)
-        y.ir = take(1 * g05::T32);              // CB_IR: sq_sum[1] (TRISC2->TRISC0)
-        y.irs = take(1 * g05::T32);             // CB_IRS: rstd[1] (TRISC2->TRISC0)
-        y.stage = take(2 * g05::T16);           // NCRISC staging
+        // 96-core parallel prep (6 workers/head): 5 remote slots (360 KB) + scratch (345 KB) = 705 KB <= 768 KB!
+        y.gin = take(12 * g05::T16);            // CB_G_IN: 1-chunk bf16 Q,K,V
+        y.s16 = take(2 * g05::T16);             // CB_S16: 1-chunk A_i,B_i
+        y.q = take(4 * g05::T16);               // CB_Q: norm_w[4] (leader)
+        y.kv = take(2 * 4 * g05::T16);          // CB_KV: double-buffered Z_i[4] (leader)
+        y.o8 = take(2 * GDN_HD * g05::T8);      // CB_O8: bfp8 CTX_V output[8] (leader)
+        y.s32 = take(5 * 4 * g05::T32);         // CB_S32: 5 remote slots of new_values[4] (leader)
+        y.x32 = take(5 * 14 * g05::T32);        // CB_X32: 5 remote slots of [neg_KCD(4)|Q_dec(4)|K_decT(4)|cd(1)|intra(1)]
+        y.o32 = y.s32;                          // CB_O32: 18t staging on remote workers w=1..5 (disjoint core from leader!)
+        y.g0 = take(32 * g05::T32);             // CB_G_F0: ping-pong S[32]
+        y.g1 = take(4 * g05::T32);              // CB_G_F1: K_beta[4] -> v_new[4]
+        y.g2 = take(4 * g05::T32);              // CB_G_F2: Q_dec[4]
+        y.g3 = take(7 * g05::T32);              // CB_G_F3: scalars[7]
+        y.g4 = take(4 * g05::T32);              // CB_G_F4: K_dec^T[4]
+        y.g5 = take(8 * g05::T32);              // CB_G_F5: ping-pong dec_KB[4] -> neg_KCD[4] (cap 8!)
+        y.gl = take(1 * g05::T32);              // CB_G_L: L[1] -> M=L^-1[1]
+        y.gu0 = take(2 * g05::T32);             // CB_G_U0: cum_d, pw (2t!)
+        y.pl = take(4 * g05::T32);              // CB_PL: local new_values[4]
+        y.scr = take(4 * g05::T32);             // CB_SCR: V_beta[4] -> out[4]
+        y.ir = take(2 * g05::T32);              // CB_IR: ping-pong sq_sum / rstd (2t)
+        y.r = take(8 * g05::T32);               // Leader CB_O32 (2x4t out staging) / Remote CB_R (4t out landing)
+        y.stage = take(3 * g05::T16);           // NCRISC ab_stage + sc_l1
     }
     y.end = a;
     return y;

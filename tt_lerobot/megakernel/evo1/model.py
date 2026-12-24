@@ -122,8 +122,8 @@ class Evo1Megakernel:
         num_cameras: int = 2,
         num_steps: int = C.DEFAULT_NUM_STEPS,
         prompt_buckets: Sequence[int] = C.SUPPORTED_PROMPT_BUCKETS,
-        mm_fidelity: int = 3,
-        att_fidelity: int = 3,
+        mm_fidelity: int = 2,
+        att_fidelity: int = 2,
         action_dim_override: Optional[int] = None,
     ) -> None:
         import ttnn
@@ -187,7 +187,7 @@ class Evo1Megakernel:
             self.device, self.weights, max_pt=max_pt, registry=self.registry, consts=self.vision_prog.consts
         )
         self.expert_shared = EvoExpertWeightsOnDevice(
-            self.device, self.weights, max_pkt=max_pkt, registry=self.registry, consts=self.vision_prog.consts
+            self.device, self.weights, max_pkt=max_pkt, registry=self.registry, consts=self.vision_prog.consts, ncol=self.grid_x
         )
         self.expert_shared.upload_runtime_schedule(self.default_num_steps)
 
@@ -239,6 +239,9 @@ class Evo1Megakernel:
             p.prompt_bucket: _BucketSlot(self.device, p, self.prefix_shared, self.expert_shared, self.registry)
             for p in self.presets
         }
+        self._im2col_host = torch.zeros(self.cameras * C.V_M * TILE, C.V_PATCH_K_PAD, dtype=torch.bfloat16)
+        self._state_tile_host = torch.zeros(TILE, TILE, dtype=torch.bfloat16)
+        self._nz_pad_host = torch.zeros(64, TILE, dtype=torch.float32)
         self.kernel_digest = evo1_kernel_digest()
 
     @property
@@ -328,8 +331,8 @@ class Evo1Megakernel:
         # 1. Runtime schedule (64 B ctrl + step time emb; no-op if unchanged!)
         self.expert_shared.upload_runtime_schedule(num_steps, dt)
 
-        # 2. Vision im2col patches [cameras * 1056, 640] bf16
-        im2 = torch.cat([C.preprocess_image_to_im2col(im) for im in images_rgb], dim=0).to(torch.bfloat16).contiguous()
+        # 2. Vision im2col patches [cameras * 1056, 640] bf16 (batched resize + preallocated buffer)
+        im2 = C.preprocess_images_to_im2col_bf16(images_rgb, self._im2col_host)
         ttnn.copy_host_to_device_tensor(
             ttnn.from_torch(im2, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT),
             self.im2col,
@@ -366,19 +369,19 @@ class Evo1Megakernel:
             slot._last_prompt_key = pkey
 
         # 4. Normalized state tile [32, 32] bf16
+        self._state_tile_host[0, : C.MAX_STATE_DIM] = state_norm[: C.MAX_STATE_DIM].to(torch.bfloat16)
         ttnn.copy_host_to_device_tensor(
-            ttnn.from_torch(self.preprocessor.state_to_tile(state_norm).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT),
+            ttnn.from_torch(self._state_tile_host, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT),
             self.state_in,
         )
 
         # 5. Masked initial uniform noise [64, 32] fp32 (cols action_dim..31 and rows 50..63 zeroed)
-        nz_pad = torch.zeros(64, TILE, dtype=torch.float32)
         src = noise_50_24.reshape(-1, noise_50_24.shape[-1]).to(torch.float32)
         h_n = min(self.horizon, src.shape[0])
         d_n = min(self.action_dim, src.shape[1])
-        nz_pad[:h_n, :d_n] = src[:h_n, :d_n]
+        self._nz_pad_host[:h_n, :d_n] = src[:h_n, :d_n]
         ttnn.copy_host_to_device_tensor(
-            ttnn.from_torch(nz_pad.contiguous(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT),
+            ttnn.from_torch(self._nz_pad_host, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT),
             self.noise,
         )
 

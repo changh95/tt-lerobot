@@ -10,6 +10,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 
+from tt_lerobot.megakernel.common import upload_bank_striped_arena
+
 from ..preprocess import llm_1d_rope_table, llm_causal_mask
 from . import arena as A
 from . import geometry as G
@@ -19,7 +21,7 @@ KERNELS = {r: os.path.join(G.KDIR, f"mp_{r}.cpp") for r in ("ncrisc", "brisc", "
 OPTS = {
     "qkvb": {"defines": [("MP_QKVB", "1")], "geo": {"qkvb": True}},
     "gupk": {"defines": [("MP_GUPK", "1")], "geo": {"gupk": True}},
-    "deep": {"defines": [("MP_SLIM", "1")], "geo": {}, "slim": True, "slots": 16},
+    "deep": {"defines": [("MP_SLIM", "1")], "geo": {}, "slim": True, "slots": 54},
     "kvg": {"defines": [("MP_KVG", "1")], "geo": {"kvg": True}},
 }
 DEFAULT_OPT = "qkvb+gupk+deep+kvg"
@@ -54,6 +56,7 @@ class PrefixMK:
         slots: Optional[int] = None,
         eps: float = 1e-6,
         opt: Optional[str] = None,
+        fidelity: str = "HiFi2",
         timings: Optional[Dict[str, float]] = None,
     ):
         import ttnn
@@ -67,10 +70,12 @@ class PrefixMK:
         self.opt = oo["opt"]
         self.slim = oo["slim"]
         self.slots = oo["slots"] if slots is None else int(slots)
+        self.fidelity = str(fidelity)
+        fid_map = {"LoFi": 0, "HiFi2": 2, "HiFi3": 3, "HiFi4": 4}
         if G.cb_bytes(self.slots, self.slim) > G.CB_LIMIT:
             raise ValueError(f"PREFIX CBs {G.cb_bytes(self.slots, self.slim)} > {G.CB_LIMIT}")
         self.geo = {b: G.build(self.grid[0], self.grid[1], b // 32, **oo["geo"]) for b in self.buckets}
-        self.defines = list(oo["defines"])
+        self.defines = list(oo["defines"]) + [("MP_FID", str(fid_map[self.fidelity]))]
         self.eps = eps
         if len(layers) != G.N_LAYERS:
             raise ValueError(f"Expected {G.N_LAYERS} LLM layers, got {len(layers)}")
@@ -83,10 +88,7 @@ class PrefixMK:
 
         g0 = self.geo[self.buckets[0]]
         dram = ttnn.DRAM_MEMORY_CONFIG
-        up_rm = lambda t: ttnn.from_torch(
-            t.reshape(1, 1, *t.shape), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dram
-        )
-        self.arenas = [up_rm(A.layer_arena(lw, g0)) for lw in layers]
+        self.arenas = [upload_bank_striped_arena(device, A.layer_arena(lw, g0), dtype=ttnn.bfloat8_b) for lw in layers]
         t1 = time.perf_counter()
         up_tiles = lambda t, dt: ttnn.from_torch(
             A.untilize(t).reshape(1, 1, -1, 32), dtype=dt, layout=ttnn.TILE_LAYOUT, device=device, memory_config=dram
@@ -175,7 +177,7 @@ class PrefixMK:
         g = self.geo[bucket]
         gx, gy = self.grid
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
-        fmt = {"bf16": ttnn.bfloat16, "fp32": ttnn.float32, "raw": ttnn.bfloat16}
+        fmt = {"bfp8": ttnn.bfloat8_b, "bf16": ttnn.bfloat16, "fp32": ttnn.float32, "raw": ttnn.bfloat16}
         cbs = []
         modes = [ttnn.UnpackToDestMode.Default] * 64
         for cb in G.cb_table(self.slots, self.slim):
@@ -195,7 +197,7 @@ class PrefixMK:
             for y in range(gy):
                 rt[x][y] = args[(x, y)]
         cc = ttnn.ComputeConfigDescriptor(
-            math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
+            math_fidelity=getattr(ttnn.MathFidelity, self.fidelity), fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
         )
         cc.unpack_to_dest_mode = modes
         defines = [("MP_N_RT_ARGS", str(G.N_RT_ARGS)), ("MP_BUCKET", str(bucket))] + self.defines

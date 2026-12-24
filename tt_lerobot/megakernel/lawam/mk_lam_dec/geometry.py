@@ -27,7 +27,7 @@ D = _parse_defs()
 globals().update(D)
 
 Core = Tuple[int, int]
-T16, T32 = 2048, 4096
+T8, T16, T32 = 1088, 2048, 4096
 
 
 def split(total: int, parts: int) -> List[int]:
@@ -48,14 +48,17 @@ class Column:
 
     @property
     def block_tiles(self) -> int:
-        # 6 modulation projections + qkv + o + ff1 + ff2
+        # Shared block weights only: qkv + o + ff1 + ff2 (6 AdaLN mods live in separate per-row mod_arena!)
         return (
-            6 * self.nx * (D_T + 1)
-            + self.nh * HD_T * (D_T + 1)
+            self.nh * HD_T * (D_T + 1)
             + self.nx * (D_T + 1)
             + self.nf * (D_T + 1)
             + self.nx * (F_T + 1)
         )
+
+    @property
+    def mod_tiles(self) -> int:
+        return self.nx * (D_T + 1)
 
     @property
     def proj_in_tiles(self) -> int:
@@ -74,6 +77,10 @@ class Column:
         return self._pages(self.block_tiles)
 
     @property
+    def mod_pages(self) -> int:
+        return self._pages(self.mod_tiles)
+
+    @property
     def proj_in_pages(self) -> int:
         return self._pages(self.proj_in_tiles)
 
@@ -84,6 +91,10 @@ class Column:
     @property
     def bpad(self) -> int:
         return self.block_pages * PAGE_TILES - self.block_tiles
+
+    @property
+    def mpad(self) -> int:
+        return self.mod_pages * PAGE_TILES - self.mod_tiles
 
 
 def balance_columns(c: int) -> List[Column]:
@@ -171,6 +182,9 @@ class Geometry:
     def page0(self, x: int, kind: str) -> int:
         return sum(getattr(c, kind + "_pages") for c in self.cols[:x])
 
+    def mod_page0(self, x: int, p: int) -> int:
+        return sum(6 * c.mod_pages for c in self.cols[:x]) + p * self.cols[x].mod_pages
+
 
 def build(gx: int, gy: int) -> Geometry:
     assert 8 <= gx <= C_MAX and gy >= M + 2
@@ -189,22 +203,22 @@ class CB:
     total_bytes: int
 
 
-def cb_table(slots: int = 16) -> List[CB]:
+def cb_table(slots: int = 24) -> List[CB]:
     t = lambda i, f, n, u=False: CB(((i, f, T16 if f == "bf16" else T32, u),), n * (T16 if f == "bf16" else T32))
     return [
-        CB(((CB_W, "bf16", T16, False),), slots * PAGE_TILES * T16),
+        CB(((CB_W, "bfp8", T8, False),), slots * PAGE_TILES * T8),
         t(CB_INX, "bf16", D_T),
-        CB(((CB_INF, "bf16", T16, False), (CB_INA, "bf16", T16, False), (CB_HT, "bf16", T16, False)), INF_CAP * T16),
+        CB(((CB_INF, "bfp8", T8, False), (CB_INA, "bf16", T16, False), (CB_HT, "bf16", T16, False)), INF_CAP * T8),
         t(CB_X, "fp32", NX_MAX, True),
         t(CB_STAT, "fp32", C_MAX),
         t(CB_SUM, "fp32", 2),
         t(CB_STO, "fp32", 1),
         t(CB_TOT, "fp32", 1),
         CB(((CB_MU, "fp32", T32, False), (CB_MU32, "fp32", T32, True)), N_MU * T32),
-        t(CB_MOD, "fp32", 6 * NX_MAX, True),
+        t(CB_MOD, "fp32", 2 * 6 * NX_MAX, True),
         t(CB_C, "bf16", D_T),
         t(CB_OUT, "bf16", OUT_CAP),
-        t(CB_FO, "bf16", FO_CAP),
+        CB(((CB_FO, "bfp8", T8, False),), 2 * FO_CAP * T8),
         t(CB_CONST, "bf16", N_CONST),
         t(CB_KK, "bf16", M * HD_T),
         t(CB_VV, "bf16", M * HD_T),
@@ -214,7 +228,9 @@ def cb_table(slots: int = 16) -> List[CB]:
         t(CB_M, "bf16", 1),
         t(CB_MF, "fp32", 1, True),
         CB(((CB_SYNC, "raw", SYNC_BYTES, False),), SYNC_BYTES),
-        t(CB_QFW, "bf16", 16),
+        t(CB_QFW, "bf16", QFW_CAP),
+        CB(((CB_WMOD, "bfp8", T8, False),), MOD_SLOTS * PAGE_TILES * T8),
+        t(CB_MODO, "fp32", NX_MAX),
     ]
 
 
@@ -258,6 +274,10 @@ def core_args(g: Geometry, noc: Callable[[Core], Core]) -> Dict[Core, List[int]]
         a[A_P0B], a[A_NPB] = g.page0(x, "block"), col.block_pages
         a[A_P0I], a[A_NPI] = g.page0(x, "proj_in"), col.proj_in_pages
         a[A_P0O], a[A_NPO] = g.page0(x, "proj_out"), col.proj_out_pages
+        if y < 6:
+            a[A_P0M], a[A_NPM], a[A_MPAD] = g.mod_page0(x, y), col.mod_pages, col.mpad
+        else:
+            a[A_P0M], a[A_NPM], a[A_MPAD] = 0, 0, 0
         out[(x, y)] = a
     return out
 

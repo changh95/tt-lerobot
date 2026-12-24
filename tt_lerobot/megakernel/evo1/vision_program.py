@@ -1,4 +1,14 @@
-"""Stage 1 (``EVO_VISION``) host driver: InternViT-300M (24L) + 2x2 Pixel-Shuffle + MultiModalProjector."""
+"""Stage 1 (``EVO_VISION``) host driver: Batched multi-cam InternViT-300M (24L) + 2x2 Pixel-Shuffle + Projector.
+
+Optimizations:
+  - Batches all ``num_cameras`` cameras into ONE single persistent pass (halves weight reads 662 MB -> 331 MB
+    and halves global barriers 394 -> 173!) using ``mm_r_sub`` sub-blocks (4 rows/sub-block = 8 DST tiles)
+  - Unfuses split ``W_VFC2A/B`` into ONE 4-quarter K-streamed ``W_VFC2`` op with ``bfp8`` ``H_S`` (eliminates
+    48 barriers + 405 MB redundant fp32 residual RMW + halves H_S DRAM traffic!)
+  - ``PIECE_32 = 8`` doubles distributed ``in0_source`` DRAM readers (18 -> 36 cores!)
+  - 2-cam ``W_VATTN`` (32 heads x 3 contiguous adjacent groups = 96 cores, 11 rows/core, 1-2 hop locality!)
+  - Zero-exchange 66-core ``W_VLN1/2`` (``NCG_V = 1`` for 2 cams), ``bfp8`` projector weights, double-buffered ``W_PSHUF``
+"""
 
 from __future__ import annotations
 
@@ -24,11 +34,12 @@ CB_IN0, CB_W8, CB_W16, CB_S16, CB_S32 = 0, 1, 2, 3, 4
 CB_O16, CB_O32, CB_X32, CB_SCR, CB_R = 5, 6, 7, 8, 9
 CB_Q, CB_KV, CB_SS, CB_M, CB_OP, CB_PM, CB_PL, CB_D = 10, 11, 12, 13, 14, 15, 16, 17
 CB_CONST, CB_SYNC, CB_OPD, CB_ARENA = 18, 19, 20, 21
+CB_IN08, CB_O8, CB_PART = 22, 23, 24
 OPD_BYTES = 256
 SYNC_BYTES = 64 * 16
 T8, T16, T32 = 1088, 2048, 4096
-# Worst op is W_VFC2A (piece=16, 6 slots -> ~876 KB); 896 KB leaves >400 KB L1 headroom
-ARENA_BYTES = 917_504
+# 960 KB arena fits 2-cam batched ops + 2-slot bfp8 W_VFC2 K-streaming with >250 KB L1 headroom!
+ARENA_BYTES = 983_040
 
 
 def _pair_col(p: int, t: int) -> int:
@@ -52,7 +63,7 @@ def make_constants_tensor(device) -> Any:
 
 
 class EvoVisionProgram:
-    """Persistent ``EVO_VISION`` stage (24L InternViT-300M + 2x2 Pixel-Shuffle + MLP Projector)."""
+    """Persistent batched multi-cam ``EVO_VISION`` stage (24L InternViT-300M + 2x2 Pixel-Shuffle + MLP Projector)."""
 
     def __init__(
         self,
@@ -68,6 +79,7 @@ class EvoVisionProgram:
         self.preset = preset
         self.ncol = preset.grid_x
         self.ncores = preset.n_cores
+        self.num_cams = preset.num_cameras
         dram = ttnn.DRAM_MEMORY_CONFIG
 
         def up_bf16(name: str, t: torch.Tensor):
@@ -88,7 +100,8 @@ class EvoVisionProgram:
                 ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dtype, ttnn.TILE_LAYOUT, device, dram),
             )
 
-        # Bank-striped arenas: PatchEmbed & Projector in bf16, 24L InternViT in bfp8 (2x DRAM/NoC BW)
+        # Bank-striped arenas: PatchEmbed in bf16, 24L InternViT + Projector in bfp8 (2x DRAM/NoC BW)
+        # PIECE_32 = 8 (4 in0 readers/row!), W_VFC2 packed as 4 K-quarters (each 1024 rows = 32 tiles, piece=8)
         self.wpatch = registry.register(
             "ev/wpatch",
             upload_bank_striped_arena(
@@ -102,7 +115,7 @@ class EvoVisionProgram:
             upload_bank_striped_arena(
                 device,
                 pack_pair_striped_arena([(weights.w_proj1, C.P_D // 2, 16, _pair_col)]),
-                dtype=ttnn.bfloat16,
+                dtype=ttnn.bfloat8_b,
             ),
         )
         self.wproj2 = registry.register(
@@ -110,22 +123,27 @@ class EvoVisionProgram:
             upload_bank_striped_arena(
                 device,
                 pack_pair_striped_arena([(weights.w_proj2, C.P_D // 2, 7, _pair_col)]),
-                dtype=ttnn.bfloat16,
+                dtype=ttnn.bfloat8_b,
             ),
         )
 
         self.wv = []
         vvec_tiles = []
+        fc2_chunks = 2 if self.num_cams <= 2 else 4
+        fc2_rows = 4096 // fc2_chunks
+        col1_mode = self.num_cams <= 2
+        vo_np, vo_fn = (C.V_D, None) if col1_mode else (C.V_D // 2, _pair_col)
         for l, lay in enumerate(weights.vision_layers):
-            a = pack_pair_striped_arena(
-                [
-                    (lay.w_qkv, C.V_NQKV // 2, 16, _pair_col),
-                    (lay.w_o, C.V_D // 2, 16, _pair_col),
-                    (lay.w_fc1, C.V_I // 2, 16, _pair_col),
-                    (lay.w_fc2[:2048, :].contiguous(), C.V_D // 2, 16, _pair_col),
-                    (lay.w_fc2[2048:, :].contiguous(), C.V_D // 2, 16, _pair_col),
-                ]
-            )
+            ops = [
+                (lay.w_qkv, C.V_NQKV // 2, 8, _pair_col),
+                (lay.w_o, vo_np, 8, vo_fn),
+                (lay.w_fc1, C.V_I // 2, 8, _pair_col),
+                *[
+                    (lay.w_fc2[kb * fc2_rows : (kb + 1) * fc2_rows, :].contiguous(), vo_np, 8, vo_fn)
+                    for kb in range(fc2_chunks)
+                ],
+            ]
+            a = pack_pair_striped_arena(ops)
             self.wv.append(registry.register(f"ev/wv_{l}", upload_bank_striped_arena(device, a, dtype=ttnn.bfloat8_b)))
             vvec_tiles.append(
                 torch.cat(
@@ -144,16 +162,17 @@ class EvoVisionProgram:
         self.pos = up_bf16("ev/pos", weights.pos_plus_b_patch)
         self.consts = consts if consts is not None else registry.register("ev/consts", make_constants_tensor(device))
 
-        # DRAM scratch (reused across cameras inside one persistent launch)
-        v_rows = C.V_M * TILE  # 1056
-        self.x_s = scratch("ev/x_s", [v_rows, C.V_HIDDEN], ttnn.float32)
-        self.xn_s = scratch("ev/xn_s", [v_rows, C.V_HIDDEN], ttnn.bfloat16)
-        self.qkv_s = scratch("ev/qkv_s", [v_rows, 3 * C.V_HIDDEN], ttnn.bfloat16)
-        self.ctx_s = scratch("ev/ctx_s", [v_rows, C.V_HIDDEN], ttnn.bfloat16)
-        self.h_s = scratch("ev/h_s", [v_rows, 4096], ttnn.bfloat16)
-        self.shuf_s = scratch("ev/shuf_s", [C.TOKENS_PER_CAM, 4096], ttnn.float32)
-        self.shuf_n = scratch("ev/shuf_n", [C.TOKENS_PER_CAM, 4096], ttnn.bfloat16)
-        self.p1_s = scratch("ev/p1_s", [C.TOKENS_PER_CAM, C.P_HIDDEN], ttnn.bfloat16)
+        # Batched multi-cam DRAM scratch (bf16 X_S/SHUF_S matching native InternViT bf16 residual; bfp8 XN_S/CTX_S/H_S!)
+        v_rows_all = self.num_cams * C.V_M * TILE  # 2 * 1056 = 2112
+        shuf_rows_all = self.num_cams * C.TOKENS_PER_CAM  # 2 * 256 = 512
+        self.x_s = scratch("ev/x_s", [v_rows_all, C.V_HIDDEN], ttnn.bfloat16)
+        self.xn_s = scratch("ev/xn_s", [v_rows_all, C.V_HIDDEN], ttnn.bfloat8_b)
+        self.qkv_s = scratch("ev/qkv_s", [v_rows_all, 3 * C.V_HIDDEN], ttnn.bfloat8_b)
+        self.ctx_s = scratch("ev/ctx_s", [v_rows_all, C.V_HIDDEN], ttnn.bfloat8_b)
+        self.h_s = scratch("ev/h_s", [v_rows_all, 4096], ttnn.bfloat8_b)
+        self.shuf_s = scratch("ev/shuf_s", [shuf_rows_all, 4096], ttnn.bfloat16)
+        self.shuf_n = scratch("ev/shuf_n", [shuf_rows_all, 4096], ttnn.bfloat16)
+        self.p1_s = scratch("ev/p1_s", [shuf_rows_all, C.P_HIDDEN], ttnn.bfloat16)
 
         self._noc: Dict[Tuple[int, int], Tuple[int, int]] = {}
         for x in range(self.ncol):
@@ -230,10 +249,14 @@ class EvoVisionProgram:
             cbd(SYNC_BYTES, CB_SYNC, bf16, SYNC_BYTES),
             cbd(2 * OPD_BYTES, CB_OPD, bf16, OPD_BYTES),
             cbd(T8, CB_W8, bfp8, T8),
+            cbd(T8, CB_IN08, bfp8, T8),
+            cbd(T8, CB_O8, bfp8, T8),
+            cbd(T8, CB_Q, bfp8, T8),
+            cbd(T8, CB_KV, bfp8, T8),
         ]
-        for idx in (CB_IN0, CB_W16, CB_S16, CB_O16, CB_Q, CB_KV, CB_SS, CB_M, CB_OP, CB_PM):
+        for idx in (CB_IN0, CB_W16, CB_S16, CB_O16, CB_SS, CB_M, CB_OP, CB_PM, CB_S32, CB_X32):
             cbs.append(cbd(T16, idx, bf16, T16))
-        for idx in (CB_S32, CB_O32, CB_X32, CB_SCR, CB_R, CB_PL, CB_D):
+        for idx in (CB_O32, CB_SCR, CB_R, CB_PL, CB_D, CB_PART):
             cbs.append(cbd(T32, idx, fp32, T32))
         cbs.append(cbd(ARENA_BYTES, CB_ARENA, bf16, ARENA_BYTES))
         return cbs
@@ -258,7 +281,7 @@ class EvoVisionProgram:
                 rt_empty[x][y] = []
 
         modes = [ttnn.UnpackToDestMode.Default] * 64
-        for idx in (CB_S32, CB_PL):
+        for idx in (CB_PL, CB_PART):
             modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cc = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi2,
@@ -272,6 +295,7 @@ class EvoVisionProgram:
             ("EVO_NCOL", str(self.ncol)),
             ("EVO_MM_FID", str(self.preset.mm_fidelity)),
             ("EVO_ATT_FID", str(self.preset.att_fidelity)),
+            *self.preset.extra_defines,
         ]
         fp = ttnn.KernelDescriptor.SourceType.FILE_PATH
         dm = ttnn.DataMovementConfigDescriptor

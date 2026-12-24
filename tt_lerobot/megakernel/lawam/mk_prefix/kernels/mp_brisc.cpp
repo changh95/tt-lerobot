@@ -44,6 +44,24 @@ FORCE_INLINE auto dram(uint32_t addr, uint32_t page_bytes) { return TensorAccess
 MP_NOINL void rd16(uint32_t addr, uint32_t page, uint32_t l1) { noc_async_read_page(page, dram(addr, T16), l1); }
 MP_NOINL void rd32(uint32_t addr, uint32_t page, uint32_t l1) { noc_async_read_page(page, dram(addr, T32), l1); }
 
+MP_NOINL void unicast_flag(uint32_t dx, uint32_t dy, uint32_t src, uint32_t dst, uint32_t bytes,
+                           uint32_t flag_word, uint32_t v) {
+    const uint32_t srcw = sync_addr(W_SRCU);
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(srcw) = v;
+    noc_async_write(src, get_noc_addr(dx, dy, dst), bytes);
+    noc_async_write(srcw, get_noc_addr(dx, dy, sync_addr(flag_word)), 4);
+    noc_async_writes_flushed();
+}
+
+MP_NOINL void relay_row(uint32_t addr, uint32_t bytes, uint32_t flag_word, uint32_t src_word, uint32_t v) {
+    const uint32_t y = me.nocy[me.y];
+    const uint32_t srcw = sync_addr(W_SRC + src_word);
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(srcw) = v;
+    noc_async_write_multicast(addr, mcast_addr(me.rowx0, y, me.rowx1, y, addr), bytes, C - 1, true);
+    noc_semaphore_set_multicast(srcw, mcast_addr(me.rowx0, y, me.rowx1, y, sync_addr(flag_word)), C - 1);
+    noc_async_writes_flushed();
+}
+
 MP_NOINL void row_mcast(uint32_t row, uint32_t src, uint32_t dst, uint32_t bytes, uint32_t flag_word, uint32_t src_word,
                         uint32_t v) {
     const uint32_t y = me.nocy[row];
@@ -122,7 +140,7 @@ void boot_barrier() {
 }
 
 void norm_out(uint32_t n, uint32_t gpage0) {
-    const uint32_t b = me.y;
+    const uint32_t y = me.nocy[me.y];
     cb_reserve_back(CB_G, 8);
     {
         const uint32_t a = get_write_ptr(CB_G);
@@ -133,17 +151,27 @@ void norm_out(uint32_t n, uint32_t gpage0) {
     }
     cb_push_back(CB_G, 8);
     cb_wait_front(CB_STO, 1);
-    row_mcast(b, get_read_ptr(CB_STO), cb_base(CB_STAT) + me.x * T32, T32, W_ST + me.x, SRC_ST, n + 1);
+    unicast_flag(me.rowx0, y, get_read_ptr(CB_STO), cb_base(CB_STAT) + me.x * T32, T32, W_ST + me.x, n + 1);
     cb_pop_front(CB_STO, 1);
     cb_wait_front(CB_OUT, OUT_CAP);
-    row_mcast(b, get_read_ptr(CB_OUT), cb_base(CB_INX) + me.n0 * T16, me.nx * T16, W_IX + me.x, SRC_IX, n + 1);
+    unicast_flag(me.rowx0, y, get_read_ptr(CB_OUT), cb_base(CB_INX) + me.n0 * T16, me.nx * T16, W_IX + me.x, n + 1);
     cb_pop_front(CB_OUT, OUT_CAP);
 }
 
 void norm_in(uint32_t n) {
-    wait_all(W_ST, C, n + 1);
+    if (me.x == 0) {
+        wait_all(W_ST, C, n + 1);
+        relay_row(cb_base(CB_STAT), C * T32, W_ST_DONE, SRC_ST, n + 1);
+    } else {
+        wait_ge(W_ST_DONE, n + 1);
+    }
     land(CB_STAT, C_MAX);
-    wait_all(W_IX, C, n + 1);
+    if (me.x == 0) {
+        wait_all(W_IX, C, n + 1);
+        relay_row(cb_base(CB_INX), D_T * T16, W_IX_DONE, SRC_IX, n + 1);
+    } else {
+        wait_ge(W_IX_DONE, n + 1);
+    }
     land(CB_INX, D_T);
 }
 
@@ -264,7 +292,8 @@ void kv_read(uint32_t l) {
     const uint32_t g = me.grp;
     const auto st = dram(ca(C_STAGE), STAGE_PAGE);
     const uint32_t kk = cb_base(CB_KK), vv = cb_base(CB_VV);
-    for (uint32_t j = 0; j < M; ++j) {
+    for (uint32_t jj = 0; jj < M; ++jj) {
+        const uint32_t j = (jj + g) % M;
         noc_async_read_page(spage(l, NQH + g, j), st, kk + j * HD_T * T16);
     }
     noc_async_read_barrier();
@@ -273,7 +302,8 @@ void kv_read(uint32_t l) {
     noc_async_write_multicast_loopback_src(kk, mcast_addr(me.gx0, me.gy0, me.gx1, me.gy1, kk), M * HD_T * T16, me.gn,
                                            true);
     noc_semaphore_set_multicast_loopback_src(sk, mcast_addr(me.gx0, me.gy0, me.gx1, me.gy1, sync_addr(W_KVK)), me.gn);
-    for (uint32_t j = 0; j < M; ++j) {
+    for (uint32_t jj = 0; jj < M; ++jj) {
+        const uint32_t j = (jj + g) % M;
         noc_async_read_page(spage(l, NQH + NKVH + g, j), st, vv + j * HD_T * T16);
     }
     noc_async_read_barrier();
@@ -286,7 +316,7 @@ void kv_read(uint32_t l) {
 
 void att_item(uint32_t l, uint32_t it) {
     const uint32_t h = it / 16, r = it % 16;
-    cb_reserve_back(CB_AKV, F_T);
+    cb_reserve_back(CB_AKV, AKV_CAP);
     const uint32_t a = get_write_ptr(CB_AKV);
     noc_async_read_page(spage(l, h, r), dram(ca(C_STAGE), STAGE_PAGE), a + AKV_Q * T16);
     for (uint32_t j = 0; j <= r; ++j) {
@@ -295,11 +325,12 @@ void att_item(uint32_t l, uint32_t it) {
     wait_ge(W_KVK, l + 1);
     land(CB_KK, KV_TILES);
     noc_async_read_barrier();
-    cb_push_back(CB_AKV, F_T);
+    cb_push_back(CB_AKV, AKV_CAP);
     wait_ge(W_KVV, l + 1);
     land(CB_VV, KV_TILES);
     cb_wait_front(CB_OUT, OUT_CAP);
-    row_mcast(r, get_read_ptr(CB_OUT), cb_base(CB_INA) + h * HD_T * T16, HD_T * T16, W_IA + h, SRC_IA, l + 1);
+    unicast_flag(me.rowx0, me.nocy[r], get_read_ptr(CB_OUT), cb_base(CB_INA) + h * HD_T * T16, HD_T * T16,
+                 W_IA + h, l + 1);
     cb_pop_front(CB_OUT, OUT_CAP);
 }
 
@@ -322,7 +353,12 @@ void att(uint32_t l) {
 }
 
 void oproj(uint32_t l) {
-    wait_all(W_IA, NQH, l + 1);
+    if (me.x == 0) {
+        wait_all(W_IA, NQH, l + 1);
+        relay_row(cb_base(CB_INA), D_T * T16, W_IA_DONE, SRC_IA, l + 1);
+    } else {
+        wait_ge(W_IA_DONE, l + 1);
+    }
     land(CB_INA, D_T);
     norm_out(2 * l + 1, l * GAM_PER_LAYER + GAM_G2);
 }
@@ -335,24 +371,28 @@ void gateup(uint32_t l) {
         const uint32_t f = blk * GU_BLK;
         if (f < me.nf) {
             const uint32_t nb = me.nf - f < GU_BLK ? me.nf - f : GU_BLK;
-            const uint32_t dst = cb_base(CB_INF) + (me.f0 + f) * T16;
-            noc_async_write_multicast_loopback_src(get_read_ptr(CB_FO), mcast_addr(me.rowx0, y, me.rowx1, y, dst),
-                                                   nb * T16, C, false);
+            const uint32_t dst = cb_base(CB_INF) + (me.f0 + f) * T8;
+            noc_async_write(get_read_ptr(CB_FO), get_noc_addr(me.rowx0, y, dst), nb * T8);
             noc_async_writes_flushed();
         }
         cb_pop_front(CB_FO, GU_BLK);
     }
-    noc_async_write_barrier();
-    const uint32_t srcw = sync_addr(W_SRC + SRC_IF);
+    const uint32_t srcw = sync_addr(W_SRCU);
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(srcw) = l + 1;
-    noc_semaphore_set_multicast_loopback_src(srcw, mcast_addr(me.rowx0, y, me.rowx1, y, sync_addr(W_IF + me.x)), C);
+    noc_async_write(srcw, get_noc_addr(me.rowx0, y, sync_addr(W_IF + me.x)), 4);
     noc_async_writes_flushed();
+    if (me.x == 0) {
+        wait_all(W_IF, C, l + 1);
+        relay_row(cb_base(CB_INF), F_T * T8, W_IF_DONE, SRC_IF, l + 1);
+    }
 }
 
 void down(uint32_t l, bool last_run, bool full) {
     const uint32_t b = me.y;
-    wait_all(W_IF, C, l + 1);
-    land(CB_INF, F_T);
+    if (me.x != 0) {
+        wait_ge(W_IF_DONE, l + 1);
+    }
+    land(CB_INF, INF_CAP);
     if (l < N_DEEP && b < IMG_BANDS) {
         cb_reserve_back(CB_DP, D_T);
         const uint32_t a = get_write_ptr(CB_DP);
@@ -382,9 +422,14 @@ void down(uint32_t l, bool last_run, bool full) {
         }
         cb_push_back(CB_G, 8);
         cb_wait_front(CB_STO, 1);
-        row_mcast(b, get_read_ptr(CB_STO), cb_base(CB_STAT) + me.x * T32, T32, W_ST + me.x, SRC_ST, n + 1);
+        unicast_flag(me.rowx0, me.nocy[b], get_read_ptr(CB_STO), cb_base(CB_STAT) + me.x * T32, T32, W_ST + me.x, n + 1);
         cb_pop_front(CB_STO, 1);
-        wait_all(W_ST, C, n + 1);
+        if (me.x == 0) {
+            wait_all(W_ST, C, n + 1);
+            relay_row(cb_base(CB_STAT), C * T32, W_ST_DONE, SRC_ST, n + 1);
+        } else {
+            wait_ge(W_ST_DONE, n + 1);
+        }
         land(CB_STAT, C_MAX);
         cb_wait_front(CB_OUT, OUT_CAP);
         const uint32_t s = get_read_ptr(CB_OUT);

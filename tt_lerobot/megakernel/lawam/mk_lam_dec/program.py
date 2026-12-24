@@ -10,6 +10,8 @@ from typing import Dict, List, Optional, Tuple
 
 import torch
 
+from tt_lerobot.megakernel.common import upload_bank_striped_arena
+
 from ..config import LAM_DEC_ADALN_EPS, LAM_DEC_LAST_LN_EPS
 from . import arena as A
 from . import geometry as G
@@ -27,9 +29,10 @@ class LAMDecoderMK:
         device,
         w: Dict,
         *,
-        slots: int = 16,
+        slots: int = 24,
         eps_blk: float = LAM_DEC_ADALN_EPS,
         eps_ln: float = LAM_DEC_LAST_LN_EPS,
+        fidelity: str = "HiFi2",
         timings: Optional[Dict[str, float]] = None,
     ):
         import ttnn
@@ -42,6 +45,7 @@ class LAMDecoderMK:
         self.slots = int(slots)
         self.eps_blk = float(eps_blk)
         self.eps_ln = float(eps_ln)
+        self.fidelity = str(fidelity)
 
         self._noc: Dict[Tuple[int, int], Tuple[int, int]] = {}
         for x in range(self.grid[0]):
@@ -50,21 +54,19 @@ class LAMDecoderMK:
                 self._noc[(x, y)] = (int(c.x), int(c.y))
 
         dram = ttnn.DRAM_MEMORY_CONFIG
-        up_rm = lambda t: ttnn.from_torch(
-            t.reshape(1, 1, *t.shape), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dram
-        )
         tile = lambda t, dt: ttnn.from_torch(t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=device, memory_config=dram)
 
-        self.proj_in = up_rm(A.proj_in_arena(w, self.geo))
-        self.proj_out = up_rm(A.proj_out_arena(w, self.geo))
-        self.blocks = [up_rm(A.block_arena(b, self.geo)) for b in w["blocks"]]
+        self.proj_in = upload_bank_striped_arena(device, A.proj_in_arena(w, self.geo), dtype=ttnn.bfloat8_b)
+        self.proj_out = upload_bank_striped_arena(device, A.proj_out_arena(w, self.geo), dtype=ttnn.bfloat8_b)
+        self.blocks = [upload_bank_striped_arena(device, A.block_arena(b, self.geo), dtype=ttnn.bfloat8_b) for b in w["blocks"]]
+        self.mod_arenas = [upload_bank_striped_arena(device, A.mod_arena(b, self.geo), dtype=ttnn.bfloat8_b) for b in w["blocks"]]
         self.consts = tile(A.untilize(A.const_tiles()).reshape(1, 1, -1, 32).float(), ttnn.bfloat16)
         self.pos = tile(w["pos"].reshape(1, 1, 256, 1024).float(), ttnn.float32)
         self.qfw = tile(w["qf_tiles"].reshape(1, 1, -1, 32).float(), ttnn.bfloat16)
         self.last_ln = tile(w["last_ln"].reshape(1, 1, -1, 32).float(), ttnn.float32)
         self.cbuf = tile(torch.zeros(1, 1, 32, 1024), ttnn.bfloat16)
         self.stage = ttnn.from_torch(
-            torch.zeros(1, 1, 2 * G.NHU * G.M, G.HD_T * 1024, dtype=torch.bfloat16),
+            torch.zeros(1, 1, 2 * G.NHU * (G.M + 1), G.HD_T * 1024, dtype=torch.bfloat16),
             dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dram,
         )
         self._desc: Dict[Tuple, object] = {}
@@ -75,7 +77,7 @@ class LAMDecoderMK:
         return self._noc[tuple(xy)]
 
     def persistent(self) -> List:
-        return [self.proj_in, self.proj_out, *self.blocks, self.consts, self.pos, self.qfw, self.last_ln, self.cbuf, self.stage]
+        return [self.proj_in, self.proj_out, *self.blocks, *self.mod_arenas, self.consts, self.pos, self.qfw, self.last_ln, self.cbuf, self.stage]
 
     def common_args(self, bucket: int, ht, hvlm, act_sel, ht1, n_blocks: int = G.N_BLOCKS) -> List[int]:
         g = self.geo
@@ -102,6 +104,8 @@ class LAMDecoderMK:
         c[G.C_OARENA] = self.proj_out.buffer_address()
         for i, a in enumerate(self.blocks):
             c[G.C_BARENA0 + i] = a.buffer_address()
+        for i, a in enumerate(self.mod_arenas):
+            c[G.C_MARENA0 + i] = a.buffer_address()
         return c
 
     def program(self, bucket: int, ht, hvlm, act_sel, ht1, n_blocks: int = G.N_BLOCKS):
@@ -113,7 +117,7 @@ class LAMDecoderMK:
             return self._desc[key]
         gx, gy = self.grid
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
-        fmt = {"bf16": ttnn.bfloat16, "fp32": ttnn.float32, "raw": ttnn.bfloat16}
+        fmt = {"bfp8": ttnn.bfloat8_b, "bf16": ttnn.bfloat16, "fp32": ttnn.float32, "raw": ttnn.bfloat16}
         cbs = []
         modes = [ttnn.UnpackToDestMode.Default] * 64
         for cb in G.cb_table(self.slots):
@@ -132,11 +136,12 @@ class LAMDecoderMK:
         for x in range(gx):
             for y in range(gy):
                 rt[x][y] = args[(x, y)]
+        fid_map = {"LoFi": 0, "HiFi2": 2, "HiFi3": 3, "HiFi4": 4}
         cc = ttnn.ComputeConfigDescriptor(
-            math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
+            math_fidelity=getattr(ttnn.MathFidelity, self.fidelity), fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
         )
         cc.unpack_to_dest_mode = modes
-        defines = [("LD_N_RT_ARGS", str(G.N_RT_ARGS))]
+        defines = [("LD_N_RT_ARGS", str(G.N_RT_ARGS)), ("LD_FID", str(fid_map[self.fidelity]))]
         fp = ttnn.KernelDescriptor.SourceType.FILE_PATH
         dm = ttnn.DataMovementConfigDescriptor
         kernels = [

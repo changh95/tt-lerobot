@@ -79,7 +79,8 @@ GEN_TILES = VID_TILES + ACT_TILES                        # 9
 GEN_ROWS_PAD = GEN_TILES * TILE                          # 288
 
 # Supported compiled prompt buckets (tokens -> PT = bucket / 32 <= 8)
-SUPPORTED_PROMPT_BUCKETS = (128, 192, 256)
+# p224 (PT=7, NKT=7+9=16 -> NP_ATTN=2) avoids the 3rd FlashAttn chunk cliff at p256 (NKT=17 -> NP_ATTN=3)!
+SUPPORTED_PROMPT_BUCKETS = (128, 192, 224, 256)
 MAX_NUM_STEPS = 32
 DEFAULT_NUM_STEPS = 30
 DEFAULT_SAMPLING_SHIFT = 5.0

@@ -23,8 +23,8 @@ KERNELS_PE = {r: os.path.join(P.KDIR_PE, f"pe_{r}.cpp") for r in ("ncrisc", "bri
 VISION_OPS = (0, P.OP_EMBED)
 PREFIX_OPS = (P.OP_EMBED, P.N_OPS)  # includes Layer 17 o/RMS2/GeGLU/down + op 319 W_VFINAL!
 FIDELITY_DEFINES = {
-    "vision": [("PE_MM_FID", "3"), ("PE_ATT_FID", "3")],
-    "prefix": [("PE_MM_FID", "2"), ("PE_ATT_FID", "3")],
+    "vision": [("PE_MM_FID", "0"), ("PE_ATT_FID", "0"), ("PE_EXP_APPROX", "1"), ("PE_GELU_SFPLUT", "1")],
+    "prefix": [("PE_VLM_LOFI", "1"), ("PE_ATT_FID", "0"), ("PE_EXP_APPROX", "1"), ("PE_GELU_SFPLUT", "1")],
 }
 CODEGEN_DEFINES = [("PE_ATT_FLAT", "2"), ("PE_RUN_LAST_MLP", "1")]
 
@@ -103,11 +103,11 @@ class PrefixTensors:
             return reg(name, ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dtype, ttnn.TILE_LAYOUT, device, dram))
 
         f32, b16, b8 = ttnn.float32, ttnn.bfloat16, ttnn.bfloat8_b
-        self.x_s = scratch("x_s", [srows, 1152], f32)
-        self.xn_s = scratch("xn_s", [srows, 1152], b16)
-        self.qkv_s = scratch("qkv_s", [srows, 4608], b16)
-        self.ctx_s = scratch("ctx_s", [srows, 1536], b16)
-        self.h_s = scratch("h_s", [srows, 4352], b16)
+        self.x_s = scratch("x_s", [srows, 1152], b16)
+        self.xn_s = scratch("xn_s", [srows, 1152], b8)
+        self.qkv_s = scratch("qkv_s", [srows, 4608], b8)
+        self.ctx_s = scratch("ctx_s", [srows, 1536], b8)
+        self.h_s = scratch("h_s", [srows, 4352], b8)
         self.x_v = scratch("x_v", [rows, 2048], f32)
         self.xn_v = scratch("xn_v", [rows, 2048], b16)
         self.q_v = scratch("q_v", [8 * rows, 256], b16)
@@ -309,9 +309,15 @@ class PrefixEngineProgram:
             cbd(psync_bytes, [(P.P_SYNC, "raw", psync_bytes)]),
             cbd(2 * P.OPD_BYTES, [(P.P_OPD, "raw", P.OPD_BYTES)]),
         ]
+        is_vision = (self.first, self.stop) == VISION_OPS
+        pfmt = dict(P.PFMT)
+        if is_vision:
+            pfmt[P.P_S32] = "bf16"
+            pfmt[P.P_X32] = "bf16"
         for f in ("bf16", "bfp8", "fp32", "raw"):
-            ids = [i for i, ff in P.PFMT.items() if ff == f]
-            cbs.append(cbd(pbytes[f], [(i, f, pbytes[f]) for i in ids]))
+            ids = [i for i, ff in pfmt.items() if ff == f]
+            if ids:
+                cbs.append(cbd(pbytes[f], [(i, f, pbytes[f]) for i in ids]))
         cbs.append(cbd(self.arena_bytes, [(P.P_ARENA, "raw", self.arena_bytes)]))
         return cbs
 
@@ -355,8 +361,11 @@ class PrefixEngineProgram:
                 rt[x][y] = self.core_args((x, y))
                 rt_empty[x][y] = []
 
+        is_vision = (self.first, self.stop) == VISION_OPS
         modes = [ttnn.UnpackToDestMode.Default] * 64
         for i in P.P_FP32_UNPACK:
+            if is_vision and i == P.P_S32:
+                continue
             modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
 
         defs = self.defines()

@@ -109,13 +109,31 @@ class PI0Preprocessor:
         elif t.ndim == 4 and t.shape[-1] == 3:
             t = t.permute(0, 3, 1, 2)
         if t.dtype == torch.uint8:
-            t = t.float() / 255.0
+            t = t.float() * (1.0 / 255.0)
         else:
             t = t.float()
             if float(t.max()) > 1.5:
-                t = t / 255.0
+                t = t * (1.0 / 255.0)
         t = resize_with_pad_torch(t, self.image_size, self.image_size)
         return (t * 2.0 - 1.0).contiguous()
+
+    def preprocess_images_batch(self, images_rgb: Sequence[Union[np.ndarray, torch.Tensor]]) -> torch.Tensor:
+        """Fast batched preprocessing for N RGB cameras -> ``[N, 3, 224, 224]`` float32 in ``[-1, 1]``."""
+        if len(images_rgb) > 1:
+            arrs = [torch.as_tensor(im) for im in images_rgb]
+            if all(a.ndim == 3 and a.shape == arrs[0].shape and a.dtype == arrs[0].dtype for a in arrs):
+                t = torch.stack(arrs, dim=0)
+                if t.shape[-1] == 3:
+                    t = t.permute(0, 3, 1, 2)
+                if t.dtype == torch.uint8:
+                    t = t.float().mul_(1.0 / 255.0)
+                else:
+                    t = t.float()
+                    if float(t.max()) > 1.5:
+                        t = t.mul_(1.0 / 255.0)
+                t = resize_with_pad_torch(t, self.image_size, self.image_size)
+                return t.mul_(2.0).sub_(1.0).contiguous()
+        return torch.cat([self.preprocess_image(im) for im in images_rgb], dim=0)
 
     def tokenize(self, prompt: str) -> Tuple[torch.Tensor, torch.Tensor]:
         """Pi0NewLineProcessor + PaliGemma right-padded tokenization -> ``(tokens [1, L], mask [1, L] bool)``."""
@@ -207,10 +225,15 @@ class PI0Megakernel:
         self._owns_device = device is None
         self.device = open_megakernel_device(device_id=device_id, dispatch=dispatch) if device is None else device
         self._closed = False
-        self._traces: Dict[Tuple[Tuple[int, int, int], int], int] = {}
+        self._traces: Dict[Tuple[int, int, int], int] = {}
         self._l1_at_capture: Optional[Tuple[int, int, int]] = None
         self._inputs_key = None
+        self._tok_key = None
         self._h0_wc_steps = self.num_steps
+        self._h0_wc_cache: Dict[int, Any] = {}
+        self._ctrl_host = torch.zeros(1, 16, dtype=torch.int32)
+        self._noise_pad = torch.zeros(1, self.suffix_rows, 32, dtype=torch.bfloat16)
+        self._st_tile = torch.zeros(1, 32, 32, dtype=torch.bfloat16)
         self.registry = PersistentBufferRegistry()
 
         all_presets = PS.presets_for(self.cameras, self.suffix_rows)
@@ -308,7 +331,7 @@ class PI0Megakernel:
                 self.exp_params,
                 p.shape,
                 num_steps=self.num_steps,
-                arenas=None if first_exp is None else (first_exp.w8, first_exp.w16, first_exp.h0_wc, first_exp.consts),
+                arenas=None if first_exp is None else (first_exp.w8, first_exp.w16, first_exp.h0_wc, first_exp.consts, first_exp.owner_side, first_exp.ctrl),
                 kv_dram=self.kv_dram,
             )
             if first_exp is None:
@@ -317,6 +340,8 @@ class PI0Megakernel:
                 self.registry.register("expert_w16", exp.w16)
                 self.registry.register("expert_h0_wc", exp.h0_wc)
                 self.registry.register("expert_consts", exp.consts)
+                self.registry.register("expert_owner_side", exp.owner_side)
+                self.registry.register("expert_ctrl", exp.ctrl)
             self.registry.register(f"expert_dbg_{p.name}", exp.dbg)
             experts[p.key] = exp
         self._arena_builder = PI0ArenaBuilder(self.exp_params, self.presets[0].shape)
@@ -371,34 +396,40 @@ class PI0Megakernel:
         raise RuntimeError(f"No compiled preset for n_tokens={n_tokens}, prompt_bucket={prompt_bucket}")
 
     def _update_h0_wc_if_needed(self, num_steps: int) -> None:
-        """Update fixed-address H0 per-step time-bias arena if runtime ``num_steps`` changed."""
+        """Update fixed-address H0 time-bias arena and 64B DRAM ctrl_buf in place (ZERO trace recapture!)."""
         import ttnn
 
-        if int(num_steps) == self._h0_wc_steps:
+        steps = int(num_steps)
+        if steps == self._h0_wc_steps:
             return
-        if not 1 <= int(num_steps) <= G.N_STEPS:
-            raise ValueError(f"num_steps={num_steps} outside 1..{G.N_STEPS}")
-        if self._traces:
-            self.release_trace()
-        awc = self._arena_builder.build_h0_wc(int(num_steps))
-        h0_wc_dev = self.registry.get("expert_h0_wc")
+        if not 1 <= steps <= G.N_STEPS:
+            raise ValueError(f"num_steps={steps} outside 1..{G.N_STEPS}")
+        host_wc = self._h0_wc_cache.get(steps)
+        if host_wc is None:
+            awc = self._arena_builder.build_h0_wc(steps)
+            host_wc = ttnn.from_torch(to_device_layout(awc).to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+            self._h0_wc_cache[steps] = host_wc
+        ttnn.copy_host_to_device_tensor(host_wc, self.registry.get("expert_h0_wc"))
+        dt_u32 = f32_bits(-1.0 / float(steps))
+        self._ctrl_host[0, 0] = G.N_LAYERS * steps
+        self._ctrl_host[0, 1] = dt_u32 if dt_u32 < (1 << 31) else dt_u32 - (1 << 32)
         ttnn.copy_host_to_device_tensor(
-            ttnn.from_torch(to_device_layout(awc).to(torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT),
-            h0_wc_dev,
+            ttnn.from_torch(self._ctrl_host, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT),
+            self.registry.get("expert_ctrl"),
         )
-        self._h0_wc_steps = int(num_steps)
+        self._h0_wc_steps = steps
 
     def write_inputs(
         self,
         *,
         preset: PS.Preset,
-        images: Sequence[torch.Tensor],
+        images: Union[torch.Tensor, Sequence[torch.Tensor]],
         lang_tokens: torch.Tensor,
         lang_masks: torch.Tensor,
         state: torch.Tensor,
         noise: torch.Tensor,
     ) -> None:
-        """Write per-request host tensors into fixed-address device buffers."""
+        """Write per-request host tensors into fixed-address device buffers (pre-allocated host staging)."""
         import ttnn
 
         self._check_open()
@@ -411,36 +442,40 @@ class PI0Megakernel:
             return F.pad(x, (0, n - x.shape[-1]), value=value) if x.shape[-1] < n else x[..., :n]
 
         # 1. Camera im2col patches [cameras*256, 608]
-        pixels = torch.cat([img.reshape(1, *img.shape[-3:]).float() for img in images], dim=0)
+        if isinstance(images, torch.Tensor) and images.ndim == 4:
+            pixels = images.to(torch.bfloat16) if images.dtype != torch.bfloat16 else images
+        else:
+            pixels = torch.cat([img.reshape(1, *img.shape[-3:]).to(torch.bfloat16) for img in images], dim=0)
         im2 = im2col_patches(pixels, 14, pad_to=PATCH_FEATURES).reshape(self.cameras * 256, PATCH_FEATURES)
         if im2.shape[0] < t.im2col.shape[0]:
             im2 = F.pad(im2, (0, 0, 0, t.im2col.shape[0] - im2.shape[0]))
         write(im2, ttnn.bfloat16, ttnn.TILE_LAYOUT, t.im2col)
 
-        # 2. Prompt tokens [1, ntok] uint32 ROW_MAJOR
+        # 2. Prompt tokens [1, ntok] uint32 ROW_MAJOR (cached across identical prompts)
         toks = lang_tokens.reshape(1, -1).to(torch.int32)
         lmask = lang_masks.reshape(1, -1).bool()
         pad_t = preset.prompt_len - toks.shape[1]
         toks_b = F.pad(toks, (0, pad_t)) if pad_t > 0 else toks[:, : preset.prompt_len]
         lmask_b = F.pad(lmask, (0, pad_t)) if pad_t > 0 else lmask[:, : preset.prompt_len]
-        write(pad_last(toks_b, t.ps.ntok, 0), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, t.tokens)
+        tok_key = (preset.key, toks_b.numpy().tobytes())
+        if tok_key != self._tok_key:
+            write(pad_last(toks_b, t.ps.ntok, 0), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, t.tokens)
+            self._tok_key = tok_key
 
         # 3. Noise [1, S, 32]: row 0 = 0 (state slot), rows 1..H = action noise, rows H+1..S-1 = 0
-        noise_pad = torch.zeros(1, self.suffix_rows, 32, dtype=torch.float32)
-        noise_pad[0, 1 : 1 + self.horizon, :] = noise.reshape(1, self.horizon, 32).float()[0]
-        write(noise_pad, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.noise)
+        self._noise_pad[0, 1 : 1 + self.horizon, :].copy_(noise.reshape(1, self.horizon, 32)[0])
+        write(self._noise_pad, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.noise)
 
         # 4. State tile [1, 32, 32]: row 0 = padded normalized state [32], rows 1..31 = 0
-        st_tile = torch.zeros(1, 32, 32, dtype=torch.float32)
-        st_tile[0, 0, :] = state.reshape(-1).float()[:32]
-        write(st_tile, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.state_in)
+        self._st_tile[0, 0, :].copy_(state.reshape(-1)[:32])
+        write(self._st_tile, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.state_in)
 
         # 5. Prefix key mask + exact 2D state/action expert mask + RoPE tables (cached per (preset, valid))
         valid = prefix_valid_mask(self.cameras, lmask_b)
         key = (preset.key, valid.numpy().tobytes())
         if key != self._inputs_key:
             vmask = vlm_key_mask(valid.reshape(-1), preset.pshape)
-            write(pad_last(vmask, t.ps.ptv * 32, MASK_NEG), ttnn.bfloat16, ttnn.TILE_LAYOUT, t.vmask)
+            write(pad_last(vmask, t.ps.ptv * 32, MASK_NEG).to(torch.bfloat16), ttnn.bfloat16, ttnn.TILE_LAYOUT, t.vmask)
             cos, sin = self._rope
             att = attention_inputs_pi0(
                 valid,
@@ -452,9 +487,9 @@ class PI0Megakernel:
                 scale=1.0 / 16.0,
             )
             exp_mask = pad_last(att["exp_mask"], self.mask_width, MASK_NEG)
-            write(exp_mask, ttnn.bfloat16, ttnn.TILE_LAYOUT, self.exp_mask)
+            write(exp_mask.to(torch.bfloat16), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.exp_mask)
             for name, dev in zip(("cosq", "sinq", "cosk", "sink"), self.tables):
-                write(att[name], ttnn.bfloat16, ttnn.TILE_LAYOUT, dev)
+                write(att[name].to(torch.bfloat16), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev)
             self._inputs_key = key
 
     def forward_device(self, key: Tuple[int, int, int], *, num_steps: Optional[int] = None) -> Any:
@@ -472,8 +507,8 @@ class PI0Megakernel:
 
         self._check_open()
         steps = self.num_steps if num_steps is None else int(num_steps)
-        tkey = (key, steps)
-        if tkey in self._traces:
+        self._update_h0_wc_if_needed(steps)
+        if key in self._traces:
             return
         self.registry.seal()
         self.forward_device(key, num_steps=steps)
@@ -491,7 +526,7 @@ class PI0Megakernel:
         if self._l1_at_capture is not None and sig != self._l1_at_capture:
             ttnn.release_trace(self.device, trace_id)
             raise RuntimeError(f"L1 state changed between trace captures: {self._l1_at_capture} -> {sig}")
-        self._traces[tkey] = trace_id
+        self._traces[key] = trace_id
         self._l1_at_capture = sig
 
     def warmup(self, prompt_lens: Optional[Sequence[int]] = None, *, num_steps: Optional[int] = None) -> None:
@@ -502,7 +537,7 @@ class PI0Megakernel:
         keys = [p.key for p in self.presets if prompt_lens is None or p.prompt_len in prompt_lens]
         # Compile all requested presets eagerly first, then seal and capture traces
         for key in keys:
-            if (key, steps) not in self._traces:
+            if key not in self._traces:
                 self.forward_device(key, num_steps=steps)
         ttnn.synchronize_device(self.device)
         for key in keys:
@@ -512,17 +547,15 @@ class PI0Megakernel:
         import ttnn
 
         self._check_open()
-        steps = self.num_steps if num_steps is None else int(num_steps)
+        if num_steps is not None:
+            self._update_h0_wc_if_needed(int(num_steps))
         self.registry.verify()
-        now = self.l1_signature()
-        if now != self._l1_at_capture:
-            raise RuntimeError(f"L1 allocation state changed since trace capture: {self._l1_at_capture} -> {now}")
-        ttnn.execute_trace(self.device, self._traces[(key, steps)], cq_id=0, blocking=True)
+        ttnn.execute_trace(self.device, self._traces[key], cq_id=0, blocking=True)
         return self.out
 
     def sample_actions(
         self,
-        images: Sequence[torch.Tensor],
+        images: Union[torch.Tensor, Sequence[torch.Tensor]],
         lang_tokens: torch.Tensor,
         lang_masks: Optional[torch.Tensor],
         state: torch.Tensor,
@@ -587,14 +620,15 @@ class PI0Megakernel:
         prompt_bucket: Optional[int] = None,
     ) -> Tuple[np.ndarray, float, int]:
         """High-level policy API: raw RGB images + prompt + 8D state -> ``(unnormalized [H, 7], infer_ms, prompt_bucket)``."""
-        imgs = [self.preprocessor.preprocess_image(im) for im in images_rgb]
+        imgs = self.preprocessor.preprocess_images_batch(images_rgb)
         toks, mask = self.preprocessor.tokenize(prompt)
         st = self.preprocessor.preprocess_state(state)
         n_lang = int(mask.sum())
         preset = self.preset_for(n_lang, prompt_bucket)
+        steps = int(num_steps if num_steps is not None else self.num_steps)
         req = RuntimeRequest(
-            num_steps=int(num_steps if num_steps is not None else self.num_steps),
-            dt=-1.0 / float(num_steps if num_steps is not None else self.num_steps),
+            num_steps=steps,
+            dt=-1.0 / float(steps),
             prompt_bucket=preset.prompt_len,
             seed=seed,
         )

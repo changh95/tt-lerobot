@@ -166,7 +166,7 @@ def predict(req: PredictRequest) -> Dict[str, Any]:
         torch.manual_seed(int(req.seed))
 
     t_pre0 = time.perf_counter()
-    imgs = runner.preprocess_images_rgb_uint8(rgbs)
+    imgs = runner.preprocess_images_batch_uint8(rgbs)
     if req.tokens is not None:
         toks = torch.tensor(req.tokens, dtype=torch.long).reshape(1, -1)
         msks = (toks != 0).bool()
@@ -176,15 +176,7 @@ def predict(req: PredictRequest) -> Dict[str, Any]:
             if req.state is not None
             else np.zeros(8, dtype=np.float32)
         )
-        raw_batch = {
-            "observation.images.image": torch.from_numpy(rgbs[0]).permute(2, 0, 1).float() / 255.0,
-            "observation.images.image2": torch.from_numpy(rgbs[min(1, len(rgbs) - 1)]).permute(2, 0, 1).float() / 255.0,
-            "observation.state": torch.from_numpy(state_vec),
-            "task": str(req.prompt),
-        }
-        batch = runner.preprocessor(raw_batch)
-        toks = batch["observation.language.tokens"]
-        msks = batch["observation.language.attention_mask"]
+        toks, msks = runner.tokenize_state_and_task(state_vec, str(req.prompt))
     prep_ms = (time.perf_counter() - t_pre0) * 1000.0
 
     max_steps = req.max_decoding_steps if req.max_decoding_steps is not None else STATE.max_decoding_steps

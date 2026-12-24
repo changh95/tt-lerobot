@@ -1,14 +1,16 @@
-"""Stage 2 (``DM05_PREFIX``) host driver: weight arenas, DRAM scratch, & persistent ``ttnn.generic_op``."""
+"""Stage 2 (``DM05_PREFIX``) host driver v2.1: 99-core NB=9, bf16 XN_V/CTX_V, 4-feeder KV mcast, depth-8 trid."""
 
 from __future__ import annotations
 
+import os
 import struct
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
 from tt_lerobot.megakernel.common import (
+    N_DRAM_BANKS,
     PersistentBufferRegistry,
     TILE,
     f32_bits,
@@ -16,31 +18,79 @@ from tt_lerobot.megakernel.common import (
 )
 from . import config as C
 from .vision_program import make_base_constants_tensor
-from .weights import DM05FoldedWeights, pack_pair_striped_arena, row_bcast_tiles
+from .weights import DM05FoldedWeights, pack_general_striped_arena, row_bcast_tiles, w_tiles
 
 KDIR = Path(__file__).resolve().parent / "kernels"
 DP_KERNELS = {r: str(KDIR / f"dp_{r}.cpp") for r in ("ncrisc", "brisc", "trisc")}
 
 # Must match dp_defs.hpp
-CB_IN0, CB_W8, CB_W16, CB_S16, CB_S32, CB_PART = 0, 1, 2, 3, 4, 5
-CB_O16, CB_O32, CB_X32, CB_SCR, CB_R = 6, 7, 8, 9, 10
-CB_Q, CB_KV, CB_MSK, CB_SS, CB_M, CB_PL, CB_OP, CB_PM, CB_D = 11, 12, 13, 14, 15, 16, 17, 18, 19
-CB_CONST, CB_SYNC, CB_OPD, CB_ARENA, CB_STAT = 20, 21, 22, 23, 24
+CB_IN0, CB_IN08, CB_W8, CB_W16, CB_S16, CB_S32, CB_O8, CB_O16, CB_O32 = 0, 1, 2, 3, 4, 5, 6, 7, 8
+CB_X32, CB_XNEW, CB_SCR, CB_R, CB_Q, CB_KV8, CB_MSK, CB_SS = 9, 10, 11, 12, 13, 14, 15, 16
+CB_M, CB_PL, CB_OP, CB_D, CB_SUM32, CB_HEAD = 17, 18, 19, 20, 21, 22
+CB_CONST, CB_SYNC, CB_OPD, CB_ARENA, CB_STAT = 23, 24, 25, 26, 27
 OPD_BYTES = 256
-SYNC_BYTES = 64 * 16
+SYNC_BYTES = 96 * 16
 T8, T16, T32 = 1088, 2048, 4096
+
+
+def _qkv4_col(q: int, t: int) -> int:
+    """Balanced W_VQKV ct=4 quad layout (32 quads = 128 cols):
+      cols 0..7 (q=0..23, 3 quads each): Q_c[0..3], Q_c[4..7], V_{c//2}[(c&1)*4 + 0..3]
+      cols 8..10 (q=24..31, 2 quads/head): K0, K1, K2, K3 ([0..3] then [4..7])
+    """
+    if q < 24:
+        col = q // 3
+        rem = q % 3
+        if rem < 2:
+            return col * C.V_HD + rem * 4 + t
+        vh = col // 2
+        return (C.V_HQ + C.V_HKV + vh) * C.V_HD + (col & 1) * 4 + t
+    kq = q - 24
+    kh = kq // 2
+    half = kq & 1
+    return (C.V_HQ + kh) * C.V_HD + half * 4 + t
 
 
 def _pair_col(p: int, t: int) -> int:
     return 2 * p + t
 
 
-def _gu_col(p: int, t: int) -> int:
-    return p + C.V_I * t  # [up(320) | gate(320)]
+def _gu4_col(q: int, t: int) -> int:
+    """Quad q -> [up(2q), gate(2q), up(2q+1), gate(2q+1)]."""
+    p = 2 * q + (t >> 1)
+    return p + C.V_I * (t & 1)
 
 
 def _bf16_bits(val: float) -> int:
     return int(struct.unpack("<I", struct.pack("<f", float(val)))[0] >> 16)
+
+
+def pack_general_striped_arena(
+    ops_spec: Sequence[Tuple[torch.Tensor, int, int, int, Any]],
+) -> torch.Tensor:
+    bank_chunks: List[List[torch.Tensor]] = [[] for _ in range(N_DRAM_BANKS)]
+    for w_kn, np_blocks, ct, piece, col_fn in ops_spec:
+        wt = w_tiles(w_kn)
+        kt = wt.shape[0]
+        assert kt % piece == 0, (kt, piece)
+        nq = kt // piece
+        total_pages = np_blocks * nq
+        pages_per_bank = (total_pages + N_DRAM_BANKS - 1) // N_DRAM_BANKS
+        pt = ct * piece
+        region = torch.zeros(N_DRAM_BANKS, pages_per_bank, pt, TILE, TILE, dtype=torch.float32)
+        for p in range(np_blocks):
+            cols = [col_fn(p, t) for t in range(ct)]
+            for q in range(nq):
+                g = p * nq + q
+                b = g % N_DRAM_BANKS
+                s = g // N_DRAM_BANKS
+                k0 = q * piece
+                k1 = k0 + piece
+                for t in range(ct):
+                    region[b, s, t::ct] = wt[k0:k1, cols[t]]
+        for b in range(N_DRAM_BANKS):
+            bank_chunks[b].append(region[b].reshape(-1, TILE, TILE))
+    return torch.stack([torch.cat(bank_chunks[b], dim=0) for b in range(N_DRAM_BANKS)], dim=0)
 
 
 class DM05PrefixWeightsOnDevice:
@@ -58,6 +108,7 @@ class DM05PrefixWeightsOnDevice:
 
         self.device = device
         self.max_pt = int(max_pt)
+        self.qkv_bf16 = os.environ.get("DM05_QKV_BF16", "0") == "1"
         dram = ttnn.DRAM_MEMORY_CONFIG
 
         self.embed = registry.register(
@@ -71,21 +122,21 @@ class DM05PrefixWeightsOnDevice:
             ),
         )
 
-        # 34 bf16 QKV arenas + 33 bfp8 (VO, VGU, VDOWN) arenas
+        qkv_dtype = ttnn.bfloat16 if self.qkv_bf16 else ttnn.bfloat8_b
         self.wv_qkv = []
         self.wv = []
         vvec_tiles = []
         for l, lay in enumerate(weights.vlm_layers):
-            a_qkv = pack_pair_striped_arena([(lay.w_qkv, C.V_NQKV // 2, 16, _pair_col)])
+            a_qkv = pack_general_striped_arena([(lay.w_qkv, C.V_NQKV // 4, 4, 20, _qkv4_col)])
             self.wv_qkv.append(
-                registry.register(f"dp/wvqkv_{l}", upload_bank_striped_arena(device, a_qkv, dtype=ttnn.bfloat16))
+                registry.register(f"dp/wvqkv_{l}", upload_bank_striped_arena(device, a_qkv, dtype=qkv_dtype))
             )
             if l < C.V_L - 1:
-                a_rest = pack_pair_striped_arena(
+                a_rest = pack_general_striped_arena(
                     [
-                        (lay.w_o, C.V_D // 2, 16, _pair_col),
-                        (lay.w_gu, C.V_I, 16, _gu_col),
-                        (lay.w_down, C.V_D // 2, 16, _pair_col),
+                        (lay.w_o, C.V_D // 2, 2, 16, _pair_col),
+                        (lay.w_gu, C.V_I // 2, 4, 16, _gu4_col),
+                        (lay.w_down, C.V_D // 2, 2, 32, _pair_col),
                     ]
                 )
                 self.wv.append(
@@ -123,22 +174,21 @@ class DM05PrefixWeightsOnDevice:
                 ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dtype, ttnn.TILE_LAYOUT, device, dram),
             )
 
-        max_mt = ((self.max_pt + 2) // 3) * 3
+        max_mt = max(self.max_pt, ((self.max_pt + 2) // 3) * 3)
         rows = max_mt * TILE
         self.x_v = scratch("dp/x_v", [rows, C.V_HIDDEN], ttnn.float32)
         self.xn_v = scratch("dp/xn_v", [rows, C.V_HIDDEN], ttnn.bfloat16)
-        self.temp_v = scratch("dp/temp_v", [rows, C.V_HIDDEN], ttnn.float32)
+        self.temp_v = scratch("dp/temp_v", [rows, C.V_HIDDEN], ttnn.bfloat16)
         self.q_v = scratch("dp/q_v", [C.V_HQ * rows, C.V_HD_RAW], ttnn.bfloat16)
         self.ctx_v = scratch("dp/ctx_v", [rows, C.V_NQ * TILE], ttnn.bfloat16)
-        self.h_v = scratch("dp/h_v", [rows, C.V_INTER], ttnn.bfloat16)
+        self.h_v = scratch("dp/h_v", [rows, C.V_INTER], ttnn.bfloat8_b)
 
-        # Consolidated 34-layer K/V cache buffers shared between DM05_PREFIX -> DM05_EXPERT!
-        self.k_all = scratch("dp/k_all", [C.V_L * self.max_pt * TILE, C.V_NKV * TILE], ttnn.bfloat16)
-        self.v_all = scratch("dp/v_all", [C.V_L * self.max_pt * TILE, C.V_NKV * TILE], ttnn.bfloat16)
+        self.k_all = scratch("dp/k_all", [C.V_L * self.max_pt * TILE, C.V_NKV * TILE], ttnn.bfloat8_b)
+        self.v_all = scratch("dp/v_all", [C.V_L * self.max_pt * TILE, C.V_NKV * TILE], ttnn.bfloat8_b)
 
 
 class DM05PrefixProgram:
-    """Persistent ``DM05_PREFIX`` stage for one compiled prompt bucket."""
+    """Persistent ``DM05_PREFIX`` stage v2.1 for one compiled prompt bucket."""
 
     def __init__(
         self,
@@ -157,8 +207,8 @@ class DM05PrefixProgram:
         self.rpb = preset.rpb_vlm
         self.mt = preset.mt_vlm
         self.p_tok = preset.prefix_len
-        # Worst L1 op: W_VATTN at PT=24 (~1,088 KB); PT=18 (~880 KB)
-        self.arena_bytes = 950_272 if self.pt <= 18 else (1_048_576 if self.pt <= 20 else 1_146_880)
+        # Worst L1 op: W_VDOWN MM_R ct=2 = 937 KB at RPB=2, 1,233 KB at RPB=3
+        self.arena_bytes = 983_040 if self.rpb == 2 else 1_245_184
 
         self._noc: Dict[Tuple[int, int], Tuple[int, int]] = {}
         for x in range(self.ncol):
@@ -171,10 +221,8 @@ class DM05PrefixProgram:
         return [min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])]
 
     def _core_args(self, x: int, y: int) -> List[int]:
-        wf = self._noc[(x, 8)]
-        ifxy = self._noc[(y, 9)] if y < 8 else (0, 0)
+        wf = self._noc[(x, 9)]
         hub = self._noc[(self.ncol - 1, 9)]
-        rowy = self._noc[(0, x)][1] if (y == 9 and x < 8) else 0
         g = self._rect((0, 0), (self.ncol - 1, 9))
         return [
             x,
@@ -182,12 +230,9 @@ class DM05PrefixProgram:
             y * self.ncol + x,
             wf[0],
             wf[1],
-            ifxy[0],
-            ifxy[1],
             hub[0],
             hub[1],
             self._noc[(x, 0)][0],
-            rowy,
             self._noc[(0, 0)][0],
             self._noc[(self.ncol - 1, 0)][0],
             g[0],
@@ -241,11 +286,12 @@ class DM05PrefixProgram:
             cbd(3 * T16, CB_CONST, bf16, T16),
             cbd(SYNC_BYTES, CB_SYNC, bf16, SYNC_BYTES),
             cbd(2 * OPD_BYTES, CB_OPD, bf16, OPD_BYTES),
-            cbd(T8, CB_W8, bfp8, T8),
         ]
-        for idx in (CB_IN0, CB_W16, CB_S16, CB_O16, CB_Q, CB_KV, CB_MSK, CB_SS, CB_M, CB_OP, CB_PM):
+        for idx in (CB_IN08, CB_W8, CB_O8, CB_KV8):
+            cbs.append(cbd(T8, idx, bfp8, T8))
+        for idx in (CB_IN0, CB_W16, CB_S16, CB_O16, CB_Q, CB_MSK, CB_SS, CB_M, CB_OP, CB_D, CB_HEAD):
             cbs.append(cbd(T16, idx, bf16, T16))
-        for idx in (CB_S32, CB_PART, CB_O32, CB_X32, CB_SCR, CB_R, CB_PL, CB_D, CB_STAT):
+        for idx in (CB_S32, CB_O32, CB_X32, CB_XNEW, CB_SCR, CB_R, CB_PL, CB_SUM32, CB_STAT):
             cbs.append(cbd(T32, idx, fp32, T32))
         cbs.append(cbd(self.arena_bytes, CB_ARENA, bf16, self.arena_bytes))
         return cbs
@@ -265,6 +311,7 @@ class DM05PrefixProgram:
             f32_bits(1.0 / float(C.V_HIDDEN)),
             f32_bits(1.0 / float(C.V_HD_RAW)),
             _bf16_bits(C.V_EMB_SCALE),
+            1 if self.shared.qkv_bf16 else 0,
             self.arena_bytes,
             *ttnn.TensorAccessorArgs(self.shared.x_v).get_compile_time_args(),
         ]
@@ -277,7 +324,7 @@ class DM05PrefixProgram:
                 rt_empty[x][y] = []
 
         modes = [ttnn.UnpackToDestMode.Default] * 64
-        for idx in (CB_S32, CB_PART, CB_PL):
+        for idx in (CB_S32, CB_PL):
             modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cc = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi2,
@@ -292,6 +339,12 @@ class DM05PrefixProgram:
             ("DM05_MM_FID", str(self.preset.mm_fidelity)),
             ("DM05_ATT_FID", str(self.preset.att_fidelity)),
         ]
+        if os.environ.get("DM05_DP_PROF") == "1":
+            defines.append(("DP_PROF", "1"))
+        if os.environ.get("DM05_DP_HIFI2") == "1":
+            defines.append(("DP_HIFI2", "1"))
+        if os.environ.get("DM05_DP_LOFI_ALL", "1") == "1":
+            defines.append(("DP_LOFI_ALL", "1"))
         fp = ttnn.KernelDescriptor.SourceType.FILE_PATH
         dm = ttnn.DataMovementConfigDescriptor
         kernels = [

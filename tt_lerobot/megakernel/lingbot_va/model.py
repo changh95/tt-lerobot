@@ -32,6 +32,14 @@ from tt_lerobot.megakernel.common import (
 )
 from . import config as C
 from .dit_program import WanDiTStageProgram, WanDiTWeightsOnDevice, build_ctrl_tensor
+from .vae_program import (
+    CTRL_WORDS as VAE_CTRL_WORDS,
+    LingBotVAVAEEncProgram,
+    LingBotVAVAEOnDevice,
+    load_wan_vae3d_encoder_weights,
+    preprocess_and_pack_vae_input,
+    unpack_vae_output,
+)
 from .weights import LingBotVAFoldedWeights, load_lingbot_va_weights, resolve_frozen_wan_path
 
 
@@ -63,78 +71,84 @@ class _KVCacheManager:
         self.total_committed: int = 0
         self.pred_vid_slot: Optional[int] = None
 
-    def _base_committed_mask(self, *, exclude_vid_slot: Optional[int] = None, exclude_act_slot: Optional[int] = None) -> torch.Tensor:
-        mask = torch.full((TILE, C.MAX_KV_TILES * TILE), C.MASK_NEG, dtype=torch.float32)
+    def _base_committed_codes(
+        self, *, exclude_vid_slot: Optional[int] = None, exclude_act_slot: Optional[int] = None
+    ) -> List[int]:
+        codes = [0] * C.MAX_KV_TILES
         n_active_chunks = min(self.total_committed, C.MAX_COMMITTED_CHUNKS)
         for slot_i in range(n_active_chunks):
             base_t = slot_i * C.TILES_PER_COMMITTED_CHUNK
             if exclude_vid_slot != slot_i:
-                mask[:, base_t * TILE : (base_t + C.VID_MT_SINGLE) * TILE] = 0.0
+                for k in range(C.VID_MT_SINGLE):
+                    codes[base_t + k] = 1
             if exclude_act_slot != slot_i:
-                act_t = base_t + C.VID_MT_SINGLE
-                mask[:, act_t * TILE : act_t * TILE + C.ACT_TOKENS_PER_CHUNK] = 0.0
-        return mask
+                codes[base_t + C.VID_MT_SINGLE] = 2
+        return codes
 
-    def plan_video_denoise(self) -> Tuple[int, int, torch.Tensor]:
-        """Return ``(write_slot, active_kv_tiles, kv_mask [32, MAX_KV*32] bf16)`` for Video Loop."""
+    def plan_video_denoise(self) -> Tuple[int, int, List[int]]:
+        """Return ``(write_slot, active_kv_tiles, kv_codes[80])`` for Video Loop."""
         if self.total_committed < C.MAX_COMMITTED_CHUNKS:
             write_slot = self.total_committed * C.TILES_PER_COMMITTED_CHUNK
             active_kv = write_slot + C.VID_MT_SINGLE
-            mask = self._base_committed_mask()
+            codes = self._base_committed_codes()
         else:
             oldest = self.total_committed % C.MAX_COMMITTED_CHUNKS
             write_slot = C.MAX_COMMITTED_CHUNKS * C.TILES_PER_COMMITTED_CHUNK  # 75
             active_kv = write_slot + C.VID_MT_SINGLE  # 79
-            mask = self._base_committed_mask(exclude_vid_slot=oldest)
-        mask[:, write_slot * TILE : (write_slot + C.VID_MT_SINGLE) * TILE] = 0.0
+            codes = self._base_committed_codes(exclude_vid_slot=oldest)
+        for k in range(C.VID_MT_SINGLE):
+            codes[write_slot + k] = 1
         self.pred_vid_slot = write_slot
-        return write_slot, active_kv, mask.to(torch.bfloat16).contiguous()
+        return write_slot, active_kv, codes
 
-    def plan_action_denoise(self) -> Tuple[int, int, torch.Tensor]:
-        """Return ``(write_slot, active_kv_tiles, kv_mask [32, MAX_KV*32] bf16)`` for Action Loop."""
+    def plan_action_denoise(self) -> Tuple[int, int, List[int]]:
+        """Return ``(write_slot, active_kv_tiles, kv_codes[80])`` for Action Loop."""
         assert self.pred_vid_slot is not None
         if self.total_committed < C.MAX_COMMITTED_CHUNKS:
             write_slot = self.pred_vid_slot + C.VID_MT_SINGLE
             active_kv = write_slot + 1
-            mask = self._base_committed_mask()
+            codes = self._base_committed_codes()
         else:
             oldest = self.total_committed % C.MAX_COMMITTED_CHUNKS
             write_slot = C.MAX_COMMITTED_CHUNKS * C.TILES_PER_COMMITTED_CHUNK + C.VID_MT_SINGLE  # 79
             active_kv = C.MAX_KV_TILES  # 80
-            mask = self._base_committed_mask(exclude_vid_slot=oldest, exclude_act_slot=oldest)
-        mask[:, self.pred_vid_slot * TILE : (self.pred_vid_slot + C.VID_MT_SINGLE) * TILE] = 0.0
-        mask[:, write_slot * TILE : write_slot * TILE + C.ACT_TOKENS_PER_CHUNK] = 0.0
-        return write_slot, active_kv, mask.to(torch.bfloat16).contiguous()
+            codes = self._base_committed_codes(exclude_vid_slot=oldest, exclude_act_slot=oldest)
+        for k in range(C.VID_MT_SINGLE):
+            codes[self.pred_vid_slot + k] = 1
+        codes[write_slot] = 2
+        return write_slot, active_kv, codes
 
-    def plan_video_commit(self) -> Tuple[int, int, torch.Tensor]:
+    def plan_video_commit(self) -> Tuple[int, int, List[int]]:
         """Clear pred cache and plan 1-pass real Video KV commit (``update_cache=2``)."""
         self.pred_vid_slot = None
         ring_idx = self.total_committed % C.MAX_COMMITTED_CHUNKS
         write_slot = ring_idx * C.TILES_PER_COMMITTED_CHUNK
         if self.total_committed < C.MAX_COMMITTED_CHUNKS:
             active_kv = write_slot + C.VID_MT_SINGLE
-            mask = self._base_committed_mask()
+            codes = self._base_committed_codes()
         else:
             active_kv = C.MAX_COMMITTED_CHUNKS * C.TILES_PER_COMMITTED_CHUNK  # 75
-            mask = self._base_committed_mask(exclude_vid_slot=ring_idx, exclude_act_slot=ring_idx)
-        mask[:, write_slot * TILE : (write_slot + C.VID_MT_SINGLE) * TILE] = 0.0
-        return write_slot, active_kv, mask.to(torch.bfloat16).contiguous()
+            codes = self._base_committed_codes(exclude_vid_slot=ring_idx, exclude_act_slot=ring_idx)
+        for k in range(C.VID_MT_SINGLE):
+            codes[write_slot + k] = 1
+        return write_slot, active_kv, codes
 
-    def plan_action_commit(self) -> Tuple[int, int, torch.Tensor]:
+    def plan_action_commit(self) -> Tuple[int, int, List[int]]:
         """Plan 1-pass executed Action KV commit right after video commit (``update_cache=2``)."""
         ring_idx = self.total_committed % C.MAX_COMMITTED_CHUNKS
         vid_slot = ring_idx * C.TILES_PER_COMMITTED_CHUNK
         write_slot = vid_slot + C.VID_MT_SINGLE
         if self.total_committed < C.MAX_COMMITTED_CHUNKS:
             active_kv = write_slot + 1
-            mask = self._base_committed_mask()
+            codes = self._base_committed_codes()
         else:
             active_kv = C.MAX_COMMITTED_CHUNKS * C.TILES_PER_COMMITTED_CHUNK  # 75
-            mask = self._base_committed_mask(exclude_vid_slot=ring_idx, exclude_act_slot=ring_idx)
-        mask[:, vid_slot * TILE : (vid_slot + C.VID_MT_SINGLE) * TILE] = 0.0
-        mask[:, write_slot * TILE : write_slot * TILE + C.ACT_TOKENS_PER_CHUNK] = 0.0
+            codes = self._base_committed_codes(exclude_vid_slot=ring_idx, exclude_act_slot=ring_idx)
+        for k in range(C.VID_MT_SINGLE):
+            codes[vid_slot + k] = 1
+        codes[write_slot] = 2
         self.total_committed += 1
-        return write_slot, active_kv, mask.to(torch.bfloat16).contiguous()
+        return write_slot, active_kv, codes
 
 
 class LingBotVAMegakernel:
@@ -163,8 +177,8 @@ class LingBotVAMegakernel:
 
         env_mf = os.environ.get("LVA_MM_FID")
         env_af = os.environ.get("LVA_ATT_FID")
-        self.mm_fidelity = int(mm_fidelity if mm_fidelity is not None else (env_mf if env_mf else 2))
-        self.att_fidelity = int(att_fidelity if att_fidelity is not None else (env_af if env_af else 2))
+        self.mm_fidelity = int(mm_fidelity if mm_fidelity is not None else (env_mf if env_mf else 0))
+        self.att_fidelity = int(att_fidelity if att_fidelity is not None else (env_af if env_af else 0))
 
         self.preset = C.make_preset(
             grid_x=self.grid_x,
@@ -188,7 +202,15 @@ class LingBotVAMegakernel:
         self.shared.upload_video_schedule(self.num_video_steps, self.snr_shift)
         self.shared.upload_action_schedule(self.num_action_steps, self.action_snr_shift)
 
-        # 4 modular persistent ttnn.generic_op stages sharing the exact same 4.50 GB weight arena & KV cache!
+        # On-device streaming 3D Wan2.2 VAE encoder (LVA_VAE_ENC) in the same sealed registry!
+        wan_dir = resolve_frozen_wan_path(self.weights.wan_pretrained_path)
+        vae_w = load_wan_vae3d_encoder_weights(wan_dir)
+        self.vae_shared = LingBotVAVAEOnDevice(device, vae_w, self.registry)
+        self.vae_prog = LingBotVAVAEEncProgram(device, self.vae_shared, grid_x=self.grid_x)
+        self._vae_is_first: bool = True
+        self._last_vae_dev_ms: float = 0.0
+
+        # 4 modular persistent ttnn.generic_op DiT stages sharing the exact same 4.50 GB weight arena & KV cache!
         self.vid_loop_prog = WanDiTStageProgram(
             device, self.shared, self.preset, stage_name="LVA_VIDEO_LOOP", mt=8, b_cfg=2, action_mode=0, kv_commit=0
         )
@@ -236,29 +258,22 @@ class LingBotVAMegakernel:
         inst._owns_device = own_dev
         return inst
 
-    # ------------------------------------------------------------------ frozen Wan2.2 VAE + UMT5-XXL (CPU)
+    # ------------------------------------------------------------------ frozen UMT5-XXL text encoder (CPU, prompt-cached)
     def _ensure_frozen_modules(self) -> None:
         if self._frozen:
             return
         from lerobot.policies.lingbot_va.utils import (
-            WanVAEStreamingWrapper,
             load_text_encoder,
             load_tokenizer,
-            load_vae,
         )
 
         wan_dir = resolve_frozen_wan_path(self.weights.wan_pretrained_path)
-        vae = load_vae(wan_dir, torch_dtype=torch.bfloat16, torch_device="cpu", subfolder="vae").eval()
         te = load_text_encoder(wan_dir, torch_dtype=torch.bfloat16, torch_device="cpu", subfolder="text_encoder").eval()
         tok = load_tokenizer(wan_dir, subfolder="tokenizer")
         self._frozen = {
             "wan_dir": wan_dir,
-            "vae": vae,
-            "streaming_vae": WanVAEStreamingWrapper(vae),
             "text_encoder": te,
             "tokenizer": tok,
-            "latents_mean": torch.tensor(vae.config.latents_mean, dtype=torch.float32).view(1, -1, 1, 1, 1),
-            "latents_inv_std": (1.0 / torch.tensor(vae.config.latents_std, dtype=torch.float32)).view(1, -1, 1, 1, 1),
         }
 
     @torch.no_grad()
@@ -323,22 +338,35 @@ class LingBotVAMegakernel:
 
     @torch.no_grad()
     def encode_frames_vae(self, raw_frames: List[Tuple[np.ndarray, np.ndarray]]) -> torch.Tensor:
-        """Encode ``F`` observed ``(agentview_rgb, wrist_rgb)`` pairs through causal streaming Wan2.2 VAE.
+        """Encode ``F`` observed ``(agentview_rgb, wrist_rgb)`` pairs on-device via ``LVA_VAE_ENC``!
 
         Returns normalized video latent ``[1, 48, F_lat, 8, 16]`` fp32.
         """
-        self._ensure_frozen_modules()
-        cam0 = torch.cat(
-            [C.preprocess_camera_frame(f[0], image_hflip=self.weights.image_hflip) for f in raw_frames], dim=2
-        )
-        cam1 = torch.cat(
-            [C.preprocess_camera_frame(f[1], image_hflip=self.weights.image_hflip) for f in raw_frames], dim=2
-        )
-        videos = torch.cat([cam0, cam1], dim=0)  # [2, 3, F, 128, 128] bf16
-        enc_out = self._frozen["streaming_vae"].encode_chunk(videos)  # [2, 96, F_lat, 8, 8]
-        mu, _ = torch.chunk(enc_out, 2, dim=1)  # [2, 48, F_lat, 8, 8]
-        mu_norm = (mu.float() - self._frozen["latents_mean"]) * self._frozen["latents_inv_std"]
-        return torch.cat(mu_norm.split(1, dim=0), dim=-1).contiguous()  # [1, 48, F_lat, 8, 16]
+        import ttnn
+
+        n_f = len(raw_frames)
+        is_first = self._vae_is_first
+        t_lat = 1 if is_first else (n_f // 4)
+        pix_cpu = preprocess_and_pack_vae_input(raw_frames, image_hflip=self.weights.image_hflip)
+        pix_h = ttnn.from_torch(pix_cpu, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+        ctrl_cpu = torch.zeros(1, VAE_CTRL_WORDS, dtype=torch.int32)
+        ctrl_cpu[0, 0] = n_f
+        ctrl_cpu[0, 1] = 1 if is_first else 0
+        ctrl_h = ttnn.from_torch(ctrl_cpu, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.copy_host_to_device_tensor(pix_h, self.vae_shared.pix)
+        ttnn.copy_host_to_device_tensor(ctrl_h, self.vae_shared.ctrl)
+
+        if "vae_enc" in self.traces:
+            self._last_vae_dev_ms = self._replay_trace("vae_enc")
+        else:
+            t0 = time.perf_counter()
+            self.vae_prog.run()
+            ttnn.synchronize_device(self.device)
+            self._last_vae_dev_ms = (time.perf_counter() - t0) * 1e3
+
+        raw_out = ttnn.to_torch(self.vae_shared.bout)
+        self._vae_is_first = False
+        return unpack_vae_output(raw_out, t_lat)
 
     # ------------------------------------------------------------------ cached host RoPE & masks
     def _get_rope_host(self, frame_st_id: int, *, action_mode: bool) -> Tuple[Any, Any]:
@@ -380,21 +408,9 @@ class LingBotVAMegakernel:
         put = ttnn.copy_host_to_device_tensor
 
         # Populate safe finite warmup inputs (zeros / valid masks -> zero NaNs!)
-        h_mask_v = ttnn.from_torch(
-            torch.cat(
-                [
-                    torch.zeros(TILE, 4 * TILE, dtype=torch.bfloat16),
-                    torch.full((TILE, (C.MAX_KV_TILES - 4) * TILE), C.MASK_NEG, dtype=torch.bfloat16),
-                ],
-                dim=1,
-            ).contiguous(),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-        )
         h_tmask = ttnn.from_torch(
             torch.zeros(2 * TILE, C.TXT_KV_SLOTS, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
         )
-        put(h_mask_v, sh.kv_mask)
         put(h_tmask, sh.txt_mask)
         put(
             ttnn.from_torch(torch.zeros(C.VID_TOKENS_PER_CHUNK, C.PATCH_DIM), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT),
@@ -436,16 +452,29 @@ class LingBotVAMegakernel:
         )
         put(build_ctrl_tensor(num_steps=1, active_kv=4, write_slot=0), sh.ctrl_vcom)
         put(build_ctrl_tensor(num_steps=1, active_kv=5, write_slot=4), sh.ctrl_acom)
+        # Safe finite warmup inputs for LVA_VAE_ENC (F=1, is_first=1)
+        put(
+            ttnn.from_torch(
+                torch.zeros(2 * 16 * 64 * 2 * TILE, TILE, dtype=torch.bfloat16),
+                dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+            ),
+            self.vae_shared.pix,
+        )
+        vae_ctrl = torch.zeros(1, VAE_CTRL_WORDS, dtype=torch.int32)
+        vae_ctrl[0, 0] = 1
+        vae_ctrl[0, 1] = 1
+        put(ttnn.from_torch(vae_ctrl, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT), self.vae_shared.ctrl)
         ttnn.synchronize_device(self.device)
 
         stages = [
+            ("vae_enc", self.vae_prog),
             ("vid_loop", self.vid_loop_prog),
             ("act_loop", self.act_loop_prog),
             ("vid_commit", self.vid_com_prog),
             ("act_commit", self.act_com_prog),
         ]
 
-        # 1. Eager compile ALL 4 stages FIRST (before sealing!)
+        # 1. Eager compile ALL 5 stages FIRST (before sealing!)
         for name, prog in stages:
             if name not in self.traces:
                 prog.run()
@@ -467,6 +496,7 @@ class LingBotVAMegakernel:
                 self.device.set_program_cache_misses_allowed(True)
             self.traces[name] = tid
         ttnn.synchronize_device(self.device)
+        self._vae_is_first = True
         return time.perf_counter() - t0
 
     def reconfigure_runtime(
@@ -504,8 +534,8 @@ class LingBotVAMegakernel:
         self._frame_st_id: int = 0
         self._prompt: Optional[str] = None
         self._kv_mgr.reset()
-        if self._frozen:
-            self._frozen["streaming_vae"].clear_cache()
+        self._vae_is_first = True
+        self._last_vae_dev_ms = 0.0
 
     # ------------------------------------------------------------------ Low-Level Stage Replay Helpers
     def _replay_trace(self, name: str) -> float:
@@ -524,30 +554,26 @@ class LingBotVAMegakernel:
         sh = self.shared
 
         # 1. Video KV commit (B=2 CFG, update_cache=2)
-        v_slot, v_active, v_mask = self._kv_mgr.plan_video_commit()
+        v_slot, v_active, v_codes = self._kv_mgr.plan_video_commit()
         v_seq = C.patchify_video_latents(vid_latents)  # [128, 192] fp32
         cv, sv = self._get_rope_host(frame_st_id, action_mode=False)
         put(ttnn.from_torch(v_seq, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT), sh.noise_vid)
-        put(ttnn.from_torch(v_mask, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), sh.kv_mask)
         put(cv, sh.cos_vid)
         put(sv, sh.sin_vid)
-        put(build_ctrl_tensor(num_steps=1, active_kv=v_active, write_slot=v_slot), sh.ctrl_vcom)
-        ttnn.synchronize_device(self.device)
+        put(build_ctrl_tensor(num_steps=1, active_kv=v_active, write_slot=v_slot, kv_codes=v_codes), sh.ctrl_vcom)
         t_v = self._replay_trace("vid_commit")
 
         # 2. Action KV commit (B=2 CFG, update_cache=2)
-        a_slot, a_active, a_mask = self._kv_mgr.plan_action_commit()
+        a_slot, a_active, a_codes = self._kv_mgr.plan_action_commit()
         a_seq = torch.zeros(TILE, C.ACTION_DIM_PAD, dtype=torch.float32)
         # act_full_norm: [1, 30, 4, 4, 1] -> [16, 30]
         a_flat = act_full_norm[0, :, :, :, 0].permute(1, 2, 0).reshape(C.ACT_TOKENS_PER_CHUNK, C.ACTION_DIM).float()
         a_seq[: C.ACT_TOKENS_PER_CHUNK, : C.ACTION_DIM] = a_flat
         ca, sa = self._get_rope_host(frame_st_id, action_mode=True)
         put(ttnn.from_torch(a_seq, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT), sh.noise_act)
-        put(ttnn.from_torch(a_mask, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), sh.kv_mask)
         put(ca, sh.cos_act)
         put(sa, sh.sin_act)
-        put(build_ctrl_tensor(num_steps=1, active_kv=a_active, write_slot=a_slot), sh.ctrl_acom)
-        ttnn.synchronize_device(self.device)
+        put(build_ctrl_tensor(num_steps=1, active_kv=a_active, write_slot=a_slot, kv_codes=a_codes), sh.ctrl_acom)
         t_a = self._replay_trace("act_commit")
         return t_v + t_a
 
@@ -559,7 +585,8 @@ class LingBotVAMegakernel:
         seed: Optional[int] = None,
         video_noise: Optional[torch.Tensor] = None,
         action_noise: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, float, float]:
+        return_video: bool = True,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], float, float]:
         """Run ``LVA_VIDEO_LOOP`` (with pred-KV pass) + ``LVA_ACTION_LOOP`` via Metal trace replay."""
         import ttnn
 
@@ -585,11 +612,10 @@ class LingBotVAMegakernel:
         a_lat[:, unused] = 0.0
 
         # 1. Stage 1: LVA_VIDEO_LOOP (num_video_steps CFG denoising + clean t=0 pred-KV pass!)
-        v_slot, v_active, v_mask = self._kv_mgr.plan_video_denoise()
+        v_slot, v_active, v_codes = self._kv_mgr.plan_video_denoise()
         v_seq = C.patchify_video_latents(v_lat)
         cv, sv = self._get_rope_host(frame_st_id, action_mode=False)
         put(ttnn.from_torch(v_seq, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT), sh.noise_vid)
-        put(ttnn.from_torch(v_mask, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), sh.kv_mask)
         put(cv, sh.cos_vid)
         put(sv, sh.sin_vid)
         put(
@@ -603,23 +629,26 @@ class LingBotVAMegakernel:
                 pred_write_slot=v_slot,
                 guidance_scale=self.guidance_scale,
                 deltas=sh.vid_deltas,
+                kv_codes=v_codes,
+                pred_kv_codes=v_codes,
             ),
             sh.ctrl_vid,
         )
-        ttnn.synchronize_device(self.device)
         vid_ms = self._replay_trace("vid_loop")
-        v_out_seq = ttnn.to_torch(sh.out_vid).float()[: C.VID_TOKENS_PER_CHUNK, : C.PATCH_DIM].clone()
-        v_out = C.unpatchify_video_latents(v_out_seq)
+        if return_video:
+            v_out_seq = ttnn.to_torch(sh.out_vid).float()[: C.VID_TOKENS_PER_CHUNK, : C.PATCH_DIM].clone()
+            v_out: Optional[torch.Tensor] = C.unpatchify_video_latents(v_out_seq)
+        else:
+            v_out = None
 
         # 2. Stage 2: LVA_ACTION_LOOP (num_action_steps denoising!)
-        a_slot, a_active, a_mask = self._kv_mgr.plan_action_denoise()
+        a_slot, a_active, a_codes = self._kv_mgr.plan_action_denoise()
         a_seq = torch.zeros(TILE, C.ACTION_DIM_PAD, dtype=torch.float32)
         a_seq[: C.ACT_TOKENS_PER_CHUNK, : C.ACTION_DIM] = (
             a_lat[0, :, :, :, 0].permute(1, 2, 0).reshape(C.ACT_TOKENS_PER_CHUNK, C.ACTION_DIM)
         )
         ca, sa = self._get_rope_host(frame_st_id, action_mode=True)
         put(ttnn.from_torch(a_seq, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT), sh.noise_act)
-        put(ttnn.from_torch(a_mask, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), sh.kv_mask)
         put(ca, sh.cos_act)
         put(sa, sh.sin_act)
         put(self._get_act_mask_host(is_first), sh.act_mask)
@@ -632,10 +661,10 @@ class LingBotVAMegakernel:
                 write_slot=a_slot,
                 guidance_scale=1.0,
                 deltas=sh.act_deltas,
+                kv_codes=a_codes,
             ),
             sh.ctrl_act,
         )
-        ttnn.synchronize_device(self.device)
         act_ms = self._replay_trace("act_loop")
         a_out_seq = ttnn.to_torch(sh.out_act).float()[: C.ACT_TOKENS_PER_CHUNK, : C.ACTION_DIM].clone()
         a_out = (
@@ -656,8 +685,9 @@ class LingBotVAMegakernel:
         seed: Optional[int] = None,
         video_noise: Optional[torch.Tensor] = None,
         action_noise: Optional[torch.Tensor] = None,
+        return_video: bool = True,
     ) -> LingBotVAChunkPrediction:
-        """Run one autoregressive LingBot-VA chunk (streaming KV commit + video/action denoising)."""
+        """Run one autoregressive LingBot-VA chunk (on-device VAE + streaming KV commit + video/action denoising)."""
         t0 = time.perf_counter()
         if instruction is not None and self._prompt is None:
             self._prompt = instruction
@@ -666,6 +696,7 @@ class LingBotVAMegakernel:
 
         is_first = self._first_chunk
         vae_ms = 0.0
+        vae_dev_ms = 0.0
         kv_commit_ms = 0.0
 
         if is_first:
@@ -673,6 +704,7 @@ class LingBotVAMegakernel:
             tv0 = time.perf_counter()
             init_latent = self.encode_frames_vae([(images[0], images[1])])
             vae_ms = (time.perf_counter() - tv0) * 1e3
+            vae_dev_ms = self._last_vae_dev_ms
             self._init_latent = init_latent
             self._obs_buffer = []
             actions_full, v_latents, vid_ms, act_ms = self._denoise_chunk(
@@ -681,6 +713,7 @@ class LingBotVAMegakernel:
                 seed=seed,
                 video_noise=video_noise,
                 action_noise=action_noise,
+                return_video=return_video,
             )
             self._first_chunk = False
             cur_st_id = 0
@@ -690,6 +723,7 @@ class LingBotVAMegakernel:
                 tv0 = time.perf_counter()
                 real_lat = self.encode_frames_vae(self._obs_buffer)
                 vae_ms = (time.perf_counter() - tv0) * 1e3
+                vae_dev_ms = self._last_vae_dev_ms
                 if self._frame_st_id == 0 and self._init_latent is not None:
                     real_lat = torch.cat([self._init_latent, real_lat], dim=2)
                 kv_commit_ms = self._commit_kv_chunk(real_lat, self._executed_actions, self._frame_st_id)
@@ -702,6 +736,7 @@ class LingBotVAMegakernel:
                 seed=seed,
                 video_noise=video_noise,
                 action_noise=action_noise,
+                return_video=return_video,
             )
 
         self._executed_actions = actions_full
@@ -714,12 +749,12 @@ class LingBotVAMegakernel:
         a_norm = a.squeeze(-1).flatten(2).transpose(1, 2).squeeze(0).contiguous().float()  # [12 or 16, 7]
         a_phys = C.unnormalize_actions_quantiles(a_norm, self.weights.action_q01, self.weights.action_q99)
 
-        dev_ms = kv_commit_ms + vid_ms + act_ms
+        dev_ms = vae_dev_ms + kv_commit_ms + vid_ms + act_ms
         return LingBotVAChunkPrediction(
             actions=a_phys.astype(np.float32),
             actions_norm=a_norm.numpy().astype(np.float32),
             actions_full_norm=actions_full,
-            video_latents=v_latents,
+            video_latents=v_latents if v_latents is not None else torch.empty(0),
             is_first_chunk=is_first,
             frame_st_id=cur_st_id,
             num_video_steps=self.num_video_steps,
@@ -747,7 +782,7 @@ class LingBotVAMegakernel:
         chunk_pred: Optional[LingBotVAChunkPrediction] = None
         if not self._started:
             self._started = True
-            chunk_pred = self.predict_chunk(images=images, instruction=instruction, seed=seed)
+            chunk_pred = self.predict_chunk(images=images, instruction=instruction, seed=seed, return_video=False)
             for k in range(chunk_pred.actions.shape[0]):
                 self._action_queue.append(chunk_pred.actions[k])
             self._obs_buffer = []
@@ -755,7 +790,7 @@ class LingBotVAMegakernel:
             # Every post-action observation is a keyframe (keyframe_stride = max(1, 4 // 4) = 1)
             self._obs_buffer.append((images[0], images[1]))
             if len(self._action_queue) == 0:
-                chunk_pred = self.predict_chunk(images=None, instruction=instruction, seed=seed)
+                chunk_pred = self.predict_chunk(images=None, instruction=instruction, seed=seed, return_video=False)
                 for k in range(chunk_pred.actions.shape[0]):
                     self._action_queue.append(chunk_pred.actions[k])
         return self._action_queue.popleft(), chunk_pred
@@ -856,7 +891,7 @@ class LingBotVAMegakernel:
             "mm_fidelity": self.mm_fidelity,
             "att_fidelity": self.att_fidelity,
             "kernel_digest": self.kernel_digest,
-            "stages": ["LVA_VIDEO_LOOP", "LVA_ACTION_LOOP", "LVA_VIDEO_COMMIT", "LVA_ACTION_COMMIT"],
+            "stages": ["LVA_VAE_ENC", "LVA_VIDEO_LOOP", "LVA_ACTION_LOOP", "LVA_VIDEO_COMMIT", "LVA_ACTION_COMMIT"],
         }
 
     def release_traces(self) -> None:

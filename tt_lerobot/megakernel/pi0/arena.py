@@ -33,29 +33,28 @@ def row_bcast_tiles(v: torch.Tensor) -> torch.Tensor:
 
 
 def qkv_share(tq: torch.Tensor, c0: int, c1: int) -> torch.Tensor:
-    sel = tq[:, [c0, c1]]
-    return sel.reshape(4, 8, 2, T, T).permute(0, 2, 1, 3, 4).reshape(-1, T, T)
+    # [32 K, 2 col, 32, 32] -> 8 pages x (4 K x 2 col) interleaved for ROW_MOP ct=2, k_steps=4
+    return tq[:, [c0, c1]].contiguous().reshape(-1, T, T)
 
 
 def ug_share(tu: torch.Tensor, j0: int, j1: int) -> torch.Tensor:
-    out = []
-    for j in (j0, j1):
-        sel = tu[:, [j, G.MLP_T + j]]
-        out.append(sel.reshape(4, 8, 2, T, T).permute(0, 2, 1, 3, 4).reshape(-1, T, T))
+    # Per j: [32 K, 2 (up, gate), 32, 32] -> 8 pages x (4 K x 2 col) interleaved for ROW_MOP ct=2, k_steps=4
+    out = [tu[:, [j, G.MLP_T + j]].contiguous().reshape(-1, T, T) for j in (j0, j1)]
     return torch.cat(out, 0)
 
 
 def wo_share(to: torch.Tensor, n: int) -> torch.Tensor:
+    # [64 K, 32, 32] -> 8 pages x 8 K for ROW_MOP ct=1, k_steps=8
     return to[:, n].contiguous()
 
 
 def wd_share(td: torch.Tensor, kg: int, ng: int) -> torch.Tensor:
-    sel = td[kg * 16 : (kg + 1) * 16, 4 * ng : 4 * ng + 4]
-    return sel.reshape(2, 8, 4, T, T).permute(0, 2, 1, 3, 4).reshape(-1, T, T)
+    # [16 K, 4 col, 32, 32] -> 8 pages x (2 K x 4 col) interleaved for ROW_MOP ct=4, k_steps=2
+    return td[kg * 16 : (kg + 1) * 16, 4 * ng : 4 * ng + 4].contiguous().reshape(-1, T, T)
 
 
 class PI0ArenaBuilder:
-    """Packs the single shared step-invariant ``(w8, w16)`` arena pair and the compact ``h0_wc`` tensor."""
+    """Packs the single shared step-invariant ``(w8, w16)`` arena pair, ``h0_wc``, and ``owner_side``."""
 
     def __init__(self, params: PI0ExpertParams, shape: G.Shape):
         self.p = params
@@ -77,6 +76,13 @@ class PI0ArenaBuilder:
             arena[b, pos[xy] : pos[xy] + n] = tiles
             pos[xy] += n
 
+        # Step-start distributed W_at2 (4 bfp8 pages per Owner core at l == 0)
+        tw_at2 = w_tiles(self.p.w_at2)  # [32 Kt, 32 Nt, 32, 32]
+        for xy, r in self.roles.items():
+            if xy in plan.bank and r.has(G.R_OWNER):
+                put(a8, pos8, xy, tw_at2[:, r.owner_n].contiguous())
+
+        # All 18 expert layers: qkv, wo, ug, wd ALL in bfp8 (w8)!
         for l in range(G.N_LAYERS):
             tq = w_tiles(self.p.wqkv[l])
             tu = w_tiles(self.p.wug[l])
@@ -89,20 +95,16 @@ class PI0ArenaBuilder:
                     c0 = G.qkv_col(r.pair_kind, r.head, r.pair_j)
                     c1 = G.qkv_col(r.pair_kind, r.head, r.pair_j + 4)
                     put(a8, pos8, xy, qkv_share(tq, c0, c1))
+                if r.has(G.R_OWNER):
+                    put(a8, pos8, xy, wo_share(to, r.owner_n))
                 if r.has(G.R_MLP):
                     j0, j1 = G.mlp_hcols(r.mlp_kg, r.mlp_ng)
                     put(a8, pos8, xy, ug_share(tu, j0, j1))
-                if r.has(G.R_OWNER):
-                    put(a16, pos16, xy, wo_share(to, r.owner_n))
-                if r.has(G.R_MLP):
-                    put(a16, pos16, xy, wd_share(td, r.mlp_kg, r.mlp_ng))
+                    put(a8, pos8, xy, wd_share(td, r.mlp_kg, r.mlp_ng))
 
-        # H0 step-invariant W16 stream: W_fused_in (4p) + W_at2 (128p) + W_out' (4p) + b_out (1p) = 137 pages
+        # H0 step-invariant W16 stream: W_fused_in (4p) + W_out' (4p) + b_out (1p) = 9 pages
         xy = G.H0
-        put(a16, pos16, xy, w_tiles(self.p.w_fused_in)[0])  # [32, 32, 32] = 4 pages
-        tw_at2 = w_tiles(self.p.w_at2)  # [32 Kt, 32 Nt, 32, 32]
-        for n in range(G.D_T):
-            put(a16, pos16, xy, tw_at2[:, n].contiguous())  # [32, 32, 32] = 4 pages per col -> 128 pages
+        put(a16, pos16, xy, w_tiles(self.p.w_fused_in)[0].contiguous())  # [32, 32, 32] = 4 pages
         put(a16, pos16, xy, w_tiles(self.p.w_out)[:, 0].contiguous())  # [32, 32, 32] = 4 pages
         bout_page = torch.zeros(G.PAGE_TILES, T, T)
         bout_page[0] = row_bcast_tiles(self.p.b_out)[0]
@@ -115,6 +117,16 @@ class PI0ArenaBuilder:
 
         return a8, a16
 
+    def build_owner_side(self) -> torch.Tensor:
+        """Build ``[1, 1, 32, 96*32]`` bf16 tensor of per-owner ``[W_state[n], b_state[n], b_at2[n]]`` (read once at boot)."""
+        w_st_t = w_tiles(self.p.w_state)[0]  # [32, 32, 32]
+        b_st_t = row_bcast_tiles(self.p.b_state)  # [32, 32, 32]
+        b_at2_t = row_bcast_tiles(self.p.b_at2)  # [32, 32, 32]
+        tiles = []
+        for n in range(G.D_T):
+            tiles.extend([w_st_t[n], b_st_t[n], b_at2_t[n]])
+        return torch.cat(tiles, dim=1).reshape(1, 1, T, 3 * G.D_T * T).contiguous()
+
     def build_h0_wc(self, num_steps: int) -> torch.Tensor:
         """Build ``h0_wc [8, N_STEPS * H0_WC_PAGES * 8, 32, 32]`` bf16 host tensor for ``num_steps`` Euler steps."""
         assert 1 <= num_steps <= G.N_STEPS
@@ -122,26 +134,10 @@ class PI0ArenaBuilder:
         step_tiles = G.H0_WC_PAGES * G.PAGE_TILES
         awc = torch.zeros(G.N_BANKS, G.N_STEPS * step_tiles, T, T)
 
-        b_at2_t = row_bcast_tiles(self.p.b_at2)  # [32, 32, 32]
-        w_st_t = w_tiles(self.p.w_state)[0]  # [32, 32, 32]
-        b_st_t = row_bcast_tiles(self.p.b_state)  # [32, 32, 32]
-
-        # Pre-pack the 16 step-invariant side pages
-        side_pages = torch.zeros(16 * G.PAGE_TILES, T, T)
-        for m in range(16):
-            pg = side_pages[m * G.PAGE_TILES : (m + 1) * G.PAGE_TILES]
-            pg[0] = b_at2_t[2 * m]
-            pg[1] = w_st_t[2 * m]
-            pg[2] = b_st_t[2 * m]
-            pg[3] = b_at2_t[2 * m + 1]
-            pg[4] = w_st_t[2 * m + 1]
-            pg[5] = b_st_t[2 * m + 1]
-
         b_fused_list = self.p.b_fused_for_steps(num_steps)
         for s in range(num_steps):
             base = s * step_tiles
             awc[h0_bank, base : base + 32] = row_bcast_tiles(b_fused_list[s])
-            awc[h0_bank, base + 32 : base + step_tiles] = side_pages
         return awc
 
 
@@ -155,7 +151,7 @@ def memory_config(n_tiles_per_bank: int):
 
 
 def upload_shared_arenas(builder: PI0ArenaBuilder, device, num_steps: int = 10):
-    """Upload step-invariant ``(w8, w16)`` and per-step ``h0_wc`` to Blackhole DRAM."""
+    """Upload step-invariant ``(w8, w16)``, per-step ``h0_wc``, and boot-once ``owner_side`` to Blackhole DRAM."""
     import ttnn
 
     a8, a16 = builder.build_shared()
@@ -184,4 +180,13 @@ def upload_shared_arenas(builder: PI0ArenaBuilder, device, num_steps: int = 10):
         memory_config=memory_config(awc.shape[1]),
     )
     del awc
-    return w8, w16, h0_wc
+    oside = builder.build_owner_side()
+    owner_side = ttnn.from_torch(
+        oside.to(torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    del oside
+    return w8, w16, h0_wc, owner_side

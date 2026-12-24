@@ -373,6 +373,149 @@ def pack_pair_striped_arena(
     return torch.stack([torch.cat(bank_chunks[b], dim=0) for b in range(N_DRAM_BANKS)], dim=0)
 
 
+def discover_dram_halves(device=None, ncol: int = 11) -> Tuple[int, Tuple[int, ...], Tuple[int, ...]]:
+    """Dynamically discover `(east_x, west_banks[4], east_banks[4])` from Blackhole NOC_0 topology."""
+    if device is None:
+        return 6, (0, 1, 2, 3), (4, 5, 6, 7)
+    import ttnn
+
+    opt0 = [(int(c.x), int(c.y)) for c in device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)]
+    west_banks = tuple(b for b, (cx, _) in enumerate(opt0) if cx == 0)
+    east_banks = tuple(b for b, (cx, _) in enumerate(opt0) if cx > 0)
+    assert len(west_banks) == 4 and len(east_banks) == 4, opt0
+    east_x = opt0[east_banks[0]][0]
+    assert 1 <= east_x < ncol, f"Unexpected east_x={east_x} for ncol={ncol}"
+    return int(east_x), west_banks, east_banks
+
+
+def split_we(total: int, x: int, ncol: int, east_x: int) -> Tuple[int, int]:
+    """50/50 West/East column split of `total` (even) groups -> `(p0_x, np_x)`."""
+    assert total % 2 == 0, total
+    half = total // 2
+    if x < east_x:
+        nw = east_x
+        lx = x
+        np_x = half // nw + (1 if lx < (half % nw) else 0)
+        p0_x = lx * (half // nw) + min(lx, half % nw)
+        return p0_x, np_x
+    ne = ncol - east_x
+    lx = x - east_x
+    np_x = half // ne + (1 if lx < (half % ne) else 0)
+    p0_x = half + lx * (half // ne) + min(lx, half % ne)
+    return p0_x, np_x
+
+
+def build_qkv_we_order(ncol: int = 11, east_x: int = 6) -> Tuple[List[int], List[int]]:
+    """Build 48-quad QKV order (0..31=Q, 32..39=K, 40..47=V) under 50/50 West/East split.
+
+    Guarantees EVERY K (32..39) and V (40..47) quad sits on a column `x != target_kv_head_g` (0..7)
+    so vertical multicasts down column `g` have zero self-loopback!
+    Returns `(order_48, per_col_packed_u32)`.
+    """
+    col_quads: List[List[int]] = [[] for _ in range(ncol)]
+    col_caps = [split_we(48, x, ncol, east_x)[1] for x in range(ncol)]
+    # Place K0..K7 and V0..V7 on the highest columns (x = ncol-1 down to 7), avoiding x == g!
+    # For ncol=11, east_x=6: caps = [4,4,4,4,4,4, 5,5,5,5,4]
+    #   x=10 (4): K4..K7; x=9 (5): K0..K3 + Q; x=8 (5): V4..V7 + Q; x=7 (5): V0..V3 + Q; x=0..6: Q!
+    # For ncol=11, east_x=5: caps = [5,5,5,5,4, 4,4,4,4,4,4]
+    #   x=10 (4): K4..K7; x=9 (4): K0..K3; x=8 (4): V4..V7; x=7 (4): V0..V3; x=0..6: Q!
+    # For ncol=12: caps = 4 each -> x=11: K4..K7; x=10: K0..K3; x=9: V4..V7; x=8: V0..V3; x=0..7: Q!
+    kv_groups = [
+        (ncol - 1, [36, 37, 38, 39]),  # K4..K7
+        (ncol - 2, [32, 33, 34, 35]),  # K0..K3
+        (ncol - 3, [44, 45, 46, 47]),  # V4..V7
+        (ncol - 4, [40, 41, 42, 43]),  # V0..V3
+    ]
+    for cx, heads in kv_groups:
+        for h in heads:
+            g = (h - 32) if h < 40 else (h - 40)
+            assert cx != g, f"Self-loopback on col {cx} for kv head {g}"
+        col_quads[cx].extend(heads)
+
+    q_next = 0
+    for x in range(ncol):
+        rem = col_caps[x] - len(col_quads[x])
+        assert rem >= 0, (x, col_caps[x], col_quads[x])
+        if rem > 0:
+            # Put Q heads BEFORE K/V on that column so matmuls start immediately
+            col_quads[x] = list(range(q_next, q_next + rem)) + col_quads[x]
+            q_next += rem
+    assert q_next == 32, q_next
+
+    order: List[int] = []
+    packed: List[int] = []
+    for x in range(ncol):
+        order.extend(col_quads[x])
+        word = 0
+        for s, code in enumerate(col_quads[x]):
+            word |= (int(code) & 63) << (6 * s)
+        packed.append(word)
+    assert len(order) == 48 and len(set(order)) == 48
+    return order, packed
+
+
+def permute_qkv_balanced_quads(w_qkv_kn: torch.Tensor, ncol: int = 11, east_x: int = 6) -> torch.Tensor:
+    """Reorder QKV `[K, 6144]` (48 heads x 128 cols) to match `build_qkv_we_order(ncol, east_x)`."""
+    k, n = w_qkv_kn.shape
+    assert n == C.NQKV_T * TILE, (k, n)
+    order, _ = build_qkv_we_order(ncol=ncol, east_x=east_x)
+    heads = w_qkv_kn.reshape(k, 48, C.HEAD_DIM)
+    return heads[:, order, :].reshape(k, n).contiguous()
+
+
+def pack_we_banklocal_8bank_arena(
+    ops_spec: Sequence[Tuple[torch.Tensor, int, int, int]],
+    *,
+    ncol: int = 11,
+    east_x: int = 6,
+    west_banks: Tuple[int, ...] = (0, 1, 2, 3),
+    east_banks: Tuple[int, ...] = (4, 5, 6, 7),
+) -> torch.Tensor:
+    """Pack `(w_kn [K, N], n_groups, piece, ct)` ops into 50/50 West/East bank-local `[8, T_per_bank, 32, 32]` arena.
+
+    West cols `0..east_x-1` read ONLY `west_banks[4]`; East cols `east_x..ncol-1` read ONLY `east_banks[4]`.
+    Zero cross-half NoC traffic (~414 GB/s sustained!) and ZERO padding waste!
+    """
+    bank_chunks: List[List[torch.Tensor]] = [[] for _ in range(N_DRAM_BANKS)]
+    for w_kn, ng, piece, ct in ops_spec:
+        wt = w_tiles(w_kn.to(torch.bfloat16))  # [Kt, Nt, 32, 32]
+        kt, nt = wt.shape[0], wt.shape[1]
+        assert kt % piece == 0 and nt == ct * ng and ng % 2 == 0, (kt, nt, ng, piece, ct)
+        nq = kt // piece
+        assert nq % 4 == 0, f"nq={nq} must be a multiple of 4 for zero-waste 4-bank half packing"
+        pt = ct * piece
+        half = ng // 2
+        slots_per_group = nq // 4
+        total_slots_per_bank = half * slots_per_group
+
+        pages = (
+            wt.reshape(nq, piece, ng, ct, TILE, TILE)
+            .permute(2, 0, 1, 3, 4, 5)
+            .contiguous()
+            .reshape(ng, nq, pt, TILE, TILE)
+        )
+        region = torch.empty(N_DRAM_BANKS, total_slots_per_bank, pt, TILE, TILE, dtype=torch.bfloat16)
+        for x in range(ncol):
+            p0_x, np_x = split_we(ng, x, ncol, east_x)
+            if np_x == 0:
+                continue
+            is_west = x < east_x
+            lx = x if is_west else (x - east_x)
+            banks4 = west_banks if is_west else east_banks
+            local_p0 = p0_x if is_west else (p0_x - half)
+            col_pages = pages[p0_x : p0_x + np_x].reshape(np_x * slots_per_group, 4, pt, TILE, TILE)
+            s0 = local_p0 * slots_per_group
+            s1 = s0 + np_x * slots_per_group
+            # Page j of col x -> bank = banks4[(lx + j) & 3], slot = s0 + (j >> 2)
+            # So banks4[bi] receives k = (bi - lx) & 3!
+            for bi in range(4):
+                k = (bi - lx) & 3
+                region[banks4[bi], s0:s1] = col_pages[:, k]
+        for b in range(N_DRAM_BANKS):
+            bank_chunks[b].append(region[b].reshape(-1, TILE, TILE))
+    return torch.stack([torch.cat(bank_chunks[b], dim=0) for b in range(N_DRAM_BANKS)], dim=0)
+
+
 def make_base_constants_tensor(device):
     """Upload resident bf16 constant tiles ``[ONES, IDENT, ZERO]`` to DRAM."""
     import ttnn

@@ -14,7 +14,7 @@ from .arena import PI0ArenaBuilder, upload_shared_arenas
 from .host_model import PI0ExpertParams
 
 KERNELS = {r: os.path.join(G.KDIR, f"mk_{r}.cpp") for r in ("ncrisc", "brisc", "trisc")}
-EXPERT_DEFINES = [("MK_FID8_HIFI2", "1"), ("MK_FID", "3")]
+EXPERT_DEFINES = [("MK_FID", "0"), ("MK_FAST_EXP", "1"), ("MK_SFPLUT_GELU", "1")]
 
 
 def merge_defines(production, extra=()) -> List[Tuple[str, str]]:
@@ -68,6 +68,22 @@ def constants_tensor(device):
     )
 
 
+def ctrl_tensor(device, ngen: int, dt_bits: int):
+    """Fixed 64B DRAM control buffer: [ngen, dt_bits, ...] updated in-place on runtime num_steps changes."""
+    import ttnn
+
+    buf = torch.zeros(1, 16, dtype=torch.int32)
+    buf[0, 0] = int(ngen)
+    buf[0, 1] = int(dt_bits) if int(dt_bits) < (1 << 31) else int(dt_bits) - (1 << 32)
+    return ttnn.from_torch(
+        buf.contiguous(),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+
 class PI0ExpertMegakernel:
     """Persistent ``ttnn.generic_op`` Stage 3 program for pi0 denoising (1..16 runtime Euler steps)."""
 
@@ -101,11 +117,12 @@ class PI0ExpertMegakernel:
         self.plan = G.plan_banks(shape)
 
         if arenas is not None:
-            self.w8, self.w16, self.h0_wc, self.consts = arenas
+            self.w8, self.w16, self.h0_wc, self.consts, self.owner_side, self.ctrl = arenas
         else:
             builder = PI0ArenaBuilder(params, shape)
-            self.w8, self.w16, self.h0_wc = upload_shared_arenas(builder, device, num_steps=self.n_steps)
+            self.w8, self.w16, self.h0_wc, self.owner_side = upload_shared_arenas(builder, device, num_steps=self.n_steps)
             self.consts = constants_tensor(device)
+            self.ctrl = ctrl_tensor(device, self.ngen, self.dt_bits)
 
         self.dbg = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, shape.suffix_rows, 1024]),
@@ -188,7 +205,7 @@ class PI0ExpertMegakernel:
         c[G.C_H0_X], c[G.C_H0_Y] = self.noc(G.H0)
         c[G.C_H1_X], c[G.C_H1_Y] = self.noc(G.H1)
         c[G.C_KL_X], c[G.C_KL_Y] = self.noc(G.KL)
-        c[G.C_RX_X0 : G.C_RX_Y1 + 1] = self.rect((0, 0), (9, 7))
+        c[G.C_RX_X0 : G.C_RX_Y1 + 1] = self.rect((0, 0), (9, 3))
         c[G.C_RM_X0 : G.C_RM_Y1 + 1] = self.rect((0, 0), (7, 7))
         c[G.C_RO_X0 : G.C_RO_Y1 + 1] = self.rect((0, 4), (7, 7))
         last = sh.nu - sh.nu // sh.nch
@@ -207,6 +224,8 @@ class PI0ExpertMegakernel:
         c[G.C_H0_WC_ADDR] = self.h0_wc.buffer_address()
         c[G.C_STATE] = state_in.buffer_address()
         c[G.C_MASK_STRIDE] = int(mask.shape[-1]) // G.TILE
+        c[G.C_OWNER_SIDE] = self.owner_side.buffer_address()
+        c[G.C_CTRL] = self.ctrl.buffer_address()
         c[G.C_DBGOUT] = self.dbg.buffer_address()
         c[G.C_DT_BITS] = int(self.dt_bits if dt_bits is None else dt_bits)
         for l in range(G.N_LAYERS):
@@ -229,13 +248,13 @@ class PI0ExpertMegakernel:
 
         sh = self.shape
         ct = [sh.rt, sh.pt, sh.chunk_tiles, sh.nch, self.eps_bits]
-        for t in (kv[0][0], mask, tables[0], noise, out, self.consts, self.dbg, state_in):
+        for t in (kv[0][0], mask, tables[0], noise, out, self.consts, self.dbg, state_in, self.owner_side, self.ctrl):
             ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         return ct
 
     def io_tensors(self, kv, mask, tables, noise, state_in, out) -> List:
         return (
-            [self.w8, self.w16, self.h0_wc]
+            [self.w8, self.w16, self.h0_wc, self.owner_side, self.ctrl]
             + [t for pair in kv for t in pair]
             + [mask]
             + list(tables)

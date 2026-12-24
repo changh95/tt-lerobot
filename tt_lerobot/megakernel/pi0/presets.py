@@ -52,8 +52,8 @@ class Preset:
             num_cameras=self.cameras,
             prompt_bucket=self.prompt_len,
             action_row_bucket=self.suffix_rows,
-            mm_fidelity=3,
-            att_fidelity=3,
+            mm_fidelity=0,
+            att_fidelity=0,
         )
 
     def check(self) -> None:

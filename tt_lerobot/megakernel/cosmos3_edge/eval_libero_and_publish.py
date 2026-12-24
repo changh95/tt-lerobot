@@ -100,10 +100,10 @@ def run_all(
     try:
         print(f"[cosmos3_edge] Warmed up! info={json.dumps(model.info(), indent=2)}", flush=True)
 
-        # 1. Measure steady-state Metal trace replay latencies across prompt buckets (128, 192, 256) x N in {1, 10, 30}
+        # 1. Measure steady-state Metal trace replay latencies across prompt buckets (128, 192, 224, 256) x N in {1, 10, 30}
         preset_latencies: List[Tuple[str, float, float, float]] = []
         for n_steps in (1, 10, 30):
-            for pb in (128, 192, 256):
+            for pb in (128, 192, 224, 256):
                 med_f, p10_f, p90_f = model.benchmark_replay(
                     pb, num_steps=n_steps, sampler=demo_sampler, full_pipeline=True, n_warmup=3, n_iters=15
                 )
@@ -113,7 +113,7 @@ def run_all(
                     f"[preset] {name_f:22s}: median={med_f:6.2f} ms  p10={p10_f:6.2f} ms  p90={p90_f:6.2f} ms",
                     flush=True,
                 )
-            # Also record cached-prompt GEN_ONLY replay for default LIBERO bucket p192
+            # Also record cached-prompt (VAE + GEN) replay for default LIBERO bucket p192
             med_g, p10_g, p90_g = model.benchmark_replay(
                 192, num_steps=n_steps, sampler=demo_sampler, full_pipeline=False, n_warmup=3, n_iters=15
             )
@@ -130,6 +130,8 @@ def run_all(
         # 3. Restore demo runtime schedule & run 20-episode closed-loop LIBERO-Spatial MuJoCo demo
         model.reconfigure_runtime(num_steps=demo_num_steps, sampler=demo_sampler)
         call_counter = [0]
+        all_device_ms: List[float] = []
+        all_e2e_ms: List[float] = []
 
         def reset_ep() -> None:
             call_counter[0] = 0
@@ -143,11 +145,13 @@ def run_all(
                 seed=seed_val,
                 reuse_prompt_kv=True,
             )
+            all_device_ms.append(float(pred.device_ms))
+            all_e2e_ms.append(float(pred.total_ms))
             return pred.actions, pred.device_ms
 
         backend_stamp = (
-            f"Blackhole 2-stage persistent ttnn.generic_op megakernel "
-            f"(C3E_PREFIX + C3E_GEN_DENOISE, Metal trace/bucket, "
+            f"Blackhole 3-stage persistent ttnn.generic_op megakernel "
+            f"(C3E_VAE_ENC + C3E_PREFIX + C3E_GEN_DENOISE, Metal trace/bucket, "
             f"N={demo_num_steps} {demo_sampler.upper()}, grid={model.grid_x}x{model.grid_y}, "
             f"fid={mm_fidelity}/{att_fidelity}, digest={model.kernel_digest})"
         )
@@ -167,10 +171,19 @@ def run_all(
             fps=20,
             reset_fn=reset_ep,
         )
+        dev_arr = np.asarray(all_device_ms, dtype=np.float64)
+        e2e_arr = np.asarray(all_e2e_ms, dtype=np.float64)
+        manifest["device_ms_median"] = round(float(np.median(dev_arr)), 2)
+        manifest["device_ms_p10"] = round(float(np.percentile(dev_arr, 10)), 2)
+        manifest["device_ms_p90"] = round(float(np.percentile(dev_arr, 90)), 2)
+        manifest["e2e_ms_median"] = round(float(np.median(e2e_arr)), 2)
+        manifest["e2e_ms_p10"] = round(float(np.percentile(e2e_arr, 10)), 2)
+        manifest["e2e_ms_p90"] = round(float(np.percentile(e2e_arr, 90)), 2)
         print(
             f"[libero_spatial] DONE: {manifest['n_success']}/{manifest['n_episodes']} "
             f"({manifest['success_rate_pct']}%, CI95={manifest['wilson_ci95_pct']}) "
-            f"median={manifest['infer_ms_median']} ms (p10={manifest['infer_ms_p10']}, p90={manifest['infer_ms_p90']})",
+            f"device_ms={manifest['device_ms_median']} ms (p10={manifest['device_ms_p10']}, p90={manifest['device_ms_p90']}) "
+            f"e2e_ms={manifest['e2e_ms_median']} ms (p10={manifest['e2e_ms_p10']}, p90={manifest['e2e_ms_p90']})",
             flush=True,
         )
 
@@ -188,22 +201,22 @@ def run_all(
             paper_arxiv="2501.03575",
             stages_summary=[
                 (
+                    "Stage 0 (`C3E_VAE_ENC`)",
+                    "On-device Blackhole Wan2.2 2D VAE Encoder (`192x320 -> 10x20x48`) with Row-Aligned TILE_LAYOUT + Associative FPU Shift + 8-bank bfp8 multicast + fused `quant_conv`/standardize + direct in-place 2x2 patchify into `x_vid[0..49]` (~4.1 ms vs ~120 ms Host CPU).",
+                ),
+                (
                     "Stage 1 (`C3E_PREFIX`)",
-                    "On-device Token Embedding (`131072 x 2048`) + 28L Nemotron-3 Dense VL Understanding Pathway (`H=2048`, `I=9216`, `H_Q=16`, `H_KV=8`, `HD=128`, Pre-Norm RMSNorm, bfp8 8-bank striped QKV/O/UP/DOWN, fused `ReLU^2` MLP, fused fp32 residual add, dual unnormalized `K_und` + `k_norm_und_for_gen` 3D interleaved M-RoPE, single-chunk GQA 2:1 causal FlashAttn) -> 28 consolidated `(K_und_for_gen, V_und)` caches.",
+                    "On-device Token Embedding (`131072 x 2048`) + 28L Nemotron-3 Dense VL Understanding Pathway (`H=2048`, `I=9216`, `H_Q=16`, `H_KV=8`, `HD=128`, 50/50 West/East bank-local 8-bank bfp8 QKV/O/UP/DOWN, 100% L1-resident activations, fused RMSNorm, fused `ReLU^2` MLP, dual `K_und` + `k_norm_und_for_gen` 3D M-RoPE, 1-pass `rt=2` `ROW_MOP` causal FlashAttn) -> 28 consolidated bfp8 `(K_und_for_gen, V_und)` caches.",
                 ),
                 (
                     "Stage 2 (`C3E_GEN_DENOISE`)",
-                    "Persistent multi-step Flow-Matching Generation Denoising Loop (`vae2llm` + domain-5 `action2llm` + modality & masked sinusoidal timestep embed + 28L Nemotron-3 Dense VL Generation Pathway over tile-aligned `GT=9` (`256` video + `32` action rows) across 99 compute cores + QK-Norm 3D M-RoPE + Joint Bidirectional GQA 2:1 FlashAttn over `[PT | 9]` + `llm2vae`/`llm2action` + exact on-device fp32 `UniPC` / `Euler` ODE step driven by runtime `CTRL_SCHED` with zero recompile & zero trace recapture).",
-                ),
-                (
-                    "Condition Encoder & LIBERO Postprocessor",
-                    "Frozen Wan2.2 VAE Encoder (`192x320 -> 48x1x10x20` condition latent) + exact LeRobot quantile unnormalization (`10D [dpos(3), rot6d(6), gripper]`) + SO(3) SVD `rot6d -> axis-angle` conversion to 7-DoF LIBERO actions (`chunk_size=16`, `n_action_steps=16`).",
+                    "Persistent multi-step Flow-Matching Generation Denoising Loop (`vae2llm` + domain-5 `action2llm` + modality & masked timestep embed + 28L Nemotron-3 Dense VL Generation Pathway over `GT=9` on 99 compute cores, 50/50 West/East bank-local 8-bank feeder, 100% L1-resident activations, sharded 28L bfp8 prefix KV cache in L1, 1-pass `rt=2` `ROW_MOP` Joint Bidirectional FlashAttn over `[PT | 9]`, `llm2vae`/`llm2action`, exact fp32 `UniPC`/`Euler` ODE step driven by runtime `CTRL_SCHED`).",
                 ),
             ],
             compiled_params=[
                 ("worker_grid", "TT_MK_DISPATCH / PI05_DISPATCH", "`11x10` (tensix scalable) or `12x10` (eth)", "11x10"),
                 ("num_cameras", "num_cameras", "2 (third-person + wrist side-by-side canvas)", "2"),
-                ("prompt_bucket", "prompt_buckets (understanding token budget)", "{128, 192, 256}", "(128, 192, 256)"),
+                ("prompt_bucket", "prompt_buckets (understanding token budget)", "{128, 192, 224, 256}", "(128, 192, 224, 256)"),
                 ("gen_row_bucket", "GEN_ROWS_PAD (tile-aligned 256 vid + 32 act)", "288 (GT=9)", "288"),
                 ("mm_fidelity", "C3E_MM_FID", "HiFi2 (2) / HiFi3 (3)", str(mm_fidelity)),
                 ("att_fidelity", "C3E_ATT_FID", "HiFi2 (2) / HiFi3 (3)", str(att_fidelity)),
@@ -213,7 +226,7 @@ def run_all(
                 ("sampler", "sampler (CTRL_SCHED coeffs, zero recapture)", "`unipc`, `euler`", demo_sampler),
                 ("sampling_shift", "sampling_shift (flow sigma shift)", "> 0.0", "5.0"),
                 ("dt", "dt (optional custom Euler step size)", "< 0.0", "auto"),
-                ("prompt_bucket", "prompt_bucket (per-request trace select)", "{128, 192, 256}", "auto"),
+                ("prompt_bucket", "prompt_bucket (per-request trace select)", "{128, 192, 224, 256}", "auto"),
                 ("images", "images ([agentview_rgb, wrist_rgb])", "2x RGB frames", "required"),
                 ("prompt", "prompt (JSON-formatted Cosmos3 task caption)", "natural language", "required"),
                 ("seed", "seed (fixed-address fp32 video + action noise)", "int", "0"),
@@ -226,6 +239,7 @@ def run_all(
                 (pkg_dir / "__init__.py", "tt_lerobot/megakernel/cosmos3_edge/__init__.py"),
                 (pkg_dir / "config.py", "tt_lerobot/megakernel/cosmos3_edge/config.py"),
                 (pkg_dir / "weights.py", "tt_lerobot/megakernel/cosmos3_edge/weights.py"),
+                (pkg_dir / "vae_program.py", "tt_lerobot/megakernel/cosmos3_edge/vae_program.py"),
                 (pkg_dir / "prefix_program.py", "tt_lerobot/megakernel/cosmos3_edge/prefix_program.py"),
                 (pkg_dir / "gen_program.py", "tt_lerobot/megakernel/cosmos3_edge/gen_program.py"),
                 (pkg_dir / "model.py", "tt_lerobot/megakernel/cosmos3_edge/model.py"),

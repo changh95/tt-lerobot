@@ -11,8 +11,8 @@
 namespace dlx {
 
 constexpr uint32_t SLOTS = get_compile_time_arg_val(CT_SLOTS);
-constexpr uint32_t T16 = 2048, T32 = 4096;
-constexpr uint32_t PAGE_BYTES = PAGE_TILES * T16;
+constexpr uint32_t T8 = 1088, T16 = 2048, T32 = 4096;
+constexpr uint32_t PAGE_BYTES = PAGE_TILES * T8;
 
 FORCE_INLINE uint32_t rt(uint32_t i) { return get_arg_val<uint32_t>(i); }
 FORCE_INLINE uint32_t ca(uint32_t i) { return get_common_arg_val<uint32_t>(i); }
@@ -20,6 +20,13 @@ FORCE_INLINE uint32_t ca(uint32_t i) { return get_common_arg_val<uint32_t>(i); }
 FORCE_INLINE uint32_t cb_base(uint32_t cb) {
     const auto& iface = get_local_cb_interface(cb);
     return (iface.fifo_limit - iface.fifo_size) << cb_addr_shift;
+}
+FORCE_INLINE uint32_t cb_free_pages(uint32_t cb) {
+    invalidate_l1_cache();
+    asm volatile("" ::: "memory");
+    const uint16_t received = (uint16_t)get_cb_tiles_received_ptr(cb)[0];
+    const uint16_t acked = (uint16_t)reg_read((uintptr_t)get_cb_tiles_acked_ptr(cb));
+    return (uint16_t)(get_local_cb_interface(cb).fifo_num_pages - (uint16_t)(received - acked));
 }
 FORCE_INLINE uint32_t sync_addr(uint32_t w) { return cb_base(CB_SYNC) + w * SYNC_STRIDE; }
 FORCE_INLINE volatile tt_l1_ptr uint32_t* sync_ptr(uint32_t w) {

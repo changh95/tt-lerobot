@@ -1,14 +1,23 @@
-"""Stage 3 (``EVO_EXPERT``) host driver: State MLP + 8L Cross-Attn K/V + N-step Flow-Matching DiT."""
+"""Stage 3 (``EVO_EXPERT``) host driver: State MLP + 8L Cross-Attn K/V + N-step Flow-Matching DiT.
+
+Step 2B Roofline Architecture (inspired by ``pi05-base-p150``):
+  - ZERO global barriers & ZERO CB_OPD handoffs inside the entire N-step denoising loop!
+  - Continuous depth-8 ``trid`` per-core bank-striped weight streaming on NCRISC (NoC 0), greedy-balanced
+    across all 8 Blackhole DRAM banks (<0.5% bank skew, 100% sequential DRAM bursts)!
+  - 100% L1-to-L1 activation exchanges on BRISC (NoC 1): L1-resident 8L bfp8 K/V caches (CB_KVC),
+    L1-resident fp32 residual X_E (CB_XRES on 14 owners), ping-pong INBUF_0/INBUF_1, L1-resident X_T!
+  - Parallel 14-core L1 LayerNorm, 32-core K_Q & K_MLP1, 56-core K_O & K_FF1, 98-core K_FF2 & K_POOL!
+"""
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
 from tt_lerobot.megakernel.common import (
+    N_DRAM_BANKS,
     PersistentBufferRegistry,
     TILE,
     f32_bits,
@@ -32,15 +41,231 @@ CB_IN0, CB_W, CB_S16, CB_S32, CB_PART = 0, 1, 2, 3, 4
 CB_O16, CB_O32, CB_X32, CB_SCR, CB_R = 5, 6, 7, 8, 9
 CB_Q, CB_KV, CB_MSK, CB_SS, CB_M, CB_PL, CB_OP, CB_PM, CB_D = 10, 11, 12, 13, 14, 15, 16, 17, 18
 CB_CONST, CB_SYNC, CB_OPD, CB_ARENA, CB_INBUF, CB_O8 = 19, 20, 21, 22, 23, 24
+CB_STATS, CB_XRES, CB_XTS, CB_QBUF, CB_CTX_MSK, CB_POOL_IN0, CB_KVC = 25, 26, 27, 28, 29, 30, 31
+CB_BFF1, CB_XPM, CB_NOISE_L1 = 32, 33, 34
 OPD_BYTES = 256
-SYNC_BYTES = 64 * 16
+SYNC_BYTES = 112 * 16
 T8, T16, T32 = 1088, 2048, 4096
-# Worst op is K_PREKV (~316 KB); 352 KB + 128 KB (CB_INBUF) = 480 KB << 1.37 MB (>850 KB L1 free!)
-ARENA_BYTES = 360_448
+# Fixed non-overlapping step arena (373 KB with 42-page CB_W + 8-pair CB_BFF1!); CB_R (28 KB bf16) for 4-core K_LN!
+ARENA_BYTES = 376_832
+W8_PAGE_TILES = 4
 
 
 def _pair_col(p: int, t: int) -> int:
     return 2 * p + t
+
+
+def _core_to_kg_p(x: int, y: int) -> Tuple[bool, int, int]:
+    """Exact match to ``ee::core_to_kg_p`` in ``ee_defs.hpp``."""
+    if x < 7:
+        return True, y >> 1, (y & 1) * 7 + x
+    if x < 11 and y < 4:
+        pp = y * 4 + (x - 7)
+        if pp < 14:
+            return True, 5, pp
+    if x < 11 and 4 <= y < 8:
+        pp = (y - 4) * 4 + (x - 7)
+        if pp < 14:
+            return True, 6, pp
+    return False, 7, 0
+
+
+def _pack_per_core_step_streams(
+    weights: Evo1FoldedWeights, ncol: int
+) -> Tuple[torch.Tensor, torch.Tensor, Dict[Tuple[int, int], Tuple[int, int, int, int, int]]]:
+    """Build greedy 8-bank balanced contiguous per-core ``w8`` (4-tile pages) & ``b16`` (1-tile pages) streams.
+
+    Returns ``(w8_arena [8, T8, 32, 32], b16_arena [8, T16, 32, 32], core_meta[(x,y)] = (bank, w8_off, w8_pages, b16_off, b16_pages))``.
+    """
+    wt_a1 = w_tiles(weights.w_act1)  # [1, 28, 32, 32]
+    wt_a2 = w_tiles(weights.w_act2)  # [28, 28, 32, 32]
+    wt_a3 = w_tiles(weights.w_act3)  # [28, 28, 32, 32]
+    wt_pool = w_tiles(weights.w_pool).reshape(C.CHUNK_SIZE, C.E_D, C.E_D, TILE, TILE)
+    wt_m1 = w_tiles(weights.w_mlp1)  # [28, 32, 32, 32]
+    wt_m2 = [w_tiles(weights.w_mlp2_steps[h])[:, 0] for h in range(C.CHUNK_SIZE)]
+
+    layer_wt = []
+    for lay in weights.expert_layers:
+        layer_wt.append(
+            (
+                w_tiles(lay.w_q),           # [28, 32]
+                w_tiles(lay.w_o),           # [32, 28]
+                w_tiles(lay.w_ff1_folded),  # [28, 112]
+                w_tiles(lay.w_ff2),         # [112, 28]
+                row_bcast_tiles(lay.b_q),   # [32]
+                row_bcast_tiles(lay.b_o),   # [28]
+                row_bcast_tiles(lay.b_ff2), # [28]
+            )
+        )
+
+    b_a1 = row_bcast_tiles(weights.b_act1)
+    act_pos = w_tiles(weights.act_pos_enc)  # [2, 28, 32, 32]
+    b_a2 = row_bcast_tiles(weights.b_act2)
+    b_a3 = row_bcast_tiles(weights.b_act3)
+    b_pool = row_bcast_tiles(weights.b_pool)
+    b_m1 = row_bcast_tiles(weights.b_mlp1)
+    b_m2 = torch.stack([row_bcast_tiles(weights.b_mlp2_steps[h])[0] for h in range(C.CHUNK_SIZE)], dim=0)
+
+    def interleave_pair(wt: torch.Tensor, k0: int, k1: int, p: int) -> torch.Tensor:
+        kt = k1 - k0
+        out = torch.empty(2 * kt, TILE, TILE, dtype=torch.float32)
+        out[0::2] = wt[k0:k1, 2 * p]
+        out[1::2] = wt[k0:k1, 2 * p + 1]
+        return out
+
+    zero3 = torch.zeros(3, TILE, TILE, dtype=torch.float32)
+
+    per_core_w8: Dict[Tuple[int, int], torch.Tensor] = {}
+    per_core_b16: Dict[Tuple[int, int], torch.Tensor] = {}
+
+    for y in range(10):
+        for x in range(ncol):
+            lin = y * ncol + x
+            in_kg, kg, p = _core_to_kg_p(x, y)
+            w_parts: List[torch.Tensor] = []
+            b_parts: List[torch.Tensor] = []
+
+            # 1. K_ACT1 (kg < 2)
+            if in_kg and kg < 2:
+                n = kg * 14 + p
+                w_parts.append(torch.cat([wt_a1[0:1, n], zero3], dim=0))  # 4 tiles = 1 page
+                b_parts.append(torch.stack([b_a1[n], act_pos[0, n], act_pos[1, n]], dim=0))  # 3 tiles
+
+            # 2. K_ACT2 (kg < 2)
+            if in_kg and kg < 2:
+                n = kg * 14 + p
+                w_parts.append(wt_a2[:, n])  # 28 tiles = 7 pages
+                b_parts.append(b_a2[n : n + 1])  # 1 tile
+
+            # 3. K_ACT3 (kg < 2)
+            if in_kg and kg < 2:
+                w_parts.append(interleave_pair(wt_a3, kg * 14, (kg + 1) * 14, p))  # 28 tiles = 7 pages
+                if kg == 0:
+                    b_parts.append(b_a3[2 * p : 2 * p + 2])  # 2 tiles
+
+            # 4. 8 DiT layers
+            for l in range(C.E_L):
+                wq, wo, wf1, wf2, bq, bo, bf2 = layer_wt[l]
+                if lin < C.E_NATT:
+                    w_parts.append(wq[:, lin])  # 28 tiles = 7 pages
+                    b_parts.append(bq[lin : lin + 1])  # 1 tile
+                if in_kg and kg < 4:
+                    w_parts.append(interleave_pair(wo, kg * 8, (kg + 1) * 8, p))  # 16 tiles = 4 pages
+                    if kg == 0:
+                        b_parts.append(bo[2 * p : 2 * p + 2])  # 2 tiles
+                if in_kg and p < 8:
+                    p_ff1 = kg * 8 + p
+                    w_parts.append(interleave_pair(wf1, 0, C.E_D, p_ff1))  # 56 tiles = 14 pages
+                if in_kg:
+                    w_parts.append(interleave_pair(wf2, kg * 16, (kg + 1) * 16, p))  # 32 tiles = 8 pages
+                    if kg == 0:
+                        b_parts.append(bf2[2 * p : 2 * p + 2])  # 2 tiles
+
+            # 5. K_POOL (all 98 in_kg cores)
+            if in_kg:
+                h0 = 0 if kg == 0 else (8 + (kg - 1) * 7)
+                nh = 8 if kg == 0 else 7
+                if kg == 0:
+                    b_parts.append(b_pool[2 * p : 2 * p + 2])  # 2 tiles
+                for dh in range(nh):
+                    h = h0 + dh
+                    for ch in range(2):
+                        w_parts.append(interleave_pair(wt_pool[h], ch * 14, (ch + 1) * 14, p))  # 28 tiles = 7 pages
+
+            # 6. K_MLP1 (lin < 32)
+            if lin < C.E_MLP_H:
+                w_parts.append(wt_m1[:, lin])  # 28 tiles = 7 pages
+                b_parts.append(b_m1[lin : lin + 1])  # 1 tile
+
+            # 7. K_MLP2 (lin < 50)
+            if lin < C.CHUNK_SIZE:
+                w_parts.append(wt_m2[lin])  # 32 tiles = 8 pages
+                b_parts.append(b_m2[lin : lin + 1])  # 1 tile
+
+            if w_parts:
+                w_cat = torch.cat(w_parts, dim=0)
+                assert w_cat.shape[0] % W8_PAGE_TILES == 0, w_cat.shape
+                per_core_w8[(x, y)] = w_cat
+            else:
+                per_core_w8[(x, y)] = torch.empty(0, TILE, TILE, dtype=torch.float32)
+
+            if b_parts:
+                per_core_b16[(x, y)] = torch.cat(b_parts, dim=0)
+            else:
+                per_core_b16[(x, y)] = torch.empty(0, TILE, TILE, dtype=torch.float32)
+
+    # Multi-phase balanced 8-bank assignment: exact 1.000x balance on Q, O, FF1, MLP1 & optimal POOL/FF2/total!
+    core_phase: Dict[Tuple[int, int], Tuple[int, int, int, int, int]] = {}
+    for y in range(10):
+        for x in range(ncol):
+            lin = y * ncol + x
+            in_kg, kg, p = _core_to_kg_p(x, y)
+            c_ff1 = 8 * 56 if (in_kg and p < 8) else 0
+            c_q = 8 * 28 if lin < C.E_NATT else 0
+            c_o = 8 * 16 if (in_kg and kg < 4) else 0
+            c_pool = ((8 if kg == 0 else 7) * 2 * 28) if in_kg else 0
+            c_ff2 = 8 * 32 if in_kg else 0
+            core_phase[(x, y)] = (c_ff1, c_q, c_o, c_pool, c_ff2)
+
+    coords = sorted(
+        per_core_w8.keys(),
+        key=lambda xy: (
+            -(1 if core_phase[xy][0] else 0),
+            -(1 if core_phase[xy][1] else 0),
+            -(1 if core_phase[xy][2] else 0),
+            -per_core_w8[xy].shape[0],
+        ),
+    )
+    bank_w8_tiles = [0] * N_DRAM_BANKS
+    bank_b16_tiles = [0] * N_DRAM_BANKS
+    bank_ph = [[0, 0, 0, 0, 0] for _ in range(N_DRAM_BANKS)]
+    bank_w8_list: List[List[torch.Tensor]] = [[] for _ in range(N_DRAM_BANKS)]
+    bank_b16_list: List[List[torch.Tensor]] = [[] for _ in range(N_DRAM_BANKS)]
+    core_meta: Dict[Tuple[int, int], Tuple[int, int, int, int, int]] = {}
+
+    for xy in coords:
+        w = per_core_w8[xy]
+        b16 = per_core_b16[xy]
+        ph = core_phase[xy]
+        if w.shape[0] == 0:
+            b = 0
+        else:
+            def _bank_score(bi: int) -> float:
+                s = 10.0 * (bank_w8_tiles[bi] + w.shape[0])
+                if ph[0]: s += 1000.0 * (bank_ph[bi][0] + ph[0])
+                if ph[1]: s += 800.0 * (bank_ph[bi][1] + ph[1])
+                if ph[2]: s += 600.0 * (bank_ph[bi][2] + ph[2])
+                if ph[3]: s += 50.0 * (bank_ph[bi][3] + ph[3])
+                if ph[4]: s += 50.0 * (bank_ph[bi][4] + ph[4])
+                return s
+            b = min(range(N_DRAM_BANKS), key=_bank_score)
+        w_off_bytes = bank_w8_tiles[b] * T8
+        w_pages = w.shape[0] // W8_PAGE_TILES
+        b_off_bytes = bank_b16_tiles[b] * T16
+        b_pages = b16.shape[0]
+        if w.shape[0] > 0:
+            bank_w8_list[b].append(w)
+            bank_w8_tiles[b] += w.shape[0]
+            for j in range(5):
+                bank_ph[b][j] += ph[j]
+        if b16.shape[0] > 0:
+            bank_b16_list[b].append(b16)
+            bank_b16_tiles[b] += b16.shape[0]
+        core_meta[xy] = (b, w_off_bytes, w_pages, b_off_bytes, b_pages)
+
+    max_w8 = max(max(bank_w8_tiles), 1)
+    max_b16 = max(max(bank_b16_tiles), 1)
+    w8_arena = torch.zeros(N_DRAM_BANKS, max_w8, TILE, TILE, dtype=torch.float32)
+    b16_arena = torch.zeros(N_DRAM_BANKS, max_b16, TILE, TILE, dtype=torch.float32)
+    for b in range(N_DRAM_BANKS):
+        if bank_w8_list[b]:
+            cat = torch.cat(bank_w8_list[b], dim=0)
+            w8_arena[b, : cat.shape[0]] = cat
+        if bank_b16_list[b]:
+            cat = torch.cat(bank_b16_list[b], dim=0)
+            b16_arena[b, : cat.shape[0]] = cat
+
+    return w8_arena, b16_arena, core_meta
 
 
 class EvoExpertWeightsOnDevice:
@@ -53,12 +278,14 @@ class EvoExpertWeightsOnDevice:
         max_pkt: int,
         registry: PersistentBufferRegistry,
         consts: Optional[Any] = None,
+        ncol: int = 11,
     ) -> None:
         import ttnn
 
         self.device = device
         self.weights = weights
         self.max_pkt = int(max_pkt)
+        self.ncol = int(ncol)
         dram = ttnn.DRAM_MEMORY_CONFIG
 
         def up_bf16(name: str, t: torch.Tensor):
@@ -79,6 +306,7 @@ class EvoExpertWeightsOnDevice:
                 ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dtype, ttnn.TILE_LAYOUT, device, dram),
             )
 
+        # ONCE weights (STATE1, STATE2, 8L PREKV)
         wt_st1 = w_tiles(weights.w_st1)
         self.wst1 = registry.register(
             "ee/wst1",
@@ -93,127 +321,25 @@ class EvoExpertWeightsOnDevice:
                 device, pack_direct_regions([[wt_st2[:, n] for n in range(C.E_D)]]), dtype=ttnn.bfloat8_b
             ),
         )
-        wt_a1 = w_tiles(weights.w_act1)
-        self.wact1 = registry.register(
-            "ee/wact1",
-            upload_bank_striped_arena(
-                device, pack_direct_regions([[wt_a1[0:1, n] for n in range(C.E_D)]]), dtype=ttnn.bfloat8_b
-            ),
-        )
-        wt_a2 = w_tiles(weights.w_act2)
-        self.wact2 = registry.register(
-            "ee/wact2",
-            upload_bank_striped_arena(
-                device, pack_direct_regions([[wt_a2[:, n] for n in range(C.E_D)]]), dtype=ttnn.bfloat8_b
-            ),
-        )
-        wt_a3 = w_tiles(weights.w_act3)
-        self.wact3 = registry.register(
-            "ee/wact3",
-            upload_bank_striped_arena(
-                device, pack_direct_regions([[wt_a3[:, n] for n in range(C.E_D)]]), dtype=ttnn.bfloat8_b
-            ),
-        )
-
-        # seq_pool_proj (norm_out already folded!): 1400 direct items ((h*2 + ch)*14 + p), 28 tiles/item
-        wt_pool = w_tiles(weights.w_pool).reshape(C.CHUNK_SIZE, C.E_D, C.E_D, TILE, TILE)
-        pool_items: List[torch.Tensor] = []
-        for h in range(C.CHUNK_SIZE):
-            for ch in range(2):
-                k0 = ch * 14
-                k1 = k0 + 14
-                for p in range(C.E_D // 2):
-                    item = torch.empty(28, TILE, TILE, dtype=torch.float32)
-                    item[0::2] = wt_pool[h, k0:k1, 2 * p]
-                    item[1::2] = wt_pool[h, k0:k1, 2 * p + 1]
-                    pool_items.append(item)
-        self.wpool = registry.register(
-            "ee/wpool",
-            upload_bank_striped_arena(device, pack_direct_regions([pool_items]), dtype=ttnn.bfloat8_b),
-        )
-
-        wt_m1 = w_tiles(weights.w_mlp1)
-        m1_items = []
-        for p in range(C.E_MLP_H // 2):
-            item = torch.empty(2 * C.E_D, TILE, TILE, dtype=torch.float32)
-            item[0::2] = wt_m1[:, 2 * p]
-            item[1::2] = wt_m1[:, 2 * p + 1]
-            m1_items.append(item)
-        self.wmlp1 = registry.register(
-            "ee/wmlp1",
-            upload_bank_striped_arena(device, pack_direct_regions([m1_items]), dtype=ttnn.bfloat8_b),
-        )
-
-        m2_items = [w_tiles(weights.w_mlp2_steps[h])[:, 0] for h in range(C.CHUNK_SIZE)]
-        self.wmlp2 = registry.register(
-            "ee/wmlp2",
-            upload_bank_striped_arena(device, pack_direct_regions([m2_items]), dtype=ttnn.bfloat8_b),
-        )
-
-        # 8 DiT layers: PREKV pair-striped arena + per-step direct arena (Q, O, FF1_folded, FF2) + EVEC biases
         self.wkv = []
-        self.we = []
-        evec_tiles = []
+        bkv_tiles = []
         for l, lay in enumerate(weights.expert_layers):
             akv = pack_pair_striped_arena([(lay.w_kv, C.E_NATT, 7, _pair_col)])
             self.wkv.append(registry.register(f"ee/wkv_{l}", upload_bank_striped_arena(device, akv, dtype=ttnn.bfloat8_b)))
+            bkv_tiles.append(row_bcast_tiles(lay.b_kv))
 
-            wt_q = w_tiles(lay.w_q)
-            q_items = []
-            for p in range(C.E_NATT // 2):
-                item = torch.empty(2 * C.E_D, TILE, TILE, dtype=torch.float32)
-                item[0::2] = wt_q[:, 2 * p]
-                item[1::2] = wt_q[:, 2 * p + 1]
-                q_items.append(item)
-
-            wt_o = w_tiles(lay.w_o)
-            o_items = [wt_o[:, n] for n in range(C.E_D)]
-
-            wt_f1 = w_tiles(lay.w_ff1_folded)
-            f1_items = []
-            for p in range(C.E_FF // 2):
-                item = torch.empty(2 * C.E_D, TILE, TILE, dtype=torch.float32)
-                item[0::2] = wt_f1[:, 2 * p]
-                item[1::2] = wt_f1[:, 2 * p + 1]
-                f1_items.append(item)
-
-            wt_f2 = w_tiles(lay.w_ff2)
-            f2_items = []
-            for kg in range(4):
-                k0 = kg * 28
-                k1 = k0 + 28
-                for p in range(C.E_D // 2):
-                    item = torch.empty(56, TILE, TILE, dtype=torch.float32)
-                    item[0::2] = wt_f2[k0:k1, 2 * p]
-                    item[1::2] = wt_f2[k0:k1, 2 * p + 1]
-                    f2_items.append(item)
-
-            arena = pack_direct_regions([q_items, o_items, f1_items, f2_items])
-            self.we.append(registry.register(f"ee/we_{l}", upload_bank_striped_arena(device, arena, dtype=ttnn.bfloat8_b)))
-
-            evec_tiles.append(
-                torch.cat(
-                    [
-                        row_bcast_tiles(lay.b_kv),
-                        row_bcast_tiles(lay.b_q),
-                        row_bcast_tiles(lay.b_o),
-                        row_bcast_tiles(lay.b_ff2),
-                    ],
-                    dim=0,
-                )
-            )
-
-        self.evec = up_bf16("ee/evec", torch.cat(evec_tiles, dim=0).reshape(-1, TILE))
-        self.act_pos = up_bf16("ee/act_pos", weights.act_pos_enc)
+        self.bkv = up_bf16("ee/bkv", torch.cat(bkv_tiles, dim=0).reshape(-1, TILE))
         self.bst1 = up_bf16("ee/bst1", row_bcast_tiles(weights.b_st1).reshape(-1, TILE))
         self.bst2 = up_bf16("ee/bst2", row_bcast_tiles(weights.b_st2).reshape(-1, TILE))
-        self.bact1 = up_bf16("ee/bact1", row_bcast_tiles(weights.b_act1).reshape(-1, TILE))
-        self.bact2 = up_bf16("ee/bact2", row_bcast_tiles(weights.b_act2).reshape(-1, TILE))
-        self.bact3 = up_bf16("ee/bact3", row_bcast_tiles(weights.b_act3).reshape(-1, TILE))
-        self.bpool = up_bf16("ee/bpool", row_bcast_tiles(weights.b_pool).reshape(-1, TILE))
-        self.bmlp1 = up_bf16("ee/bmlp1", row_bcast_tiles(weights.b_mlp1).reshape(-1, TILE))
-        bmlp2_tiles = torch.stack([row_bcast_tiles(weights.b_mlp2_steps[h])[0] for h in range(C.CHUNK_SIZE)], dim=0)
-        self.bmlp2 = up_bf16("ee/bmlp2", bmlp2_tiles.reshape(-1, TILE))
+
+        # STEP continuous per-core bank-striped streams (greedy 8-bank balanced!)
+        w8_arena, b16_arena, self.core_meta = _pack_per_core_step_streams(weights, self.ncol)
+        self.w8_stream = registry.register(
+            "ee/w8_stream", upload_bank_striped_arena(device, w8_arena, dtype=ttnn.bfloat8_b)
+        )
+        self.b16_stream = registry.register(
+            "ee/b16_stream", upload_bank_striped_arena(device, b16_arena, dtype=ttnn.bfloat16)
+        )
 
         # Fixed-address runtime control buffer (64 B) & per-step folded FF1 biases [32 * 8 * 112 * 32, 32]
         self.ctrl = registry.register(
@@ -238,18 +364,12 @@ class EvoExpertWeightsOnDevice:
         )
         self.consts = consts if consts is not None else registry.register("ee/consts", make_constants_tensor(device))
 
-        self.xt = scratch("ee/xt", [2 * TILE, TILE], ttnn.float32)
-        self.xt16 = scratch("ee/xt16", [2 * TILE, TILE], ttnn.bfloat16)
-        self.x_e = scratch("ee/x_e", [2 * TILE, C.E_HIDDEN], ttnn.float32)
-        self.xn_e = scratch("ee/xn_e", [2 * TILE, C.E_HIDDEN], ttnn.bfloat16)
-        self.ctx_e = scratch("ee/ctx_e", [2 * TILE, C.E_NATT * TILE], ttnn.bfloat16)
-        self.h_e = scratch("ee/h_e", [4 * 2 * TILE, C.E_HIDDEN], ttnn.bfloat16)
-        self.q_e = scratch("ee/q_e", [C.E_HEADS * 2 * TILE, C.E_HD_PAD], ttnn.bfloat16)
+        # Minimal DRAM scratch (ONLY used in ONCE for STATE1->STATE2 and PREKV->K_LOAD_KVC!)
+        self.ctx_e = scratch("ee/ctx_e", [TILE, C.E_MLP_H * TILE], ttnn.bfloat16)
         kv_rows = self.max_pkt * TILE
         self.kc = [scratch(f"ee/kc_{l}", [kv_rows, C.E_NATT * TILE], ttnn.bfloat8_b) for l in range(C.E_L)]
         self.vc = [scratch(f"ee/vc_{l}", [kv_rows, C.E_NATT * TILE], ttnn.bfloat8_b) for l in range(C.E_L)]
 
-        # Host cache of packed per-step FF1 biases by num_steps -> instant switching!
         self._bff1_cache: Dict[int, torch.Tensor] = {}
         self._cur_num_steps = -1
         self._cur_dt = 0.0
@@ -262,8 +382,7 @@ class EvoExpertWeightsOnDevice:
         te = C.build_step_time_embeddings(num_steps, self.weights.time_pe)[:num_steps]  # [N, 896]
         full = torch.zeros(C.MAX_NUM_STEPS, C.E_L, C.E_FF, TILE, TILE, dtype=torch.bfloat16)
         for l, lay in enumerate(self.weights.expert_layers):
-            # [N, 3584] = b_ff1_base + te @ w_ff1_raw
-            b_all = (lay.b_ff1_base[None, :] + te @ lay.w_ff1_raw).to(torch.bfloat16)  # [N, 3584]
+            b_all = (lay.b_ff1_base[None, :] + te @ lay.w_ff1_raw).to(torch.bfloat16)
             full[:num_steps, l] = b_all.reshape(num_steps, C.E_FF, 1, TILE).expand(-1, -1, TILE, -1)
         out = full.reshape(-1, TILE).contiguous()
         self._bff1_cache[num_steps] = out
@@ -310,6 +429,7 @@ class EvoExpertProgram:
         self.shared = shared
         self.preset = preset
         self.ncol = preset.grid_x
+        assert self.ncol == shared.ncol, f"grid_x={self.ncol} != shared.ncol={shared.ncol}"
         self.pt = preset.pt
         self.pkt = preset.pkt
         self.pk_rpb = (self.pkt + 7) // 8
@@ -330,6 +450,7 @@ class EvoExpertProgram:
         wf = self._noc[(x, 8)]
         hub = self._noc[(self.ncol - 1, 9)]
         g = self._rect((0, 0), (self.ncol - 1, 9))
+        bank, w8_off, w8_pages, b16_off, b16_pages = self.shared.core_meta[(x, y)]
         return [
             x,
             y,
@@ -346,6 +467,11 @@ class EvoExpertProgram:
             g[2],
             g[3],
             *[self._noc[(x, yy)][1] for yy in range(10)],
+            bank,
+            w8_off,
+            w8_pages,
+            b16_off,
+            b16_pages,
         ]
 
     def _common_args(self, fused_out, state_in, ctx_mask, noise, out) -> List[int]:
@@ -358,35 +484,17 @@ class EvoExpertProgram:
             addr(ctx_mask),
             addr(noise),
             addr(out),
-            addr(sh.xt),
-            addr(sh.xt16),
-            addr(sh.x_e),
-            addr(sh.xn_e),
             addr(sh.ctx_e),
-            addr(sh.h_e),
-            addr(sh.q_e),
             addr(sh.bff1_step),
-            addr(sh.act_pos),
             addr(sh.bst1),
             addr(sh.bst2),
-            addr(sh.bact1),
-            addr(sh.bact2),
-            addr(sh.bact3),
-            addr(sh.evec),
-            addr(sh.bpool),
-            addr(sh.bmlp1),
-            addr(sh.bmlp2),
+            addr(sh.bkv),
             addr(sh.consts),
             addr(sh.wst1),
             addr(sh.wst2),
-            addr(sh.wact1),
-            addr(sh.wact2),
-            addr(sh.wact3),
-            addr(sh.wpool),
-            addr(sh.wmlp1),
-            addr(sh.wmlp2),
+            addr(sh.w8_stream),
+            addr(sh.b16_stream),
             *[addr(t) for t in sh.wkv],
-            *[addr(t) for t in sh.we],
             *[addr(t) for t in sh.kc],
             *[addr(t) for t in sh.vc],
             *[self._noc[(x, 0)][0] for x in range(self.ncol)],
@@ -413,12 +521,20 @@ class EvoExpertProgram:
             cbd(T8, CB_KV, bfp8, T8),
             cbd(T8, CB_O8, bfp8, T8),
         ]
-        for idx in (CB_IN0, CB_S16, CB_O16, CB_Q, CB_MSK, CB_SS, CB_M, CB_OP, CB_PM):
+        for idx in (CB_IN0, CB_S16, CB_O16, CB_Q, CB_MSK, CB_SS, CB_M, CB_OP, CB_PM, CB_BFF1, CB_XPM):
             cbs.append(cbd(T16, idx, bf16, T16))
-        for idx in (CB_S32, CB_PART, CB_O32, CB_X32, CB_SCR, CB_R, CB_PL, CB_D):
+        for idx in (CB_S32, CB_PART, CB_O32, CB_X32, CB_SCR, CB_PL, CB_D, CB_STATS):
             cbs.append(cbd(T32, idx, fp32, T32))
+        cbs.append(cbd(14 * T16, CB_R, bf16, T16))  # dedicated 28 KB bf16 4-core K_LN buffer (2x faster NoC & unpack!)
         cbs.append(cbd(ARENA_BYTES, CB_ARENA, bf16, ARENA_BYTES))
-        cbs.append(cbd(64 * T16, CB_INBUF, bf16, T16))
+        cbs.append(cbd(120 * T16, CB_INBUF, bf16, T16))   # INBUF_0 (56) + INBUF_1 (64)
+        cbs.append(cbd(4 * T32, CB_XRES, fp32, T32))
+        cbs.append(cbd(2 * T32, CB_XTS, fp32, T32))
+        cbs.append(cbd(2 * T32, CB_NOISE_L1, fp32, T32))
+        cbs.append(cbd(4 * T16, CB_QBUF, bf16, T16))
+        cbs.append(cbd(6 * T16, CB_CTX_MSK, bf16, T16))
+        cbs.append(cbd(2 * 14 * T16, CB_POOL_IN0, bf16, T16))  # double-buffered pre-zeroed K_POOL in0
+        cbs.append(cbd(384 * T8, CB_KVC, bfp8, T8))
         return cbs
 
     def program(self, fused_out, state_in, ctx_mask, noise, out):
@@ -433,7 +549,7 @@ class EvoExpertProgram:
             f32_bits(C.E_LN_EPS),
             f32_bits(1.0 / float(C.E_HIDDEN)),
             ARENA_BYTES,
-            *ttnn.TensorAccessorArgs(self.shared.x_e).get_compile_time_args(),
+            *ttnn.TensorAccessorArgs(self.shared.ctx_e).get_compile_time_args(),
         ]
         common = self._common_args(fused_out, state_in, ctx_mask, noise, out)
         rt = ttnn.RuntimeArgs()
@@ -458,6 +574,7 @@ class EvoExpertProgram:
             ("EVO_NCOL", str(self.ncol)),
             ("EVO_MM_FID", str(self.preset.mm_fidelity)),
             ("EVO_ATT_FID", str(self.preset.att_fidelity)),
+            *self.preset.extra_defines,
         ]
         fp = ttnn.KernelDescriptor.SourceType.FILE_PATH
         dm = ttnn.DataMovementConfigDescriptor
@@ -505,35 +622,17 @@ class EvoExpertProgram:
             noise,
             out,
             sh.ctrl,
-            sh.xt,
-            sh.xt16,
-            sh.x_e,
-            sh.xn_e,
             sh.ctx_e,
-            sh.h_e,
-            sh.q_e,
             sh.bff1_step,
-            sh.act_pos,
             sh.bst1,
             sh.bst2,
-            sh.bact1,
-            sh.bact2,
-            sh.bact3,
-            sh.evec,
-            sh.bpool,
-            sh.bmlp1,
-            sh.bmlp2,
+            sh.bkv,
             sh.consts,
             sh.wst1,
             sh.wst2,
-            sh.wact1,
-            sh.wact2,
-            sh.wact3,
-            sh.wpool,
-            sh.wmlp1,
-            sh.wmlp2,
+            sh.w8_stream,
+            sh.b16_stream,
             *sh.wkv,
-            *sh.we,
             *sh.kc,
             *sh.vc,
         ]

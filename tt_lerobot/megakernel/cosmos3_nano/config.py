@@ -79,8 +79,8 @@ ACT_TILES = 1
 GEN_TILES = VID_TILES + ACT_TILES                        # 9
 GEN_ROWS_PAD = GEN_TILES * TILE                          # 288
 
-# Supported compiled prompt buckets (tokens -> PT = bucket / 32 <= 8; all LIBERO-Spatial prompts are 143..148 tokens!)
-SUPPORTED_PROMPT_BUCKETS = (128, 192, 256)
+# Supported compiled prompt buckets (tokens -> PT = bucket / 32 <= 8; LIBERO-Spatial prompts are 143..148 tokens!)
+SUPPORTED_PROMPT_BUCKETS = (128, 192, 224, 256)
 MAX_NUM_STEPS = 32
 DEFAULT_NUM_STEPS = 30
 DEFAULT_SAMPLING_SHIFT = 5.0

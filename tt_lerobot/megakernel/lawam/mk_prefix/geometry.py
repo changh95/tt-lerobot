@@ -27,7 +27,7 @@ D = _parse_defs()
 globals().update(D)
 
 Core = Tuple[int, int]
-T16, T32 = 2048, 4096
+T8, T16, T32 = 1088, 2048, 4096
 QK_EPI_TILES = 128
 CB_LIMIT = 1408 * 1024
 
@@ -207,13 +207,13 @@ def cb_table(slots: int, slim: bool = True) -> List[CB]:
     t = lambda i, f, n, u=False: CB(((i, f, T16 if f == "bf16" else T32, u),), n * (T16 if f == "bf16" else T32))
     if slim:
         return [
-            CB(((CB_W, "bf16", T16, False),), slots * PAGE_TILES * T16),
+            CB(((CB_W, "bfp8", T8, False),), slots * PAGE_TILES * T8),
             CB(((CB_INX, "bf16", T16, False), (CB_O32, "fp32", T32, False)), D_T * T16),
             CB(((CB_INA, "bf16", T16, False), (CB_DP, "bf16", T16, False)), D_T * T16),
-            CB(((CB_INF, "bf16", T16, False), (CB_AKV, "bf16", T16, False), (CB_A32, "fp32", T32, True),
-                (CB_AP, "fp32", T32, False), (CB_S16, "bf16", T16, False)), F_T * T16),
+            CB(((CB_INF, "bfp8", T8, False), (CB_AKV, "bf16", T16, False), (CB_A32, "fp32", T32, True),
+                (CB_AP, "fp32", T32, False), (CB_S16, "bf16", T16, False)), INF_CAP * T8),
             t(CB_X, "fp32", NX_MAX, True),
-            t(CB_STAT, "fp32", C_MAX, True),
+            t(CB_STAT, "fp32", C_MAX),
             t(CB_STO, "fp32", 1),
             t(CB_SQ, "fp32", 1),
             t(CB_ACC, "fp32", HD_T, True),
@@ -225,18 +225,18 @@ def cb_table(slots: int, slim: bool = True) -> List[CB]:
             t(CB_MF, "fp32", 1, True),
             CB(((CB_SYNC, "raw", SYNC_BYTES, False),), SYNC_BYTES),
             t(CB_RS, "fp32", 1, True),
-            t(CB_FO, "bf16", 2 * GU_BLK),
+            CB(((CB_FO, "bfp8", T8, False),), 2 * GU_BLK * T8),
             t(CB_KK, "bf16", KV_TILES),
             t(CB_VV, "bf16", KV_TILES),
         ]
     return [
-        CB(((CB_W, "bf16", T16, False),), slots * PAGE_TILES * T16),
+        CB(((CB_W, "bfp8", T8, False),), slots * PAGE_TILES * T8),
         t(CB_INX, "bf16", D_T),
         CB(((CB_INA, "bf16", T16, False), (CB_DP, "bf16", T16, False)), D_T * T16),
         CB(((CB_INF, "bf16", T16, False), (CB_AKV, "bf16", T16, False), (CB_A32, "fp32", T32, True),
             (CB_AP, "fp32", T32, False)), F_T * T16),
         t(CB_X, "fp32", NX_MAX, True),
-        t(CB_STAT, "fp32", C_MAX, True),
+        t(CB_STAT, "fp32", C_MAX),
         t(CB_STO, "fp32", 1),
         t(CB_SQ, "fp32", 1),
         t(CB_ACC, "fp32", HD_T, True),

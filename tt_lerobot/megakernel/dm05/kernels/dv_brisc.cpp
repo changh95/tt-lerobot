@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Stage 1 (DM05_VISION) BRISC (NoC 1):
-//   - Boot barrier + per-op hub global barrier
-//   - Distributed mode-R in0 sources + mode-S band feeder (W_SFC2)
-//   - Output writers for MM, Norm (LayerNorm / PostLN / mm_soft_emb_norm RMSNorm), Attention, 2x2 AvgPool
+// Stage 1 (DM05_VISION) BRISC v2 (NoC 1):
+//   - 2-cam batched single pass (195 ops!)
+//   - Distributed MM_R in0 sources (bf16 & bfp8) + depth-2 trid pipelined feed_in0_s for W_SFC2!
+//   - Output writers for ct=1/2 MM (bfp8/bf16/fp32), 2-round NORM2, 96-core 2-row Attn, AvgPool
 #include "api/dataflow/dataflow_api.h"
 #include "dv_defs.hpp"
 
@@ -12,7 +12,6 @@ using namespace dv;
 
 namespace {
 
-constexpr uint32_t NUM_CAMS = get_compile_time_arg_val(CT_NUM_CAMS);
 constexpr auto bacc_dram = TensorAccessorArgs<CT_ACC>();
 
 FORCE_INLINE auto bdram(uint32_t arg, uint32_t page) { return TensorAccessor(bacc_dram, cra(arg), page); }
@@ -56,7 +55,6 @@ FORCE_INLINE void mcast_flag(
     uint32_t val) {
     if (bytes) {
         noc_async_write_multicast(src, mcast_addr(x0, y0, x1, y1, dst), bytes, ndst, true);
-        noc_async_writes_flushed();
     }
     *s_ptr(src_w) = val;
     noc_semaphore_set_multicast(s_addr(src_w), mcast_addr(x0, y0, x1, y1, s_addr(flg_w)), ndst);
@@ -112,21 +110,21 @@ FORCE_INLINE uint32_t in0_arg(const Op& o) {
     switch (o.what) {
         case W_PATCH: return C_IM2COL;
         case W_SQKV:
-        case W_SFC1: return C_XN_S;
+        case W_SFC1: return o.in0_8 ? C_XN_S8 : C_XN_S;
         case W_SO: return C_CTX_S;
         case W_SFC2: return C_H_S;
         default: return C_POOL_N;  // W_PROJ
     }
 }
 
-DM_OS void in0_source(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_t k, uint32_t cam) {
+DM_OS void in0_source(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_t k) {
     const uint32_t rp = o.rpb, kt = o.kt, pc = o.piece, q = c.x, r0 = c.y * rp;
-    const auto src = bdram(in0_arg(o), T16);
-    const uint32_t cam_page_off = (o.what == W_PATCH) ? cam * S_M * S_KP : 0;
+    const uint32_t tb = o.in0_8 ? T8 : T16;
+    const auto src = bdram(in0_arg(o), tb);
     const uint32_t dst = A + L.in0, y = c.nocy[c.y];
     for (uint32_t r = 0; r < rp; ++r) {
         for (uint32_t kk = 0; kk < pc; ++kk) {
-            noc_async_read_page(cam_page_off + (r0 + r) * kt + q * pc + kk, src, dst + (r * kt + q * pc + kk) * T16);
+            noc_async_read_page((r0 + r) * kt + q * pc + kk, src, dst + (r * kt + q * pc + kk) * tb);
         }
     }
     noc_async_read_barrier();
@@ -134,8 +132,8 @@ DM_OS void in0_source(const Op& o, const Core& c, const Lay& L, uint32_t A, uint
         wait_ge(S_IV0 + q - 1, (k << 16) + 1);
     }
     for (uint32_t r = 0; r < rp; ++r) {
-        const uint32_t a = dst + (r * kt + q * pc) * T16;
-        noc_async_write_multicast(a, mcast_addr(c.rowx0, y, c.rowx1, y, a), pc * T16, NCOL - 1, false);
+        const uint32_t a = dst + (r * kt + q * pc) * tb;
+        noc_async_write_multicast(a, mcast_addr(c.rowx0, y, c.rowx1, y, a), pc * tb, NCOL - 1, false);
     }
     noc_async_write_barrier();
     *s_ptr(S_IV0 + q) = (k << 16) + 1;
@@ -146,115 +144,140 @@ struct BState {
     uint32_t ibase[NCOL] = {};
 };
 
+// Depth-2 trid pipelined bfp8 band feeder for W_SFC2!
 DM_OS void feed_in0_s(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_t k, BState& st) {
     const uint32_t rp = o.rpb, r0 = c.x * rp, kt = o.kt, pc = o.piece, nq = kt / pc;
-    const uint32_t pb = rp * pc * T16;
+    const uint32_t tb = o.in0_8 ? T8 : T16;
+    const uint32_t pb = rp * pc * tb;
     const uint32_t s0 = A + L.stage, dst = A + L.in0;
     const uint32_t x0 = c.rowx0, x1 = c.rowx1, y = c.rowy;
-    const auto src = bdram(in0_arg(o), T16);
-    auto read_pg = [&](uint32_t j) {
-        const uint32_t buf = s0 + (j & 1) * pb;
+    const auto src = bdram(in0_arg(o), tb);
+    auto issue = [&](uint32_t j) {
+        const uint32_t buf = s0 + (j & 1u) * pb;
+        noc_async_read_set_trid(1 + (j & 1u));
         for (uint32_t r = 0; r < rp; ++r) {
             for (uint32_t kk = 0; kk < pc; ++kk) {
-                noc_async_read_page((r0 + r) * kt + j * pc + kk, src, buf + (r * pc + kk) * T16);
+                noc_async_read_page((r0 + r) * kt + j * pc + kk, src, buf + (r * pc + kk) * tb);
             }
         }
     };
-    read_pg(0);
-    noc_async_read_barrier();
+    issue(0);
+    if (nq > 1) {
+        issue(1);
+    }
     for (uint32_t j = 0; j < nq; ++j) {
+        while (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + (j & 1u))) {
+        }
+        invalidate_l1_cache();
         wait_credits(S_I_RDY0, NCOL, st.ibase, j + 1);
         mcast_flag(
-            x0, y, x1, y, NCOL, s0 + (j & 1) * pb, dst + (j % IN0_SLOTS) * pb, pb, S_SRC_I, S_I_VAL,
+            x0, y, x1, y, NCOL, s0 + (j & 1u) * pb, dst + (j % IN0_SLOTS) * pb, pb, S_SRC_I, S_I_VAL,
             (k << 16) + j + 1);
-        if (j + 1 < nq) {
-            read_pg(j + 1);
-            noc_async_read_barrier();
+        if (j + 2 < nq) {
+            issue(j + 2);
         }
     }
+    noc_async_read_set_trid(0);
     for (uint32_t r = 0; r < NCOL; ++r) {
         st.ibase[r] += nq;
     }
 }
 
 DM_OS void mm_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
-    const uint32_t rp = o.rpb, np = mm_pairs(o, c.x), p0 = mm_pair0(o, c.x), r0 = c.y * rp;
+    const uint32_t rp = o.rpb, ct = o.ct, nt = ct * rp;
+    const uint32_t np = mm_pairs(o, c.x), p0 = mm_pair0(o, c.x), r0 = c.y * rp;
     if (np == 0) {
         return;
     }
-    const bool is16 = (o.what == W_SQKV || o.what == W_SFC1 || o.what == W_PROJ);
-    const uint32_t ocb = is16 ? CB_O16 : CB_O32;
-    const uint32_t tb = is16 ? T16 : T32;
-    cb_point(ocb, A + (is16 ? L.o16 : L.o32), 4 * rp, tb);
-    const uint32_t n = 2 * rp;
+    const bool is8 = (o.out_8 != 0);
+    const uint32_t ocb = is8 ? CB_O8 : CB_O16;
+    const uint32_t tb = is8 ? T8 : T16;
+    const uint32_t mul = (o.what == W_SFC2 && rp == 8) ? 1u : 2u;
+    cb_point(ocb, A + (is8 ? L.o8 : L.o16), mul * nt, tb);
     for (uint32_t s = 0; s < np; ++s) {
         const uint32_t p = p0 + s;
-        cb_wait_front(ocb, n);
+        cb_wait_front(ocb, nt);
         const uint32_t l1 = get_read_ptr(ocb);
-        for (uint32_t i = 0; i < n; ++i) {
-            const uint32_t row = r0 + (i >> 1), col = 2 * p + (i & 1u), src = l1 + i * tb;
-            switch (o.what) {
-                case W_PATCH:
-                case W_SO:
-                case W_SFC2: wrp(C_X_S, T32, row * S_D + col, src); break;
-                case W_SQKV: wrp(C_QKV_S, T16, row * S_NQKV + col, src); break;
-                case W_SFC1: wrp(C_H_S, T16, row * S_I + col, src); break;
-                case W_PROJ: wrp(C_IMG_TILE, T16, row * V_D + col, src); break;
-                default: break;
+        for (uint32_t r = 0; r < rp; ++r) {
+            const uint32_t row = r0 + r;
+            for (uint32_t t = 0; t < ct; ++t) {
+                const uint32_t col = ct * p + t;
+                const uint32_t src = l1 + (r * ct + t) * tb;
+                switch (o.what) {
+                    case W_PATCH:
+                    case W_SO:
+                    case W_SFC2: wrp(C_X_S, T16, row * S_D + col, src); break;
+                    case W_SQKV: wrp(C_QKV_S, T8, row * S_NQKV + col, src); break;
+                    case W_SFC1: wrp(C_H_S, T8, row * S_I + col, src); break;
+                    case W_PROJ: wrp(C_IMG_TILE, T16, row * V_D + col, src); break;
+                    default: break;
+                }
             }
         }
         noc_async_writes_flushed();
-        cb_pop_front(ocb, n);
+        cb_pop_front(ocb, nt);
     }
 }
 
 DM_OS void norm_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
     const bool is_rms = (o.kind == K_RMS);
-    const uint32_t n_stat = is_rms ? 1 : 2;
-    const uint32_t out_arg = is_rms ? C_POOL_N : C_XN_S;
-    cb_point(CB_O16, A + L.o16, S_NORM_K, T16);
+    const bool is8 = (o.out_8 != 0);
+    const uint32_t n_stat = is_rms ? 1u : 2u;
+    const uint32_t ocb = is8 ? CB_O8 : CB_O16;
+    const uint32_t tb = is8 ? T8 : T16;
+    const uint32_t out_arg = is_rms ? C_POOL_N : (is8 ? C_XN_S8 : C_XN_S);
+    cb_point(ocb, A + (is8 ? L.o8 : L.o16), S_NORM_K, tb);
     cb_point(CB_O32, A + L.o32, n_stat, T32);
-    const uint32_t r = c.lin / NCG_S, grp = c.lin % NCG_S, c0 = grp * S_NORM_K;
-    cb_wait_front(CB_O32, n_stat);
-    const uint32_t src = get_read_ptr(CB_O32);
-    const uint32_t row0 = c.lin - grp;
-    const uint32_t dst = A + L.r + grp * n_stat * T32;
-    for (uint32_t g = 0; g < NCG_S; ++g) {
-        const uint32_t pl = row0 + g;
-        noc_async_write(src, get_noc_addr(cra(C_NOCX0 + pl % NCOL), c.nocy[pl / NCOL], dst), n_stat * T32);
-    }
-    noc_async_write_barrier();
-    for (uint32_t g = 0; g < NCG_S; ++g) {
-        const uint32_t pl = row0 + g;
-        inc_w(cra(C_NOCX0 + pl % NCOL), c.nocy[pl / NCOL], S_NR);
-    }
-    cb_pop_front(CB_O32, n_stat);
-    for (uint32_t t0 = 0; t0 < S_NORM_K; t0 += 4) {
-        cb_wait_front(CB_O16, 4);
-        const uint32_t l1 = get_read_ptr(CB_O16);
-        for (uint32_t t = 0; t < 4; ++t) {
-            wrp(out_arg, T16, r * S_D + c0 + t0 + t, l1 + t * T16);
+
+    for (uint32_t it = c.lin; it < o.items; it += NNORM) {
+        const bool hi = (it >= NNORM);
+        const uint32_t r = it / NCG_S, grp = it % NCG_S, c0 = grp * S_NORM_K;
+        cb_wait_front(CB_O32, n_stat);
+        const uint32_t src = get_read_ptr(CB_O32);
+        const uint32_t row0 = it - grp;
+        const uint32_t dst = A + L.r + ((hi ? NCG_S : 0u) + grp) * n_stat * T32;
+        for (uint32_t g = 0; g < NCG_S; ++g) {
+            const uint32_t pl = (row0 + g) % NNORM;
+            noc_async_write(src, get_noc_addr(cra(C_NOCX0 + pl % NCOL), c.nocy[pl / NCOL], dst), n_stat * T32);
         }
-        noc_async_writes_flushed();
-        cb_pop_front(CB_O16, 4);
+        noc_async_write_barrier();
+        for (uint32_t g = 0; g < NCG_S; ++g) {
+            const uint32_t pl = (row0 + g) % NNORM;
+            inc_w(cra(C_NOCX0 + pl % NCOL), c.nocy[pl / NCOL], hi ? S_NR1 : S_NR0);
+        }
+        cb_pop_front(CB_O32, n_stat);
+        for (uint32_t t0 = 0; t0 < S_NORM_K; t0 += 4) {
+            cb_wait_front(ocb, 4);
+            const uint32_t l1 = get_read_ptr(ocb);
+            for (uint32_t t = 0; t < 4; ++t) {
+                wrp(out_arg, tb, r * S_D + c0 + t0 + t, l1 + t * tb);
+            }
+            noc_async_writes_flushed();
+            cb_pop_front(ocb, 4);
+        }
     }
 }
 
 DM_OS void attn_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
-    uint32_t h = 0, g = 0;
-    if (!s_attn_map(c.x, c.y, h, g)) {
+    uint32_t id = 0, g = 0;
+    if (!s_attn_map(c.x, c.y, NUM_CAMS, id, g)) {
         return;
     }
-    cb_point(CB_O16, A + L.o16, 2 * S_HD, T16);
-    const uint32_t r0 = g * 8;
-    for (uint32_t rr = 0; rr < 8; ++rr) {
-        cb_wait_front(CB_O16, S_HD);
-        const uint32_t l1 = get_read_ptr(CB_O16);
-        for (uint32_t d = 0; d < S_HD; ++d) {
-            wrp(C_CTX_S, T16, (r0 + rr) * S_DCTX + h * S_HD + d, l1 + d * T16);
+    const uint32_t cam = id >> 4;
+    const uint32_t h = id & 15u;
+    const uint32_t r0 = cam * S_M + s_attn_r0(g);
+    const uint32_t nr = s_attn_nr(g);
+    cb_point(CB_O8, A + L.o8, 4 * S_HD, T8);
+    for (uint32_t rr = 0; rr < nr; rr += 2) {
+        cb_wait_front(CB_O8, 2 * S_HD);
+        const uint32_t l1 = get_read_ptr(CB_O8);
+        for (uint32_t q = 0; q < 2; ++q) {
+            for (uint32_t d = 0; d < S_HD; ++d) {
+                wrp(C_CTX_S, T8, (r0 + rr + q) * S_DCTX + h * S_HD + d, l1 + (q * S_HD + d) * T8);
+            }
         }
         noc_async_writes_flushed();
-        cb_pop_front(CB_O16, S_HD);
+        cb_pop_front(CB_O8, 2 * S_HD);
     }
 }
 
@@ -305,42 +328,61 @@ void kernel_main() {
     load_core(c);
     boot(c);
     const uint32_t A = cbase(CB_ARENA);
-    BState st;
-    uint32_t k = 0;
-    for (uint32_t cam = 0; cam < NUM_CAMS; ++cam) {
-        for (uint32_t op = 0; op < N_OPS_CAM; ++op, ++k) {
-            Op o;
-            Lay L;
-            take_oplay(o, L, k);
-            switch (o.kind) {
-                case K_MM:
-                    if (c.y < o.nb) {
-                        if (o.mode == MM_R && c.x < mm_nq(o)) {
-                            in0_source(o, c, L, A, k, cam);
-                        }
-                        mm_write(o, c, L, A);
-                    } else if (o.mode == MM_S && c.y == IF_Y && c.x < o.nb) {
-                        feed_in0_s(o, c, L, A, k, st);
-                    }
-                    break;
-                case K_NORM:
-                case K_RMS:
-                    if (c.lin < o.items) {
-                        norm_write(o, c, L, A);
-                    }
-                    break;
-                case K_ATTN:
-                    attn_write(o, c, L, A);
-                    break;
-                case K_POOL:
-                    if (c.lin < o.items) {
-                        pool_write(o, c, L, A);
-                    }
-                    break;
-                default: break;
-            }
-            op_end(c, k);
-        }
+#ifdef DV_PROF
+    volatile tt_l1_ptr uint32_t* prof = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(A + 900 * 1024);
+    if (c.is_hub()) {
+        prof[0] = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
     }
+#endif
+    BState st;
+    for (uint32_t op = 0; op < N_OPS_CAM; ++op) {
+        Op o;
+        Lay L;
+        take_oplay(o, L, op);
+        switch (o.kind) {
+            case K_MM:
+                if (c.y < o.nb) {
+                    if (o.mode == MM_R && c.x < mm_nq(o)) {
+                        in0_source(o, c, L, A, op);
+                    }
+                    mm_write(o, c, L, A);
+                } else if (o.mode == MM_S && c.y == IF_Y && c.x < o.nb) {
+                    feed_in0_s(o, c, L, A, op, st);
+                }
+                break;
+            case K_NORM:
+                if (c.lin < NNORM && c.lin < o.items) {
+                    norm_write(o, c, L, A);
+                }
+                break;
+            case K_RMS:
+                if (c.lin < o.items) {
+                    norm_write(o, c, L, A);
+                }
+                break;
+            case K_ATTN:
+                attn_write(o, c, L, A);
+                break;
+            case K_POOL:
+                if (c.lin < o.items) {
+                    pool_write(o, c, L, A);
+                }
+                break;
+            default: break;
+        }
+        op_end(c, op);
+#ifdef DV_PROF
+        if (c.is_hub() && op < 255) {
+            prof[op + 1] = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
+        }
+#endif
+    }
+#ifdef DV_PROF
+    if (c.is_hub()) {
+        asm volatile("fence" ::: "memory");
+        wrp(C_X_S, T16, 0, A + 900 * 1024);
+        noc_async_write_barrier();
+    }
+#endif
     noc_async_full_barrier();
 }

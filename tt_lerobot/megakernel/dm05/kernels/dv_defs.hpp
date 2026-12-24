@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Stage 1 (DM05_VISION) persistent megakernel: constants, op sequence, and L1 arena layouts.
-// Runs 27L SigLIP-1152 (448x448 -> 1024 patches) + PostLN (with affine) + 2x2 AvgPool (-> 256 tokens)
-// + mm_soft_emb_norm (RMSNorm) + mm_input_projection (1152 -> 2560) + Untilize to ROW_MAJOR
-// over NUM_CAMERAS cameras in ONE persistent ttnn.generic_op on 11x10 (or 12x10) Blackhole.
-// Weights: PatchEmbed & mm_proj in bf16 (CB_W16); 27L SigLIP in bfp8 (CB_W8).
+// Stage 1 (DM05_VISION) persistent megakernel v2:
+//   - 2-camera batched single pass (195 ops instead of 390, 495 MB weights instead of 990 MB!)
+//   - ct=1, RPB=8 (nsub=1!) on ALL 27L SigLIP matmuls + bfp8 XN_S8, QKV_S, CTX_S, H_S, W_PROJ!
+//   - Depth-8 trid weight feeders + depth-2 trid pipelined feed_in0_s for W_SFC2!
+//   - 2-round double-buffered NORM2 on 108 cores + fast rsqrt!
+//   - 96-core (32 (cam,head) x 3 groups) 2-row blocked ROW_MOP FlashAttn + fused P@V & P@ONES + VectorMode::C merge!
+//   - Hoisted LREG12-14 deg-4 Horner GELU + LoFi ELWADD bias add (zero HiFi4 CST_IDENT!)
 #pragma once
 #include <cstdint>
 #include "dm05_common.hpp"
@@ -25,8 +27,8 @@ constexpr uint32_t HUB_X = NCOL - 1;
 constexpr uint32_t HUB_Y = 9;
 
 // ------------------------------------------------------------------ SigLIP-1152 + Gemma3 Projector constants (tiles)
-constexpr uint32_t S_R = 8;         // 8 row bands (rpb = 4)
-constexpr uint32_t S_M = 32;        // 1024 patches / 32
+constexpr uint32_t S_R = 8;         // 8 row bands
+constexpr uint32_t S_M = 32;        // 1024 patches / 32 per camera
 constexpr uint32_t S_KP = 19;       // 588 padded to 608 / 32
 constexpr uint32_t S_D = 36;        // 1152 / 32
 constexpr uint32_t S_HEADS = 16;    // 16 heads
@@ -35,32 +37,32 @@ constexpr uint32_t S_DCTX = 48;     // 16 * 3
 constexpr uint32_t S_NQKV = 144;    // 3 * 48
 constexpr uint32_t S_I = 136;       // 4304 padded to 4352 / 32
 constexpr uint32_t S_L = 27;        // 27 layers
-constexpr uint32_t NCG_S = 3;       // 36 / 3 = 12 tiles per norm group -> 32*3 = 96 items <= 110
+constexpr uint32_t NCG_S = 3;       // 36 / 3 = 12 tiles per norm group
 constexpr uint32_t S_NORM_K = 12;
-constexpr uint32_t S_ATT_G = 4;     // 16 heads x 4 groups = 64 cores (8 query rows/core, 1D 4-core mcast)
-constexpr uint32_t S_POOL_M = 8;    // 256 pooled tokens / 32
+constexpr uint32_t NNORM = (NCORES / NCG_S) * NCG_S;  // 108 (11x10) or 120 (12x10)
+constexpr uint32_t S_ATT_G = 3;     // 32 (cam,head) x 3 groups = 96 cores ([12, 10, 10] rows/core!)
+constexpr uint32_t S_POOL_M = 8;    // 256 pooled tokens / 32 per camera
 constexpr uint32_t V_D = 80;        // 2560 / 32
 
-constexpr uint32_t S_PIECE_PAT = 19;  // PatchEmbed (bf16): 19 / 19 = 1 page/pair
-constexpr uint32_t S_PIECE_36 = 12;   // SigLIP QKV / FC1 / Proj: 36 / 12 = 3 pages/pair
-constexpr uint32_t S_PIECE_O = 16;    // SigLIP O (bfp8): 48 / 16 = 3 pages/pair
-constexpr uint32_t S_PIECE_FC2 = 17;  // SigLIP FC2 (bfp8, MM_S): 136 / 17 = 8 K-blocks
+constexpr uint32_t S_PIECE_PAT = 19;
+constexpr uint32_t S_PIECE_36 = 12;
+constexpr uint32_t S_PIECE_O = 16;
+constexpr uint32_t S_PIECE_FC2 = 17;
 
-// Per-layer bias vector offsets in SVEC (bf16 row-broadcast tiles): layer * SV_N + ...
 constexpr uint32_t SV_BQKV = 0;
 constexpr uint32_t SV_BO = 144;
 constexpr uint32_t SV_BFC1 = 180;
 constexpr uint32_t SV_BFC2 = 316;
 constexpr uint32_t SV_N = 352;
 
-// ------------------------------------------------------------------ op sequence (per camera)
+// ------------------------------------------------------------------ op sequence (195 ops for ALL cameras batched!)
 constexpr uint32_t K_NOP = 0;
 constexpr uint32_t K_MM = 1;
-constexpr uint32_t K_NORM = 2;    // LayerNorm (unit or affine postLN)
+constexpr uint32_t K_NORM = 2;
 constexpr uint32_t K_ATTN = 3;
-constexpr uint32_t K_POOL = 4;    // 2x2 AvgPool via P_TOP / P_BOT matmul
-constexpr uint32_t K_RMS = 5;     // mm_soft_emb_norm (RMSNorm unit)
-constexpr uint32_t K_UNTIL = 6;   // Untilize [256, 2560] TILE -> ROW_MAJOR
+constexpr uint32_t K_POOL = 4;
+constexpr uint32_t K_RMS = 5;
+constexpr uint32_t K_UNTIL = 6;
 
 constexpr uint32_t W_PATCH = 1;
 constexpr uint32_t W_SLN1 = 2;
@@ -94,28 +96,28 @@ constexpr uint32_t E_BIAS = 2;
 constexpr uint32_t E_BIAS_GELU = 3;
 constexpr uint32_t E_RES_BIAS = 4;
 
-// ------------------------------------------------------------------ circular buffers (0..22)
-constexpr uint32_t CB_IN0 = 0;     // bf16 in0
-constexpr uint32_t CB_W8 = 1;      // bfp8 weights (27L SigLIP)
-constexpr uint32_t CB_W16 = 2;     // bf16 weights (PatchEmbed + mm_proj)
-constexpr uint32_t CB_S16 = 3;     // bf16 side (pos / bias / postLN affine)
-constexpr uint32_t CB_S32 = 4;     // fp32 side (residual, UnpackToDestFp32)
-constexpr uint32_t CB_PART = 5;    // fp32 partials (MM_S, UnpackToDestFp32)
-constexpr uint32_t CB_O16 = 6;     // bf16 out
-constexpr uint32_t CB_O32 = 7;     // fp32 out
-constexpr uint32_t CB_X32 = 8;     // fp32 norm input (FPU operand)
-constexpr uint32_t CB_SCR = 9;     // fp32 norm scratch (FPU operand)
-constexpr uint32_t CB_R = 10;      // fp32 norm stats exchange (FPU operand)
-constexpr uint32_t CB_Q = 11;      // bf16 attn Q
-constexpr uint32_t CB_KV = 12;     // bf16 attn K|V
-constexpr uint32_t CB_SS = 13;     // bf16 attn scores / P
-constexpr uint32_t CB_M = 14;      // bf16 row max
-constexpr uint32_t CB_OP = 15;     // bf16 chunk O parts
-constexpr uint32_t CB_PM = 16;     // bf16 chunk m parts
-constexpr uint32_t CB_PL = 17;     // fp32 chunk l parts (UnpackToDestFp32)
-constexpr uint32_t CB_D = 18;      // fp32 merge weights (FPU operand)
-// Static CBs (never re-pointed):
-constexpr uint32_t CB_CONST = 19;  // bf16 resident constants (CST_N_VIS = 5 tiles)
+// ------------------------------------------------------------------ circular buffers (0..24)
+constexpr uint32_t CB_IN0 = 0;     // bf16 in0 (W_PATCH, W_PROJ, W_AVGPOOL)
+constexpr uint32_t CB_IN08 = 1;    // bfp8 in0 (W_SQKV, W_SO, W_SFC1, W_SFC2)
+constexpr uint32_t CB_W8 = 2;      // bfp8 weights (27L SigLIP + W_PROJ!)
+constexpr uint32_t CB_W16 = 3;     // bf16 weights (W_PATCH)
+constexpr uint32_t CB_S16 = 4;     // bf16 side (pos / bias / postLN affine)
+constexpr uint32_t CB_S32 = 5;     // fp32 UnpackToDestFp32 (residual)
+constexpr uint32_t CB_O8 = 6;      // bfp8 out (SLN1/SLN2, SQKV, SATTN, SFC1)
+constexpr uint32_t CB_O16 = 7;     // bf16 out (POSTLN, MMNORM, PROJ)
+constexpr uint32_t CB_O32 = 8;     // fp32 out (PATCH, SO, SFC2, norm stats, AVGPOOL)
+constexpr uint32_t CB_X32 = 9;     // fp32 FPU operand (norm input)
+constexpr uint32_t CB_SCR = 10;    // fp32 FPU operand (norm scratch)
+constexpr uint32_t CB_R = 11;      // fp32 FPU operand (norm stats exchange)
+constexpr uint32_t CB_Q = 12;      // bfp8 attn Q
+constexpr uint32_t CB_KV = 13;     // bfp8 attn K|V ([d, t] K + [t, d] V)
+constexpr uint32_t CB_SS = 14;     // bf16 attn scores / P (2 rows x 8 keys = 16 tiles)
+constexpr uint32_t CB_M = 15;      // bf16 attn row max (4 chunks x 2 rows = 8 tiles)
+constexpr uint32_t CB_OP = 16;     // bf16 attn O parts (4 chunks x 2 rows x 3 cols = 24 tiles)
+constexpr uint32_t CB_PL = 17;     // fp32 UnpackToDestFp32 attn l parts (4 chunks x 2 rows = 8 tiles)
+constexpr uint32_t CB_D = 18;      // bf16 col-0 merge weights (2 rows x 4 chunks = 8 tiles)
+// Static CBs:
+constexpr uint32_t CB_CONST = 19;  // bf16 resident constants (CST_N_VIS = 5)
 constexpr uint32_t CB_SYNC = 20;   // raw sync words
 constexpr uint32_t CB_OPD = 21;    // raw op descriptors NCRISC -> TRISC
 constexpr uint32_t CB_ARENA = 22;  // raw contiguous L1 arena
@@ -129,32 +131,34 @@ constexpr uint32_t OD_RPB = 3;
 constexpr uint32_t OD_KT = 4;
 constexpr uint32_t OD_PIECE = 5;
 constexpr uint32_t OD_NP = 6;
-constexpr uint32_t OD_P0 = 7;
+constexpr uint32_t OD_CT = 7;
 constexpr uint32_t OD_EPI = 8;
 constexpr uint32_t OD_WBF16 = 9;
-constexpr uint32_t OD_WSLOTS = 10;
-constexpr uint32_t OD_NITEMS = 11;
-constexpr uint32_t OD_A = 12;
+constexpr uint32_t OD_IN08 = 10;
+constexpr uint32_t OD_OUT8 = 11;
+constexpr uint32_t OD_WSLOTS = 12;
+constexpr uint32_t OD_NITEMS = 13;
+constexpr uint32_t OD_A = 14;
 constexpr uint32_t OA_IN0 = 0;
 constexpr uint32_t OA_W = 1;
 constexpr uint32_t OA_S16 = 2;
 constexpr uint32_t OA_S32 = 3;
 constexpr uint32_t OA_PART = 4;
-constexpr uint32_t OA_O16 = 5;
-constexpr uint32_t OA_O32 = 6;
-constexpr uint32_t OA_X32 = 7;
-constexpr uint32_t OA_SCR = 8;
-constexpr uint32_t OA_R = 9;
-constexpr uint32_t OA_Q = 10;
-constexpr uint32_t OA_KV = 11;
-constexpr uint32_t OA_SS = 12;
-constexpr uint32_t OA_M = 13;
-constexpr uint32_t OA_OP = 14;
-constexpr uint32_t OA_PM = 15;
+constexpr uint32_t OA_O8 = 5;
+constexpr uint32_t OA_O16 = 6;
+constexpr uint32_t OA_O32 = 7;
+constexpr uint32_t OA_X32 = 8;
+constexpr uint32_t OA_SCR = 9;
+constexpr uint32_t OA_R = 10;
+constexpr uint32_t OA_Q = 11;
+constexpr uint32_t OA_KV = 12;
+constexpr uint32_t OA_SS = 13;
+constexpr uint32_t OA_M = 14;
+constexpr uint32_t OA_OP = 15;
 constexpr uint32_t OA_PL = 16;
 constexpr uint32_t OA_D = 17;
 constexpr uint32_t OA_N = 18;
-constexpr uint32_t OD_N = OD_A + OA_N;  // 30
+constexpr uint32_t OD_N = OD_A + OA_N;  // 32
 
 // ------------------------------------------------------------------ sync words
 constexpr uint32_t STRIDE = 16;
@@ -164,23 +168,24 @@ constexpr uint32_t S_NCDONE = 2;
 constexpr uint32_t S_OPK = 3;
 constexpr uint32_t S_W_VAL = 4;
 constexpr uint32_t S_I_VAL = 5;
-constexpr uint32_t S_NR = 6;
-constexpr uint32_t S_KVX = 7;
-constexpr uint32_t S_SRC_GO = 8;
-constexpr uint32_t S_SRC_W = 9;
-constexpr uint32_t S_SRC_I = 10;
+constexpr uint32_t S_NR0 = 6;
+constexpr uint32_t S_NR1 = 7;
+constexpr uint32_t S_KVX = 8;
+constexpr uint32_t S_SRC_GO = 9;
+constexpr uint32_t S_SRC_W = 10;
+constexpr uint32_t S_SRC_I = 11;
 constexpr uint32_t S_W_RDY0 = 16;   // 16..23
 constexpr uint32_t S_I_RDY0 = 24;   // 24..35
 constexpr uint32_t S_IV0 = 36;      // 36..43
-constexpr uint32_t S_SHARE = 48;    // 48..63
-constexpr uint32_t S_WORDS = 64;
+constexpr uint32_t S_SHARE = 44;    // 44..95 (52 words for Op+Lay!)
+constexpr uint32_t S_WORDS = 96;
 constexpr uint32_t SYNC_BYTES = S_WORDS * STRIDE;
 
 // ------------------------------------------------------------------ compile-time args
 constexpr uint32_t CT_NUM_CAMS = 0;
 constexpr uint32_t CT_EPS_S = 1;
-constexpr uint32_t CT_INV_SD = 2;    // f32_bits(1.0 / 1152.0)
-constexpr uint32_t CT_INV_SD32 = 3;  // f32_bits(1.0 / (1152.0 * 32.0))
+constexpr uint32_t CT_INV_SD = 2;
+constexpr uint32_t CT_INV_SD32 = 3;
 constexpr uint32_t CT_ARENA = 4;
 constexpr uint32_t CT_ACC = 5;
 
@@ -208,49 +213,58 @@ constexpr uint32_t R_N = 27;
 // ------------------------------------------------------------------ common runtime args
 constexpr uint32_t C_IM2COL = 0;
 constexpr uint32_t C_X_S = 1;
-constexpr uint32_t C_XN_S = 2;
-constexpr uint32_t C_QKV_S = 3;
-constexpr uint32_t C_CTX_S = 4;
-constexpr uint32_t C_H_S = 5;
-constexpr uint32_t C_POOL_S = 6;     // fp32 [256, 1152] TILE (2x2 AvgPool output)
-constexpr uint32_t C_POOL_N = 7;     // bf16 [256, 1152] TILE (mm_soft_emb_norm output)
-constexpr uint32_t C_IMG_TILE = 8;   // bf16 [256, 2560] TILE (mm_proj output)
-constexpr uint32_t C_IMG_RM = 9;     // bf16 [NUM_CAMS*256, 2560] ROW_MAJOR (consumed by DM05_PREFIX W_EMBED!)
-constexpr uint32_t C_POS = 10;       // bf16 [1024, 1152] TILE
-constexpr uint32_t C_SVEC = 11;      // bf16 [27 * 352 * 32, 32] TILE
-constexpr uint32_t C_POSTLN = 12;    // bf16 [72 * 32, 32] TILE ([post_ln_w(36) | post_ln_b(36)])
-constexpr uint32_t C_CONST = 13;     // bf16 [32, 5*32] TILE
-constexpr uint32_t C_WPATCH = 14;    // bf16 8-bank arena
-constexpr uint32_t C_WPROJ = 15;     // bf16 8-bank arena
-constexpr uint32_t C_WS0 = 16;       // 16..42: 27 SigLIP layer bfp8 8-bank arenas
-constexpr uint32_t C_NOCX0 = 43;     // 43..43+NCOL-1
-constexpr uint32_t C_N = 43 + NCOL;
+constexpr uint32_t C_XN_S = 2;       // bf16 [BAT*1024, 1152] (POSTLN -> AVGPOOL)
+constexpr uint32_t C_XN_S8 = 3;      // bfp8 [BAT*1024, 1152] (SLN1/SLN2 -> SQKV/SFC1)
+constexpr uint32_t C_QKV_S = 4;      // bfp8 [BAT*1024, 4608]
+constexpr uint32_t C_CTX_S = 5;      // bfp8 [BAT*1024, 1536]
+constexpr uint32_t C_H_S = 6;        // bfp8 [BAT*1024, 4352]
+constexpr uint32_t C_POOL_S = 7;     // fp32 [BAT*256, 1152]
+constexpr uint32_t C_POOL_N = 8;     // bf16 [BAT*256, 1152]
+constexpr uint32_t C_IMG_TILE = 9;   // bf16 [BAT*256, 2560]
+constexpr uint32_t C_IMG_RM = 10;    // bf16 [NUM_CAMS*256, 2560] ROW_MAJOR
+constexpr uint32_t C_POS = 11;
+constexpr uint32_t C_SVEC = 12;
+constexpr uint32_t C_POSTLN = 13;
+constexpr uint32_t C_CONST = 14;
+constexpr uint32_t C_WPATCH = 15;
+constexpr uint32_t C_WPROJ = 16;
+constexpr uint32_t C_WS0 = 17;       // 17..43: 27 SigLIP bfp8 arenas
+constexpr uint32_t C_NOCX0 = 44;     // 44..44+NCOL-1
+constexpr uint32_t C_N = 44 + NCOL;
 
-// Attention head mapping: 16 heads x 4 groups = 64 cores on rows 0..7, cols 0..7 (1D 4-core row rectangles!)
-//   h = 0..7  : row h,     cols 0..3 -> (x = g,     y = h)
-//   h = 8..15 : row h - 8, cols 4..7 -> (x = 4 + g, y = h - 8)
-FORCE_INLINE bool s_attn_map(uint32_t x, uint32_t y, uint32_t& h, uint32_t& g) {
-    if (y < 8 && x < 8) {
-        h = (x < 4) ? y : (8 + y);
-        g = x & 3u;
-        return true;
+// 96-core Attention mapping: 32 (cam, head) instances x 3 groups (each instance = ONE disjoint 1D 3-core rect!)
+//   id = 0..29: row = id / 3 (0..9), cols = (id % 3)*3 .. +2 (horizontal 3-core rect on x=0..8, y=0..9)
+//   id = 30   : col 9, rows 0..2 (vertical 3-core rect)
+//   id = 31   : col 9, rows 3..5 (vertical 3-core rect)
+//   cam = id >> 4, head = id & 15, g = 0..2 -> r0 = {0, 12, 22}, nr = {12, 10, 10}!
+FORCE_INLINE bool s_attn_map(uint32_t x, uint32_t y, uint32_t num_cams, uint32_t& id, uint32_t& g) {
+    if (x < 9) {
+        id = y * 3u + (x / 3u);
+        g = x % 3u;
+    } else if (x == 9 && y < 6) {
+        id = 30u + (y / 3u);
+        g = y % 3u;
+    } else {
+        return false;
     }
-    return false;
+    return id < num_cams * S_HEADS;
 }
+FORCE_INLINE uint32_t s_attn_r0(uint32_t g) { return (g == 0) ? 0u : ((g == 1) ? 12u : 22u); }
+FORCE_INLINE uint32_t s_attn_nr(uint32_t g) { return (g == 0) ? 12u : 10u; }
 
 constexpr uint32_t W_BUDGET = 229376;
 constexpr uint32_t IN0_SLOTS = 3;
 
 struct Op {
     uint32_t op, kind, what, layer;
-    uint32_t mode, mt, nb, rpb, kt, np, piece, wbf16, epi;
+    uint32_t mode, mt, nb, rpb, kt, np, ct, piece, wbf16, in0_8, out_8, epi;
     uint32_t items;
 };
 
 struct Lay {
-    uint32_t in0, in0_bytes, w, w_slots, s16, s32, part, o16, o32;
-    uint32_t x32, scr, r, q, kv, ss, m, op_, pm, pl, d;
-    uint32_t stage, stage_bytes, end;
+    uint32_t in0, w, w_slots, s16, s32, part, o8, o16, o32;
+    uint32_t x32, scr, r, q, kv, ss, m, op_, pl, d;
+    uint32_t stage, end;
 };
 
 FORCE_INLINE uint32_t split_n(uint32_t total, uint32_t c) { return total / NCOL + (c < total % NCOL ? 1 : 0); }
@@ -261,13 +275,17 @@ FORCE_INLINE uint32_t mm_pairs(const Op& o, uint32_t x) { return split_n(o.np, x
 FORCE_INLINE uint32_t mm_pair0(const Op& o, uint32_t x) { return split_0(o.np, x); }
 FORCE_INLINE uint32_t mm_nq(const Op& o) { return o.kt / o.piece; }
 FORCE_INLINE uint32_t mm_wtile(const Op& o) { return o.wbf16 ? dm05::T16 : dm05::T8; }
-FORCE_INLINE uint32_t mm_page_tiles(const Op& o) { return 2 * o.piece; }
+FORCE_INLINE uint32_t mm_page_tiles(const Op& o) { return o.ct * o.piece; }
 FORCE_INLINE uint32_t mm_page_bytes(const Op& o) { return mm_page_tiles(o) * mm_wtile(o); }
 FORCE_INLINE uint32_t op_bank_bytes(const Op& o) {
     return dm05::ceil_div(o.np * mm_nq(o), dm05::N_BANKS) * mm_page_bytes(o);
 }
 
 #if !defined(COMPILE_FOR_TRISC)
+constexpr uint32_t NUM_CAMS = get_compile_time_arg_val(CT_NUM_CAMS);
+constexpr uint32_t S_M_BAT = NUM_CAMS * S_M;
+constexpr uint32_t S_POOL_BAT = NUM_CAMS * S_POOL_M;
+
 DM_OS Op describe(uint32_t op) {
     Op o{};
     o.op = op;
@@ -290,8 +308,8 @@ DM_OS Op describe(uint32_t op) {
     }
     o.what = what;
     o.layer = layer;
-    auto mm = [&](uint32_t mode, uint32_t mt, uint32_t nb, uint32_t kt, uint32_t np, uint32_t piece, uint32_t wbf16,
-                  uint32_t epi) {
+    auto mm = [&](uint32_t mode, uint32_t mt, uint32_t nb, uint32_t kt, uint32_t np, uint32_t ct, uint32_t piece,
+                  uint32_t wbf16, uint32_t in0_8, uint32_t out_8, uint32_t epi) {
         o.kind = K_MM;
         o.mode = mode;
         o.mt = mt;
@@ -299,38 +317,62 @@ DM_OS Op describe(uint32_t op) {
         o.rpb = mt / nb;
         o.kt = kt;
         o.np = np;
+        o.ct = ct;
         o.piece = piece;
         o.wbf16 = wbf16;
+        o.in0_8 = in0_8;
+        o.out_8 = out_8;
         o.epi = epi;
     };
     switch (what) {
-        case W_PATCH: mm(MM_R, S_M, S_R, S_KP, S_D / 2, S_PIECE_PAT, 1, E_POS); break;
-        case W_SQKV: mm(MM_R, S_M, S_R, S_D, S_NQKV / 2, S_PIECE_36, 0, E_BIAS); break;
-        case W_SO: mm(MM_R, S_M, S_R, S_DCTX, S_D / 2, S_PIECE_O, 0, E_RES_BIAS); break;
-        case W_SFC1: mm(MM_R, S_M, S_R, S_D, S_I / 2, S_PIECE_36, 0, E_BIAS_GELU); break;
-        case W_SFC2: mm(MM_S, S_M, S_R, S_I, S_D / 2, S_PIECE_FC2, 0, E_RES_BIAS); break;
-        case W_PROJ: mm(MM_R, S_POOL_M, S_POOL_M, S_D, V_D / 2, S_PIECE_36, 1, E_NONE); break;
+        // ct=1, MM_R on ALL 27L SigLIP matmuls (including W_SFC2 -> 64 parallel DRAM readers, ZERO CB_PART!)
+#ifdef DV_XN16
+        case W_PATCH: mm(MM_R, S_M_BAT, S_R, S_KP, S_D, 1, S_PIECE_PAT, 1, 0, 0, E_POS); break;
+        case W_SQKV: mm(MM_R, S_M_BAT, S_R, S_D, S_NQKV, 1, S_PIECE_36, 0, 0, 1, E_BIAS); break;
+        case W_SO: mm(MM_R, S_M_BAT, S_R, S_DCTX, S_D, 1, S_PIECE_O, 0, 1, 0, E_RES_BIAS); break;
+        case W_SFC1: mm(MM_R, S_M_BAT, S_R, S_D, S_I, 1, S_PIECE_36, 0, 0, 1, E_BIAS_GELU); break;
+        case W_SFC2: mm(MM_R, S_M_BAT, S_R, S_I, S_D, 1, S_PIECE_FC2, 0, 1, 0, E_RES_BIAS); break;
+        case W_PROJ: mm(MM_R, S_POOL_BAT, S_R, S_D, V_D / 2, 2, S_PIECE_36, 1, 0, 0, E_NONE); break;
         case W_SLN1:
         case W_SLN2:
+            o.kind = K_NORM;
+            o.out_8 = 0;
+            o.items = S_M_BAT * NCG_S;
+            break;
+#else
+        case W_PATCH: mm(MM_R, S_M_BAT, S_R, S_KP, S_D, 1, S_PIECE_PAT, 1, 0, 0, E_POS); break;
+        case W_SQKV: mm(MM_R, S_M_BAT, S_R, S_D, S_NQKV, 1, S_PIECE_36, 0, 1, 1, E_BIAS); break;
+        case W_SO: mm(MM_R, S_M_BAT, S_R, S_DCTX, S_D, 1, S_PIECE_O, 0, 1, 0, E_RES_BIAS); break;
+        case W_SFC1: mm(MM_R, S_M_BAT, S_R, S_D, S_I, 1, S_PIECE_36, 0, 1, 1, E_BIAS_GELU); break;
+        case W_SFC2: mm(MM_R, S_M_BAT, S_R, S_I, S_D, 1, S_PIECE_FC2, 0, 1, 0, E_RES_BIAS); break;
+        case W_PROJ: mm(MM_R, S_POOL_BAT, S_R, S_D, V_D / 2, 2, S_PIECE_36, 1, 0, 0, E_NONE); break;
+        case W_SLN1:
+        case W_SLN2:
+            o.kind = K_NORM;
+            o.out_8 = 1;
+            o.items = S_M_BAT * NCG_S;
+            break;
+#endif
         case W_POSTLN:
             o.kind = K_NORM;
-            o.items = S_M * NCG_S;  // 96
+            o.out_8 = 0;  // bf16 for W_AVGPOOL
+            o.items = S_M_BAT * NCG_S;
             break;
         case W_SATTN:
             o.kind = K_ATTN;
-            o.items = S_HEADS * S_ATT_G;  // 64
+            o.items = NUM_CAMS * S_HEADS * S_ATT_G;
             break;
         case W_AVGPOOL:
             o.kind = K_POOL;
-            o.items = S_POOL_M * S_D;  // 288
+            o.items = S_POOL_BAT * S_D;
             break;
         case W_MMNORM:
             o.kind = K_RMS;
-            o.items = S_POOL_M * NCG_S;  // 24
+            o.items = S_POOL_BAT * NCG_S;
             break;
         case W_UNTIL:
             o.kind = K_UNTIL;
-            o.items = S_POOL_M * 4;  // 32 (4 col groups of 20 tiles = 640 bf16 = 1280 B/row)
+            o.items = S_POOL_BAT * 4;
             break;
         default: o.kind = K_NOP; break;
     }
@@ -361,49 +403,48 @@ DM_OS Lay layout(const Op& o) {
         return r;
     };
     if (o.kind == K_MM) {
-        const uint32_t rp = o.rpb;
-        y.in0_bytes = (o.mode == MM_S ? IN0_SLOTS * rp * o.piece : rp * o.kt) * dm05::T16;
-        y.in0 = take(y.in0_bytes);
-        y.w_slots = W_BUDGET / mm_page_bytes(o);
-        if (y.w_slots > 6) {
-            y.w_slots = 6;
+        const uint32_t rp = o.rpb, ct = o.ct, nt = ct * rp;
+        const uint32_t in0_tb = o.in0_8 ? dm05::T8 : dm05::T16;
+        const uint32_t pb = mm_page_bytes(o);
+        const bool tight = (o.what == W_SFC2 && rp == 8);
+        y.in0 = take(rp * o.kt * in0_tb);
+        if (tight) {
+            y.w_slots = 3u;
+        } else {
+            y.w_slots = W_BUDGET / pb;
+            if (y.w_slots > 6) y.w_slots = 6;
+            if (y.w_slots < 2) y.w_slots = 2;
         }
-        if (y.w_slots < 2) {
-            y.w_slots = 2;
-        }
-        y.w = take(y.w_slots * mm_page_bytes(o));
+        y.w = take(y.w_slots * pb);
+        const uint32_t mul = tight ? 1u : 2u;
         if (o.epi != E_NONE) {
-            y.s16 = take(16 * dm05::T16);
+            y.s16 = take((o.epi == E_POS ? 2 * nt : 4u) * dm05::T16);
         }
         if (o.epi == E_RES_BIAS) {
-            y.s32 = take(4 * rp * dm05::T32);
+            y.s32 = take(mul * nt * dm05::T16);  // bf16 X_S residual!
         }
-        if (o.what == W_SQKV || o.what == W_SFC1 || o.what == W_PROJ) {
-            y.o16 = take(4 * rp * dm05::T16);
+        if (o.out_8) {
+            y.o8 = take(2 * nt * dm05::T8);
         } else {
-            y.o32 = take(4 * rp * dm05::T32);
+            y.o16 = take(mul * nt * dm05::T16);  // bf16 X_S & IMG_TILE!
         }
-        if (o.mode == MM_S) {
-            // W_SFC2 has np_max = ceil(18/11) = 2 -> 3 slots of 2*rp fp32 tiles
-            y.part = take(3 * 2 * rp * dm05::T32);
-        }
-        uint32_t st = mm_page_bytes(o);
-        if (o.mode == MM_S && rp * o.piece * dm05::T16 > st) {
-            st = rp * o.piece * dm05::T16;
-        }
+        // Depth-8 trid staging on WF_Y (empty compute arena!)
         y.stage = 0;
-        y.stage_bytes = st;
-        if (2 * st > a) {
-            a = 2 * st;
+        if (8 * pb > a) {
+            a = 8 * pb;
         }
     } else if (o.kind == K_NORM) {
-        y.x32 = take(S_NORM_K * dm05::T32);
-        y.o16 = take(S_NORM_K * dm05::T16);
+        y.x32 = take(2 * S_NORM_K * dm05::T16);  // double-buffered bf16 X_S in CB_IN0!
+        if (o.out_8) {
+            y.o8 = take(S_NORM_K * dm05::T8);
+        } else {
+            y.o16 = take(S_NORM_K * dm05::T16);
+        }
         y.scr = take(2 * dm05::T32);
-        y.r = take(2 * NCG_S * dm05::T32);
+        y.r = take(2 * 2 * NCG_S * dm05::T32);  // 2 rounds x 3 groups x 2 stats tiles
         y.o32 = take(2 * dm05::T32);
         if (o.what == W_POSTLN) {
-            y.s16 = take(2 * S_NORM_K * dm05::T16);  // 12 gamma + 12 beta tiles
+            y.s16 = take(2 * 2 * S_NORM_K * dm05::T16);  // double-buffered 24 tiles
         }
     } else if (o.kind == K_RMS) {
         y.x32 = take(S_NORM_K * dm05::T32);
@@ -412,20 +453,18 @@ DM_OS Lay layout(const Op& o) {
         y.r = take(NCG_S * dm05::T32);
         y.o32 = take(1 * dm05::T32);
     } else if (o.kind == K_ATTN) {
-        y.q = take(8 * S_HD * dm05::T16);
-        y.kv = take(2 * S_M * S_HD * dm05::T16);
-        y.ss = take(8 * dm05::T16);
-        y.m = take(dm05::T16);
-        y.op_ = take(2 * 4 * S_HD * dm05::T16);
-        y.pm = take(2 * 4 * dm05::T16);
-        y.pl = take(2 * 4 * dm05::T32);
-        y.d = take(4 * dm05::T32);
-        y.o16 = take(2 * S_HD * dm05::T16);
+        y.q = take(12 * S_HD * dm05::T8);        // up to 12 query rows x 3 cols bfp8
+        y.kv = take(2 * S_M * S_HD * dm05::T8);  // [d, t] K + [t, d] V bfp8 (209 KB!)
+        y.ss = take(4 * S_M * dm05::T16);        // 4 rows x 32 keys S = Q@K^T bf16 (TRISC2->TRISC0)
+        y.d = take(4 * S_M * dm05::T16);         // 4 rows x 32 keys P = exp(S-m) bf16 (TRISC2->TRISC0, zero stall!)
+        y.m = take(4 * dm05::T16);               // 4 row maxima / inv_l bf16 (TRISC2->TRISC0)
+        y.op_ = take(4 * S_HD * dm05::T16);      // 4 rows x 3 cols O bf16 (TRISC2->TRISC0)
+        y.o8 = take(4 * S_HD * dm05::T8);        // double-buffered 2x(2x3) bfp8 output (TRISC2->BRISC)
     } else if (o.kind == K_POOL) {
         y.in0 = take(4 * dm05::T16);
         y.o32 = take(2 * dm05::T32);
     } else if (o.kind == K_UNTIL) {
-        y.stage = take(20 * dm05::T16 + 32 * 1280);  // 40 KB tiled + 40 KB row-major
+        y.stage = take(20 * dm05::T16 + 32 * 1280);
     }
     y.end = a;
     return y;

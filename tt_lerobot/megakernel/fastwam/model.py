@@ -62,8 +62,8 @@ class FastWAMMegakernelModel:
         dispatch: Optional[str] = None,
         default_num_steps: int = C.DEFAULT_NUM_STEPS,
         default_sigma_shift: float = C.DEFAULT_SIGMA_SHIFT,
-        mm_fidelity: int = 3,
-        att_fidelity: int = 3,
+        mm_fidelity: int = 2,
+        att_fidelity: int = 2,
         use_trace: bool = True,
         trace_region_size: int = 64_000_000,
         eager_text_encoder: bool = False,
@@ -150,7 +150,7 @@ class FastWAMMegakernelModel:
             ttnn.allocate_tensor_on_device(
                 ttnn.Shape([C.PATCH_H * C.PATCH_W, TILE]),
                 ttnn.bfloat16,
-                ttnn.ROW_MAJOR_LAYOUT,
+                ttnn.TILE_LAYOUT,
                 self.device,
                 dram,
             ),
@@ -240,19 +240,19 @@ class FastWAMMegakernelModel:
 
         ns = int(num_steps)
         sh = round(float(sigma_shift), 6)
-        tkey = (ns, sh)
+        # Upload runtime step_mod + 128B ctrl buffer into sealed DRAM BEFORE replay (ZERO trace recapture across N!)
+        self.action_w.ensure_schedule(ns, sh)
+
+        tkey = (0, 0.0)
         tid = self._traces.get(tkey)
         if tid is not None:
             return tid
 
-        # 1) Upload runtime step_mod into sealed DRAM buffer BEFORE warmup & capture
-        self.action_w.ensure_schedule(ns, sh)
-
-        # 2) Eager warmup compiles & caches all 3 persistent programs BEFORE begin_trace_capture
+        # 1) Eager warmup compiles & caches all 3 persistent programs BEFORE begin_trace_capture
         self._enqueue_pipeline(ns, sh)
         ttnn.synchronize_device(self.device)
 
-        # 3) Capture ALL 3 persistent generic_op programs into ONE Metal trace!
+        # 2) Capture ALL 3 persistent generic_op programs into ONE unified Metal trace for ALL N in 1..16!
         tid = ttnn.begin_trace_capture(self.device, cq_id=0)
         self._enqueue_pipeline(ns, sh)
         ttnn.end_trace_capture(self.device, tid, cq_id=0)
@@ -302,7 +302,7 @@ class FastWAMMegakernelModel:
         st_tile = torch.zeros(TILE, TILE, dtype=torch.bfloat16)
         st_tile[0, : C.PROPRIO_DIM] = state_norm_vec.to(torch.bfloat16)
 
-        ht_pix = ttnn.from_torch(pix_patch.to(torch.bfloat16).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+        ht_pix = ttnn.from_torch(pix_patch.to(torch.bfloat16).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
         ht_st = ttnn.from_torch(st_tile.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
         ht_n = ttnn.from_torch(noise_t.float().contiguous(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
 

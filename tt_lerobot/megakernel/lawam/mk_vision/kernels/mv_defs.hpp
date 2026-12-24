@@ -53,8 +53,9 @@ constexpr uint32_t PAGE_TILES = 8;  // one weight page = 8 bf16 tiles = 16 KB
 constexpr uint32_t RB_1 = 1;     // row tiles per band
 constexpr uint32_t MT_1 = 8;     // row tiles (1 camera)
 constexpr uint32_t MM_T_1 = 2;   // merged row tiles (64 tokens)
-constexpr uint32_t INF_CAP = 256; // CB_INF / CB_INA / CB_PIX capacity (tiles; every push is the full capacity): the
-                                  // merger bands need merged input (128) + merger f (128) in both programs
+constexpr uint32_t INF_CAP = 384; // CB_INF (bfp8, 384*1088 = 417,792 B = 12 * lcm(1088, 2048)!)
+constexpr uint32_t INA_CAP = 204; // CB_INA / CB_PIX (bf16 view of CB_INF: 204*2048 = 417,792 B!)
+constexpr uint32_t MRG_F_OFF = 256; // merger f (128 bfp8 tiles at 256..383, disjoint from CB_INA[0..127]!)
 constexpr uint32_t FO_CAP = 6;    // CB_FO capacity (= RB * FB = MFB; every push is the full capacity)
 
 // ---------------------------------------------------------------- circular buffers
@@ -138,7 +139,13 @@ constexpr uint32_t N_SRCV = 8;
 constexpr uint32_t W_MX = 104;    // 104 + x: merged-input slice of column x landed in the merger row (merger + 1;
                                   // MV_MRGX: each merger-band core reads 1 / C of its merged row and multicasts it)
 constexpr uint32_t W_SRCX = 116;  // the local source word of those flags
-constexpr uint32_t N_SYNC = 120;
+constexpr uint32_t W_IA_DONE = 117; // row-hub -> row: CB_INA generation
+constexpr uint32_t W_ST_DONE = 118; // row-hub -> row: CB_STAT generation
+constexpr uint32_t W_IX_DONE = 119; // row-hub -> row: CB_INX generation
+constexpr uint32_t W_IF_DONE = 120; // row-hub -> row: CB_INF generation
+constexpr uint32_t W_SRCU = 121;    // unicast flag source word
+constexpr uint32_t W_MX_DONE = 122; // row-hub -> row: MV_MRGX merged input generation
+constexpr uint32_t N_SYNC = 124;
 constexpr uint32_t SYNC_PROF = 2048;  // byte offset of the MV_PROF time-stamp words (BRISC 0..127, NCRISC 128..191,
                                       // TRISC 192..255)
 constexpr uint32_t PROF_WORDS = 256;
@@ -187,7 +194,8 @@ constexpr uint32_t A_P0M = 40;    // first page of this column in a merger arena
 constexpr uint32_t A_NPM = 41;    // pages of this column per merger
 constexpr uint32_t A_P0E = 42;    // first page of this column in the patch arena
 constexpr uint32_t A_NPE = 43;    // pages of this column in the patch arena
-constexpr uint32_t N_RT_ARGS = 44;
+constexpr uint32_t A_STRY0 = 44;  // 44..47: NoC y of the sn-1 non-reader cores in this strip (unicast kv_read!)
+constexpr uint32_t N_RT_ARGS = 48;
 
 // ---------------------------------------------------------------- common runtime args
 constexpr uint32_t C_ALL_X0 = 0;  // whole-grid rectangle (NoC)
@@ -231,6 +239,6 @@ constexpr uint32_t RBK = RB;
 constexpr uint32_t MTK = MT;
 constexpr uint32_t MMK = MM_T;
 #endif
-static_assert(RB * F_T == INF_CAP && RB * FB == FO_CAP && MFB == FO_CAP, "full-capacity pushes");
+static_assert(RB * F_T <= INF_CAP && RB * FB <= FO_CAP && MFB == FO_CAP, "full-capacity pushes");
 
 }  // namespace mvx

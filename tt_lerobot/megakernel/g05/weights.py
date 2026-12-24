@@ -51,13 +51,14 @@ def pack_pair_striped_arena(
     ops_spec: Sequence[Tuple[torch.Tensor, int, int, Callable[[int, int], int]]],
     *,
     dtype: torch.dtype = torch.bfloat16,
+    ncol: int = 11,
 ) -> torch.Tensor:
-    """Pack a sequence of pair-based matmul ops into one 8-bank striped ``[8, T_per_bank, 32, 32]`` arena.
+    """Pack a sequence of pair-based matmul ops into one column-staggered 8-bank ``[8, T_per_bank, 32, 32]`` arena.
 
     Each entry in ``ops_spec`` is ``(w_kn [K, N], np_pairs, piece, pair_col_fn)``.
-    Global page ``g = p * nq + q`` (`p in 0..np-1`, `q in 0..nq-1`) holds ``2 * piece`` tiles:
-    interleaved ``[W(q*piece + k, col(p, 0)), W(q*piece + k, col(p, 1))]`` for ``k in 0..piece-1``.
-    Page ``g`` is stored in DRAM bank ``g % 8`` at slot ``g // 8`` inside that op's region.
+    Column ``x in 0..ncol-1`` owns ``n_x`` pairs (`p0_x .. p0_x + n_x - 1`) and streams ``n_x * nq`` local pages
+    ``j = 0 .. n_x * nq - 1``. Page ``j`` of column ``x`` is placed in DRAM bank ``(x + j) % 8``, so all ``ncol``
+    weight-feeder cores hit ALL 8 DRAM banks uniformly on every single iteration ``j`` (zero lockstep collisions!).
     """
     bank_chunks: List[List[torch.Tensor]] = [[] for _ in range(N_DRAM_BANKS)]
     for w_kn, np_pairs, piece, col_fn in ops_spec:
@@ -65,23 +66,30 @@ def pack_pair_striped_arena(
         kt = wt.shape[0]
         assert kt % piece == 0, (kt, piece)
         nq = kt // piece
-        total_pages = np_pairs * nq
-        pages_per_bank = (total_pages + N_DRAM_BANKS - 1) // N_DRAM_BANKS
         pt = 2 * piece
-        region = torch.zeros(N_DRAM_BANKS, pages_per_bank, pt, TILE, TILE, dtype=dtype)
-        for p in range(np_pairs):
-            c0 = col_fn(p, 0)
-            c1 = col_fn(p, 1)
-            for q in range(nq):
-                g = p * nq + q
-                b = g % N_DRAM_BANKS
-                s = g // N_DRAM_BANKS
-                k0 = q * piece
-                k1 = k0 + piece
-                region[b, s, 0::2] = wt[k0:k1, c0]
-                region[b, s, 1::2] = wt[k0:k1, c1]
+        bank_pages: List[List[torch.Tensor]] = [[] for _ in range(N_DRAM_BANKS)]
+        for x in range(ncol):
+            n_x = np_pairs // ncol + (1 if x < np_pairs % ncol else 0)
+            p0_x = x * (np_pairs // ncol) + min(x, np_pairs % ncol)
+            j = 0
+            for s in range(n_x):
+                p = p0_x + s
+                c0 = col_fn(p, 0)
+                c1 = col_fn(p, 1)
+                for q in range(nq):
+                    k0 = q * piece
+                    k1 = k0 + piece
+                    page = torch.empty(pt, TILE, TILE, dtype=dtype)
+                    page[0::2] = wt[k0:k1, c0]
+                    page[1::2] = wt[k0:k1, c1]
+                    bank_pages[(x + j) % N_DRAM_BANKS].append(page)
+                    j += 1
+        max_slots = max(len(bp) for bp in bank_pages)
+        zero_page = torch.zeros(pt, TILE, TILE, dtype=dtype)
         for b in range(N_DRAM_BANKS):
-            bank_chunks[b].append(region[b].reshape(-1, TILE, TILE))
+            while len(bank_pages[b]) < max_slots:
+                bank_pages[b].append(zero_page)
+            bank_chunks[b].append(torch.cat(bank_pages[b], dim=0))
     return torch.stack([torch.cat(bank_chunks[b], dim=0) for b in range(N_DRAM_BANKS)], dim=0)
 
 
@@ -238,6 +246,52 @@ class G05FoldedWeights:
             out[s, 144] = row_bcast_tiles(1.0 + sf).to(torch.bfloat16)
             out[s, 145] = row_bcast_tiles(bf).to(torch.bfloat16)
         return out
+
+    def build_adarms_compact(self, num_steps: int, dt: Optional[float] = None) -> torch.Tensor:
+        """Compute compact per-owner AdaRMS vectors in EXACT TRISC consumption order: ``[32 * 73 * 32, 32]`` bf16.
+
+        For each Owner ``n in 0..31``, packs ``MAX_NUM_STEPS * 146 = 2336 = 73 * 32`` rows of 32 bf16 scalars
+        into 73 standard ``[32, 32]`` tiles (149.5 KB per Owner core -> 100% L1-resident at boot!).
+        Consumption order within step ``s`` (``idx = s * 146 + v``):
+          - ``v = 0, 1``: ``(1 + s1[0]), b1[0]``
+          - For ``l = 0..23`` (base ``2 + 6 * l``):
+              ``+0: g1[l]``, ``+1: (1 + s2[l])``, ``+2: b2[l]``, ``+3: g2[l]``,
+              ``+4: (1 + s1[l+1])`` (or ``1 + sf`` on ``l==23``),
+              ``+5: b1[l+1]`` (or ``bf`` on ``l==23``).
+        """
+        step_dt = (-1.0 / float(num_steps)) if dt is None else float(dt)
+        vecs = torch.zeros(C.MAX_NUM_STEPS, C.E_ADA_VECS_PER_STEP, C.E_HIDDEN, dtype=torch.bfloat16)
+        for s in range(num_steps):
+            t_val = 1.0 + s * step_dt
+            emb = C.encode_flow_timestep(t_val, C.E_HIDDEN)
+            tc = F.silu(F.linear(F.silu(F.linear(emb, self.time_in_w, self.time_in_b)), self.time_out_w, self.time_out_b))
+            s1s, b1s, g1s, s2s, b2s, g2s = [], [], [], [], [], []
+            for lay in self.expert_layers:
+                s1, b1, g1 = F.linear(tc, lay.ada1_w, lay.ada1_b).chunk(3, dim=-1)
+                s2, b2, g2 = F.linear(tc, lay.ada2_w, lay.ada2_b).chunk(3, dim=-1)
+                s1s.append(1.0 + s1)
+                b1s.append(b1)
+                g1s.append(g1)
+                s2s.append(1.0 + s2)
+                b2s.append(b2)
+                g2s.append(g2)
+            sf, bf, _ = F.linear(tc, self.ada_final_w, self.ada_final_b).chunk(3, dim=-1)
+            vecs[s, 0] = s1s[0].to(torch.bfloat16)
+            vecs[s, 1] = b1s[0].to(torch.bfloat16)
+            for l in range(C.E_L):
+                base = 2 + 6 * l
+                vecs[s, base + 0] = g1s[l].to(torch.bfloat16)
+                vecs[s, base + 1] = s2s[l].to(torch.bfloat16)
+                vecs[s, base + 2] = b2s[l].to(torch.bfloat16)
+                vecs[s, base + 3] = g2s[l].to(torch.bfloat16)
+                if l + 1 < C.E_L:
+                    vecs[s, base + 4] = s1s[l + 1].to(torch.bfloat16)
+                    vecs[s, base + 5] = b1s[l + 1].to(torch.bfloat16)
+                else:
+                    vecs[s, base + 4] = (1.0 + sf).to(torch.bfloat16)
+                    vecs[s, base + 5] = bf.to(torch.bfloat16)
+        # [16, 146, 32, 32] -> [32, 2336, 32] -> [32 * 2336, 32] tiled
+        return vecs.reshape(C.MAX_NUM_STEPS * C.E_ADA_VECS_PER_STEP, C.E_D, TILE).permute(1, 0, 2).contiguous().reshape(-1, TILE)
 
 
 def resolve_snapshot(repo_or_dir: str) -> str:

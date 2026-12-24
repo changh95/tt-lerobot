@@ -129,7 +129,7 @@ class SmolVLAMegakernel:
             device, weights, max_pt=max_pt, registry=self.registry, consts=self.vision_prog.consts
         )
         self.expert_shared = SmolExpertWeightsOnDevice(
-            device, weights, max_rt=max_rt, registry=self.registry, consts=self.vision_prog.consts
+            device, weights, max_rt=max_rt, registry=self.registry, consts=self.vision_prog.consts, ncol=self.grid_x
         )
         self.expert_shared.upload_step_schedule(self.num_steps, self.dt)
 
@@ -310,7 +310,7 @@ class SmolVLAMegakernel:
         return time.perf_counter() - t0
 
     def reconfigure_runtime_steps(self, num_steps: int, dt: Optional[float] = None) -> None:
-        """Change runtime ``num_steps`` (1..16) & ``dt`` without recompiling ANY C++ binary!"""
+        """Change runtime ``num_steps`` (1..16) & ``dt`` via fixed 64B DRAM ctrl_buf — ZERO trace invalidation!"""
         import ttnn
 
         if not 1 <= int(num_steps) <= C.MAX_NUM_STEPS:
@@ -319,25 +319,11 @@ class SmolVLAMegakernel:
         new_dt = (-1.0 / float(new_steps)) if dt is None else float(dt)
         if new_steps == self.num_steps and abs(new_dt - self.dt) < 1e-9:
             return
-        self.release_traces()
         self.num_steps = new_steps
         self.dt = new_dt
         self.expert_shared.upload_step_schedule(self.num_steps, self.dt)
-        # Re-capture traces with new runtime common_args (zero C++ recompilation!)
-        for b in self.prompt_buckets:
-            self._enqueue_bucket(b)
         ttnn.synchronize_device(self.device)
         self.registry.verify()
-        for b in self.prompt_buckets:
-            self.device.set_program_cache_misses_allowed(False)
-            tid = ttnn.begin_trace_capture(self.device, cq_id=0)
-            try:
-                self._enqueue_bucket(b)
-            finally:
-                ttnn.end_trace_capture(self.device, tid, cq_id=0)
-                self.device.set_program_cache_misses_allowed(True)
-            self.traces[b] = tid
-        ttnn.synchronize_device(self.device)
 
     def select_prompt_bucket(self, instruction: str, override: Optional[int] = None) -> Tuple[int, List[int], int]:
         if override is not None:
@@ -456,10 +442,9 @@ class SmolVLAMegakernel:
             put(text_host["cos_od"], self.cos_od_buf)
             put(text_host["sin_od"], self.sin_od_buf)
             self._resident_expert_key = exp_key
-        ttnn.synchronize_device(self.device)
         t_up1 = time.perf_counter()
 
-        # Replay ONE Metal trace containing SMOL_VISION -> SMOL_PREFIX -> SMOL_EXPERT!
+        # Replay ONE Metal trace containing SMOL_VISION -> SMOL_PREFIX -> SMOL_EXPERT (strict FIFO on cq_id=0)!
         ttnn.execute_trace(self.device, self.traces[bucket], cq_id=0, blocking=False)
         ttnn.synchronize_device(self.device)
         t_dev1 = time.perf_counter()

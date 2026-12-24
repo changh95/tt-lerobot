@@ -11,6 +11,8 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 
+from tt_lerobot.megakernel.common import upload_bank_striped_arena
+
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 DEFS_PATH = os.path.join(KDIR, "prep_defs.hpp")
 KERNELS = {r: os.path.join(KDIR, f"prep_{r}.cpp") for r in ("ncrisc", "brisc", "trisc")}
@@ -29,7 +31,7 @@ def _parse_defs(path: str = DEFS_PATH) -> Dict[str, int]:
 
 G = _parse_defs()
 TILE = 32
-T16, T32 = 2048, 4096
+T8, T16, T32 = 1088, 2048, 4096
 
 
 def split(total: int, parts: int) -> List[int]:
@@ -59,7 +61,7 @@ def _tg_bias(wt: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 class DiTPrepMK:
     """Computes ``cond_vlm = enc_vlm(h_vlm)`` + all 8 cross-attention layers' K/V in ONE persistent ``generic_op``."""
 
-    def __init__(self, device, rd: Callable[[str], torch.Tensor], *, slots: int = 16, timings: Optional[Dict[str, float]] = None):
+    def __init__(self, device, rd: Callable[[str], torch.Tensor], *, slots: int = 24, fidelity: str = "HiFi2", timings: Optional[Dict[str, float]] = None):
         import ttnn
 
         t0 = time.perf_counter()
@@ -69,6 +71,7 @@ class DiTPrepMK:
         gx, gy = self.grid
         assert gy == G["GY"]
         self.slots = int(slots)
+        self.fidelity = str(fidelity)
 
         self._noc: Dict[Tuple[int, int], Tuple[int, int]] = {}
         for x in range(gx):
@@ -120,7 +123,19 @@ class DiTPrepMK:
             kv0 += nkv
             p0 += np_
 
-        arena_t = tilize(torch.cat(streams, dim=0)).reshape(-1, G["PAGE_TILES"] * 1024).contiguous()
+        tiles_all = torch.cat(streams, dim=0)
+        n_pages = tiles_all.shape[0] // G["PAGE_TILES"]
+        assert tiles_all.shape[0] == n_pages * G["PAGE_TILES"]
+        pb = -(-n_pages // 8)
+        pad_p = pb * 8 - n_pages
+        if pad_p:
+            tiles_all = torch.cat([tiles_all, torch.zeros(pad_p * G["PAGE_TILES"], TILE, TILE, dtype=tiles_all.dtype)], dim=0)
+        arena_8 = (
+            tiles_all.reshape(pb, 8, G["PAGE_TILES"], TILE, TILE)
+            .permute(1, 0, 2, 3, 4)
+            .contiguous()
+            .reshape(8, pb * G["PAGE_TILES"], TILE, TILE)
+        )
 
         # Constants & enc_vlm LN gamma/beta
         ct = torch.zeros(G["N_CONST"], TILE, TILE)
@@ -136,9 +151,7 @@ class DiTPrepMK:
         ln_t = torch.cat([gln, bln], dim=0).contiguous()
 
         dram = ttnn.DRAM_MEMORY_CONFIG
-        self.arena = ttnn.from_torch(
-            arena_t.reshape(1, 1, *arena_t.shape), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dram
-        )
+        self.arena = upload_bank_striped_arena(device, arena_8, dtype=ttnn.bfloat8_b)
         self.consts = ttnn.from_torch(ct.reshape(1, 1, -1, TILE), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=dram)
         self.ln = ttnn.from_torch(ln_t.reshape(1, 1, -1, TILE), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, memory_config=dram)
         self._desc: Dict[Tuple, object] = {}
@@ -180,7 +193,7 @@ class DiTPrepMK:
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
         modes = [ttnn.UnpackToDestMode.Default] * 64
         cb_specs = [
-            (G["CB_W"], ttnn.bfloat16, T16, self.slots * G["PAGE_TILES"], False),
+            (G["CB_W"], ttnn.bfloat8_b, T8, self.slots * G["PAGE_TILES"], False),
             (G["CB_HVLM"], ttnn.bfloat16, T16, G["VLM_T"], False),
             (G["CB_CV"], ttnn.bfloat16, T16, 2 * G["VIS_T"], False),
             (G["CB_X"], ttnn.float32, T32, G["NY_MAX"], True),
@@ -202,7 +215,7 @@ class DiTPrepMK:
                 total_size=ps * cnt, core_ranges=cores,
                 format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=cid, data_format=dt, page_size=ps)],
             ))
-        ct = [gx, self.slots] + list(ttnn.TensorAccessorArgs(self.arena).get_compile_time_args())
+        ct = [gx, self.slots] + list(ttnn.TensorAccessorArgs(self.consts).get_compile_time_args())
         rt = ttnn.RuntimeArgs()
         for x in range(gx):
             col = self.cols[x]
@@ -221,21 +234,23 @@ class DiTPrepMK:
                 a[G["A_P0"]], a[G["A_NP"]], a[G["A_PAD"]] = col["p0"], col["np"], col["pad"]
                 rt[x][y] = a
 
+        fid_map = {"LoFi": 0, "HiFi2": 2, "HiFi3": 3, "HiFi4": 4}
+        defines = [("DP_FID", str(fid_map[self.fidelity]))]
         cc = ttnn.ComputeConfigDescriptor(
-            math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
+            math_fidelity=getattr(ttnn.MathFidelity, self.fidelity), fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
         )
         cc.unpack_to_dest_mode = modes
         fp = ttnn.KernelDescriptor.SourceType.FILE_PATH
         dm = ttnn.DataMovementConfigDescriptor
         kernels = [
             ttnn.KernelDescriptor(kernel_source=KERNELS["ncrisc"], source_type=fp, core_ranges=cores,
-                                  compile_time_args=ct, runtime_args=rt, common_runtime_args=common,
+                                  compile_time_args=ct, runtime_args=rt, common_runtime_args=common, defines=defines,
                                   config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0)),
             ttnn.KernelDescriptor(kernel_source=KERNELS["brisc"], source_type=fp, core_ranges=cores,
-                                  compile_time_args=ct, runtime_args=rt, common_runtime_args=common,
+                                  compile_time_args=ct, runtime_args=rt, common_runtime_args=common, defines=defines,
                                   config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1)),
             ttnn.KernelDescriptor(kernel_source=KERNELS["trisc"], source_type=fp, core_ranges=cores,
-                                  compile_time_args=ct, runtime_args=rt, common_runtime_args=common, config=cc),
+                                  compile_time_args=ct, runtime_args=rt, common_runtime_args=common, defines=defines, config=cc),
         ]
         sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in (0, 1)]
         desc = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)

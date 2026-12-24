@@ -138,8 +138,8 @@ def make_preset(
     grid_x: int = 11,
     grid_y: int = 10,
     num_cameras: int = NUM_CAMERAS,
-    mm_fidelity: int = 2,
-    att_fidelity: int = 2,
+    mm_fidelity: int = 0,
+    att_fidelity: int = 0,
 ) -> LingBotVACompiledPreset:
     if grid_x not in (11, 12) or grid_y != 10:
         raise ValueError(f"grid={grid_x}x{grid_y} unsupported (expected 11x10 or 12x10)")

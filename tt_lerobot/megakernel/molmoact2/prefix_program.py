@@ -20,11 +20,10 @@ from .weights import MolmoAct2FoldedWeights, pack_pair_striped_arena, row_bcast_
 KDIR = Path(__file__).resolve().parent / "kernels"
 MP_KERNELS = {r: str(KDIR / f"mp_{r}.cpp") for r in ("ncrisc", "brisc", "trisc")}
 
-# Must match mp_defs.hpp
-CB_IN0, CB_W8, CB_W16, CB_S16, CB_S32, CB_PART = 0, 1, 2, 3, 4, 5
-CB_O16, CB_O32, CB_X32, CB_SCR, CB_R = 6, 7, 8, 9, 10
-CB_Q, CB_KV, CB_MSK, CB_SS, CB_M, CB_PL, CB_OP, CB_PM, CB_D = 11, 12, 13, 14, 15, 16, 17, 18, 19
-CB_CONST, CB_SYNC, CB_OPD, CB_ARENA, CB_STAT = 20, 21, 22, 23, 24
+CB_IN08, CB_W8, CB_O8, CB_S16, CB_RES16, CB_KV8 = 0, 1, 2, 3, 4, 5
+CB_O16, CB_O32, CB_X16, CB_SCR, CB_R = 6, 7, 8, 9, 10
+CB_Q, CB_MSK, CB_SS, CB_M, CB_PL, CB_OP, CB_D, CB_D32 = 11, 12, 13, 14, 15, 16, 17, 18
+CB_CONST, CB_SYNC, CB_OPD, CB_ARENA, CB_STAT = 19, 20, 21, 22, 23
 OPD_BYTES = 256
 SYNC_BYTES = 64 * 16
 T8, T16, T32 = 1088, 2048, 4096
@@ -35,7 +34,30 @@ def _pair_col(p: int, t: int) -> int:
 
 
 def _gu_col(p: int, t: int) -> int:
-    return p + C.V_I * t  # [up(304) | gate(304)]
+    return p + C.V_I * t
+
+
+def _vqkv_pair_order(ncol: int) -> List[int]:
+    assert ncol in (11, 12), ncol
+    order: List[int] = []
+    qk_cur = 0
+    v_cur = 0
+    for x in range(ncol):
+        qk_n = 40 // ncol + (1 if x < (40 % ncol) else 0)
+        if ncol == 11:
+            v_n = 1 if x < 7 else (2 if x < 10 else 3)
+        else:
+            v_n = 0 if x < 4 else 2
+        for hi in range(qk_n):
+            h = qk_cur + hi
+            order.append(2 * h + 0)
+            order.append(2 * h + 1)
+        for vi in range(v_n):
+            order.append(80 + v_cur + vi)
+        qk_cur += qk_n
+        v_cur += v_n
+    assert qk_cur == 40 and v_cur == 16 and len(order) == C.V_NQKV // 2
+    return order
 
 
 class MolmoPrefixWeightsOnDevice:
@@ -48,11 +70,13 @@ class MolmoPrefixWeightsOnDevice:
         max_pt: int,
         registry: PersistentBufferRegistry,
         consts: Optional[Any] = None,
+        ncol: int = 11,
     ) -> None:
         import ttnn
 
         self.device = device
         self.max_pt = int(max_pt)
+        self.ncol = int(ncol)
         dram = ttnn.DRAM_MEMORY_CONFIG
 
         self.embed = registry.register(
@@ -66,12 +90,17 @@ class MolmoPrefixWeightsOnDevice:
             ),
         )
 
-        # 36 bf16 QKV arenas + 35 bfp8 (VO, VGU, VDOWN) arenas
+        pair_order = _vqkv_pair_order(self.ncol)
+
+        def _vqkv_col(p: int, t: int) -> int:
+            orig_p = pair_order[p]
+            return 2 * orig_p + t
+
         self.wv_qkv = []
         self.wv = []
         vvec_tiles = []
         for l, lay in enumerate(weights.prefix_layers):
-            a_qkv = pack_pair_striped_arena([(lay.w_qkv, C.V_NQKV // 2, 16, _pair_col)])
+            a_qkv = pack_pair_striped_arena([(lay.w_qkv, C.V_NQKV // 2, 16, _vqkv_col)])
             self.wv_qkv.append(
                 registry.register(f"mp/wvqkv_{l}", upload_bank_striped_arena(device, a_qkv, dtype=ttnn.bfloat8_b))
             )
@@ -81,7 +110,7 @@ class MolmoPrefixWeightsOnDevice:
                     [
                         (lay.w_o, C.V_D // 2, 16, _pair_col),
                         (lay.w_gu, C.V_I, 16, _gu_col),
-                        (lay.w_down, C.V_D // 2, 16, _pair_col),
+                        (lay.w_down, C.V_D // 2, 19, _pair_col),  # piece=19 -> w_slots=6, 11-col in0_source!
                     ]
                 )
                 self.wv.append(
@@ -117,17 +146,15 @@ class MolmoPrefixWeightsOnDevice:
                 ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dtype, ttnn.TILE_LAYOUT, device, dram),
             )
 
-        max_mt = max(16 if self.max_pt <= 16 else ((self.max_pt + 2) // 3) * 3, self.max_pt)
+        max_mt = max(self.max_pt if self.max_pt <= 18 else ((self.max_pt + 2) // 3) * 3, self.max_pt)
         rows = max_mt * TILE
-        self.x_v = scratch("mp/x_v", [rows, C.V_HIDDEN], ttnn.float32)
-        self.xn_v = scratch("mp/xn_v", [rows, C.V_HIDDEN], ttnn.bfloat16)
-        self.q_v = scratch("mp/q_v", [C.V_HQ * rows, C.V_HD_RAW], ttnn.bfloat16)
-        self.ctx_v = scratch("mp/ctx_v", [rows, C.V_NQ * TILE], ttnn.bfloat16)
-        self.h_v = scratch("mp/h_v", [rows, C.V_INTER], ttnn.bfloat16)
-
-        # Consolidated 36-layer K/V cache buffers shared between MOLMO_PREFIX -> MOLMO_EXPERT!
-        self.k_all = scratch("mp/k_all", [C.V_L * self.max_pt * TILE, C.V_NKV * TILE], ttnn.bfloat16)
-        self.v_all = scratch("mp/v_all", [C.V_L * self.max_pt * TILE, C.V_NKV * TILE], ttnn.bfloat16)
+        self.x_v = scratch("mp/x_v", [rows, C.V_HIDDEN], ttnn.bfloat16)
+        self.xn_v = scratch("mp/xn_v", [rows, C.V_HIDDEN], ttnn.bfloat8_b)
+        self.q_v = scratch("mp/q_v", [C.V_HQ * rows, C.V_HD_RAW], ttnn.bfloat8_b)
+        self.ctx_v = scratch("mp/ctx_v", [rows, C.V_NQ * TILE], ttnn.bfloat8_b)
+        self.h_v = scratch("mp/h_v", [rows, C.V_INTER], ttnn.bfloat8_b)
+        self.k_all = scratch("mp/k_all", [C.V_L * self.max_pt * TILE, C.V_NKV * TILE], ttnn.bfloat8_b)
+        self.v_all = scratch("mp/v_all", [C.V_L * self.max_pt * TILE, C.V_NKV * TILE], ttnn.bfloat8_b)
 
 
 class MolmoPrefixProgram:
@@ -145,13 +172,13 @@ class MolmoPrefixProgram:
         self.shared = shared
         self.preset = preset
         self.ncol = preset.grid_x
+        assert self.ncol == shared.ncol, (self.ncol, shared.ncol)
         self.pt = preset.pt
         self.nb = preset.nb_vlm
         self.rpb = preset.rpb_vlm
         self.mt = preset.mt_vlm
         self.p_tok = preset.prefix_len
-        # Worst L1 op is W_VO: ~750 KB at RPB=2 (PT=16), ~1,030 KB at RPB=3 (PT=18/20)
-        self.arena_bytes = 851_968 if self.rpb <= 2 else 1_114_112
+        self.arena_bytes = 1_015_808 if self.rpb <= 2 else 1_261_568
 
         self._noc: Dict[Tuple[int, int], Tuple[int, int]] = {}
         for x in range(self.ncol):
@@ -164,10 +191,8 @@ class MolmoPrefixProgram:
         return [min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])]
 
     def _core_args(self, x: int, y: int) -> List[int]:
-        wf = self._noc[(x, 8)]
-        ifxy = self._noc[(y, 9)] if y < 8 else (0, 0)
+        wf = self._noc[(x, 9)]
         hub = self._noc[(self.ncol - 1, 9)]
-        rowy = self._noc[(0, x)][1] if (y == 9 and x < 8) else 0
         g = self._rect((0, 0), (self.ncol - 1, 9))
         return [
             x,
@@ -175,12 +200,9 @@ class MolmoPrefixProgram:
             y * self.ncol + x,
             wf[0],
             wf[1],
-            ifxy[0],
-            ifxy[1],
             hub[0],
             hub[1],
             self._noc[(x, 0)][0],
-            rowy,
             self._noc[(0, 0)][0],
             self._noc[(self.ncol - 1, 0)][0],
             g[0],
@@ -231,11 +253,12 @@ class MolmoPrefixProgram:
             cbd(3 * T16, CB_CONST, bf16, T16),
             cbd(SYNC_BYTES, CB_SYNC, bf16, SYNC_BYTES),
             cbd(2 * OPD_BYTES, CB_OPD, bf16, OPD_BYTES),
-            cbd(T8, CB_W8, bfp8, T8),
         ]
-        for idx in (CB_IN0, CB_W16, CB_S16, CB_O16, CB_Q, CB_KV, CB_MSK, CB_SS, CB_M, CB_OP, CB_PM):
+        for idx in (CB_IN08, CB_W8, CB_O8, CB_KV8, CB_Q):
+            cbs.append(cbd(T8, idx, bfp8, T8))
+        for idx in (CB_S16, CB_RES16, CB_O16, CB_X16, CB_MSK, CB_SS, CB_M, CB_OP, CB_D):
             cbs.append(cbd(T16, idx, bf16, T16))
-        for idx in (CB_S32, CB_PART, CB_O32, CB_X32, CB_SCR, CB_R, CB_PL, CB_D, CB_STAT):
+        for idx in (CB_O32, CB_SCR, CB_R, CB_PL, CB_D32, CB_STAT):
             cbs.append(cbd(T32, idx, fp32, T32))
         cbs.append(cbd(self.arena_bytes, CB_ARENA, bf16, self.arena_bytes))
         return cbs
@@ -266,8 +289,7 @@ class MolmoPrefixProgram:
                 rt_empty[x][y] = []
 
         modes = [ttnn.UnpackToDestMode.Default] * 64
-        for idx in (CB_S32, CB_PART, CB_PL):
-            modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        modes[CB_PL] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cc = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi2,
             fp32_dest_acc_en=True,

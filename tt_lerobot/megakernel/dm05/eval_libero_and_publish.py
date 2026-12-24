@@ -63,6 +63,8 @@ def run_all(
 
         # 2. Closed-loop LIBERO-Spatial MuJoCo evaluation (all 10 tasks x episodes_per_task = 20 episodes!)
         call_counter = [0]
+        device_latencies_ms: List[float] = []
+        e2e_latencies_ms: List[float] = []
 
         def reset_ep() -> None:
             call_counter[0] = 0
@@ -77,6 +79,8 @@ def run_all(
                 state=obs["state"],
                 seed=seed_val,
             )
+            device_latencies_ms.append(float(pred.device_ms))
+            e2e_latencies_ms.append(float(pred.total_ms))
             return pred.actions, pred.device_ms
 
         backend_stamp = (
@@ -101,10 +105,24 @@ def run_all(
             fps=20,
             reset_fn=reset_ep,
         )
+        steady_dev = device_latencies_ms[2:] if len(device_latencies_ms) > 4 else device_latencies_ms
+        steady_e2e = e2e_latencies_ms[2:] if len(e2e_latencies_ms) > 4 else e2e_latencies_ms
+        dev_arr = np.asarray(steady_dev, dtype=np.float64) if steady_dev else np.array([0.0])
+        e2e_arr = np.asarray(steady_e2e, dtype=np.float64) if steady_e2e else np.array([0.0])
+        manifest["device_ms_median"] = round(float(np.median(dev_arr)), 2)
+        manifest["device_ms_p10"] = round(float(np.percentile(dev_arr, 10)), 2)
+        manifest["device_ms_p90"] = round(float(np.percentile(dev_arr, 90)), 2)
+        manifest["e2e_ms_median"] = round(float(np.median(e2e_arr)), 2)
+        manifest["e2e_ms_p10"] = round(float(np.percentile(e2e_arr, 10)), 2)
+        manifest["e2e_ms_p90"] = round(float(np.percentile(e2e_arr, 90)), 2)
+        manifest["e2e_ms_mean"] = round(float(np.mean(e2e_arr)), 2)
         print(
             f"[libero_spatial] DONE: {manifest['n_success']}/{manifest['n_episodes']} "
             f"({manifest['success_rate_pct']}%, CI95={manifest['wilson_ci95_pct']}) "
-            f"median={manifest['infer_ms_median']} ms (p10={manifest['infer_ms_p10']}, p90={manifest['infer_ms_p90']})",
+            f"device_ms={manifest['device_ms_median']} ms "
+            f"(p10={manifest['device_ms_p10']}, p90={manifest['device_ms_p90']}) | "
+            f"e2e_ms={manifest['e2e_ms_median']} ms "
+            f"(p10={manifest['e2e_ms_p10']}, p90={manifest['e2e_ms_p90']})",
             flush=True,
         )
 
@@ -123,15 +141,15 @@ def run_all(
             stages_summary=[
                 (
                     "Stage 1 (`DM05_VISION`)",
-                    "27L SigLIP-1152 (`448x448 -> 1024 patches/cam`, 1D 4-core head multicast FlashAttn + Horner GELU-tanh, bfp8 bank-striped arenas) + affine PostLN + `2x2` FPU AvgPool (`256 tok/cam`) + `mm_soft_emb_norm` + `mm_input_projection` (`1152 -> 2560`) + on-device untilize in one persistent `ttnn.generic_op`.",
+                    "2-camera batched 27L SigLIP-1152 (`2x1024 patches` in one pass, 96-core 1D KV multicast 2-row FlashAttn + deg-4 Horner GELU-tanh, bfp8 bank-striped arenas + depth-8 trid weight streaming) + affine PostLN + `2x2` FPU AvgPool (`256 tok/cam`) + `mm_soft_emb_norm` + `mm_input_projection` (`1152 -> 2560`, bf16) + on-device untilize in one persistent `ttnn.generic_op`.",
                 ),
                 (
                     "Stage 2 (`DM05_PREFIX`)",
-                    "Interleaved text (`x50.5`) & vision (`x1.0`) on-device embedding + 34L Gemma3-4B (`H=2560`, `I=10240`, `H_Q=8`, `H_KV=4`, `HD=256`, fused QK-Norm + sliding/full RoPE, 4x RMSNorm, GeGLU, image-block bidirectional + causal mask) -> 34 consolidated K/V caches.",
+                    "Interleaved text (`x50.5`) & vision (`x1.0`) on-device embedding + 34L Gemma3-4B (`H=2560`, `I=10240`, `H_Q=8`, `H_KV=4`, `HD=256`, fused W_VQKV+QK-Norm+sliding/full RoPE, fused PostNorm+RMS, 3-feeder 5x5 KV multicast FlashAttn, GeGLU, bfp8 weights/H_V/KV caches) -> 34 consolidated bfp8 K/V caches.",
                 ),
                 (
                     "Stage 3 (`DM05_EXPERT`)",
-                    "Masked `action_in_proj` + 34L Gemma3-1B AdaRMSNorm Action Expert (`H=1024`, `I=4096`, `H_Q=8`, `H_KV=4`, `HD=256`, permanent L1 residual `CB_XRES`, Hub-multicast `CB_ACT`/`CB_RSTD`, fused QKV+QK-Norm+RoPE, double-buffered streaming KV FlashAttn, precomputed AdaRMSNorm modulators) x runtime `N` Euler steps (`1..16`).",
+                    "Zero-global-barrier 64-core unified 8x8 Action Expert (`H=1024`, `I=4096`, `H_Q=8`, `H_KV=4`, `HD=256`): continuous depth-4 trid single-bank weight ring, permanent L1 fp32 residual `CB_XRES`, 32-core chunk-parallel FlashAttn with overlapped GQA-deduplicated bfp8 KV prefetch, compact L1-resident AdaRMSNorm modulators, and 64B DRAM `ctrl_buf` for zero-trace-recapture runtime `N` Euler steps (`1..16`).",
                 ),
             ],
             compiled_params=[
@@ -143,8 +161,8 @@ def run_all(
                 ("att_fidelity", "DM05_ATT_FID", "HiFi2 (2) / HiFi3 (3)", str(att_fidelity)),
             ],
             runtime_params=[
-                ("num_steps", "num_steps (common_rt_arg + MOD_TAB)", "1..16", "10"),
-                ("dt", "dt (common_rt_arg f32_bits)", "(-1.0 / num_steps)", "-0.1"),
+                ("num_steps", "num_steps (64B DRAM ctrl_buf + compact MOD_TAB, zero trace recapture)", "1..16", "10"),
+                ("dt", "dt (64B DRAM ctrl_buf f32_bits)", "(-1.0 / num_steps)", "-0.1"),
                 ("prompt_bucket", "prompt_bucket (per-request trace select)", "{64, 128, 256}", "auto"),
                 ("images", "images (fixed-address im2col)", "num_cameras RGB frames (front, wrist)", "required"),
                 ("prompt / instruction", "prompt (fixed-address tokens/mask/RoPE)", "natural language", "required"),

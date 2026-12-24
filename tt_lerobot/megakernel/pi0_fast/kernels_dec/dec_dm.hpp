@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// pi0_fast Stage 3 (FAST_DECODE): data-movement helpers shared by dec_ncrisc.cpp and dec_brisc.cpp.
+// pi0_fast Stage 3 (FAST_DECODE) v3: data-movement helpers shared by dec_ncrisc.cpp and dec_brisc.cpp.
 #pragma once
 
 #include <cstdint>
@@ -85,30 +85,42 @@ FORCE_INLINE void dmcast_flag(
     noc_async_writes_flushed();
 }
 
+// Monotonic signed int32 ordering for IEEE-754 finite fp32 bits (exact float argmax in 2 integer ops!)
+FORCE_INLINE int32_t f32_ordered(uint32_t bits) {
+    return (bits & 0x80000000u) ? static_cast<int32_t>(bits ^ 0x7FFFFFFFu) : static_cast<int32_t>(bits);
+}
+
 struct DCore {
-    uint32_t x, y, role, bank16, off16, bank8, off8;
-    uint32_t hubx, huby, col0x, col0y, row0x, row0y, nocx;
-    uint32_t nocy[GRID_Y];
+    uint32_t ci, y, role, pkind, pj, owner_m, lm_tiles;
+    uint32_t bank, off8, pages8, off16, pages16;
+    uint32_t col0x, col0y, row0x, row0y, nocx, nocy, col_y0, col_y1;
+    uint32_t col_nocy[8];
     bool has(uint32_t b) const { return (role & b) != 0; }
 };
 
 DEC_OS void load_dcore(DCore& c) {
-    c.x = rta(DA_X);
+    c.ci = rta(DA_CI);
     c.y = rta(DA_Y);
     c.role = rta(DA_ROLE);
-    c.bank16 = rta(DA_BANK16);
-    c.off16 = rta(DA_OFF16);
-    c.bank8 = rta(DA_BANK8);
+    c.pkind = rta(DA_PKIND);
+    c.pj = rta(DA_PJ);
+    c.owner_m = rta(DA_OWNER_M);
+    c.lm_tiles = rta(DA_LM_TILES);
+    c.bank = rta(DA_BANK);
     c.off8 = rta(DA_OFF8);
-    c.hubx = rta(DA_HUBX);
-    c.huby = rta(DA_HUBY);
+    c.pages8 = rta(DA_PAGES8);
+    c.off16 = rta(DA_OFF16);
+    c.pages16 = rta(DA_PAGES16);
     c.col0x = rta(DA_COL0X);
     c.col0y = rta(DA_COL0Y);
     c.row0x = rta(DA_ROW0X);
     c.row0y = rta(DA_ROW0Y);
     c.nocx = rta(DA_NOCX);
-    for (uint32_t i = 0; i < GRID_Y; ++i) {
-        c.nocy[i] = rta(DA_NOCY0 + i);
+    c.nocy = rta(DA_NOCY);
+    c.col_y0 = rta(DA_COL_Y0);
+    c.col_y1 = rta(DA_COL_Y1);
+    for (uint32_t i = 0; i < 8; ++i) {
+        c.col_nocy[i] = rta(DA_NOCY0 + i);
     }
 }
 

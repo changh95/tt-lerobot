@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Stage 4 (LW_ACTION_LOOP) persistent megakernel on 11x10 = 110 Blackhole cores:
-//   30-layer Long-WAM ActionExpert (80 action tokens -> M_T = 3 tiles) x runtime num_steps (1..16) Euler loop!
-//   - Permanent L1-resident residual CB_XRES (3 fp32 tiles) on cores 0..31 (ZERO DRAM activation traffic!)
-//   - Unified 1088 KB L1 arena holding Hub-multicast XN/CTX/H + per-op scratch (zero overlap!)
-//   - Direct 8-bank bfp8 weight reads (869 MB) + 23-tile mixed self-attn (13 clean + 7 future + 3 action)
-//   - Runtime num_steps & non-uniform flow_shift deltas read from fixed-address CTRL_BUF -> ONE Metal trace!
+// Stage 4 (LW_ACTION_LOOP) persistent megakernel — Zero-Barrier 3-Band Disjoint Linked Multi-Hub
+// + 1-Hop Transposed Stats + 128-tile Continuous Depth-4 trid Weight Ring + 72-Core (Band, Head) bfp8 SDPA:
+//   - Band 0 (y=0..2): wid 0..31  | Band 1 (y=3..5): wid 32..63 | Band 2 (y=6..8): wid 64..95 | Row 9: HUB0/1/2
+//   - ALL 3 Bands are 100% disjoint -> HUB0, HUB1, HUB2 run CONCURRENT linked=true mcast_round!
+//   - M_T = 3 (80 action tokens) with rt_dim=3 matmuls (ZERO weight re-unpacks!) + shared 384 KB CB_ACT!
+//   - Compact 1-row L1 VEC (38.9 KB) + step_mod (11.5 KB) via CST_E0 broadcast (192x less DRAM!)
 #pragma once
 #include <cstdint>
 #include "../../lw_common.hpp"
@@ -20,213 +20,176 @@ constexpr uint32_t NCOL = LW_NCOL;
 static_assert(NCOL == 11 || NCOL == 12, "LW_ACTION_LOOP runs on 11x10 or 12x10");
 constexpr uint32_t GRID_Y = 10;
 constexpr uint32_t NCORES = NCOL * GRID_Y;
-constexpr uint32_t HUB_X = NCOL - 1;
-constexpr uint32_t HUB_Y = 9;
-constexpr uint32_t HUB_LIN = HUB_Y * NCOL + HUB_X;   // 109 (or 119 on 12x10)
-constexpr uint32_t HUB2_LIN = HUB_LIN - 1;           // 108 (parallel K-RMSNorm hub during A_SA_ALL)
+// Row 9 dedicated Hubs (completely disjoint from compute Bands 0..2 = rows 0..8!)
+constexpr uint32_t HUB0_LIN = 9 * NCOL + (NCOL - 1);  // 109 (or 119): Band 0 + NORM + Q_rms + XN
+constexpr uint32_t HUB1_LIN = HUB0_LIN - 1;           // 108: Band 1 + K_rms
+constexpr uint32_t HUB2_LIN = HUB0_LIN - 2;           // 107: Band 2 (CTX kg=2)
+constexpr uint32_t WID_HUB0 = 96;
+constexpr uint32_t WID_HUB1 = 97;
+constexpr uint32_t WID_HUB2 = 98;
+constexpr uint32_t WID_IDLE = 0xFF;
 
-constexpr uint32_t A_L = 30;
-constexpr uint32_t A_MT = 3;        // ceil(80 / 32) = 3 row tiles (96 rows, valid 0..79)
-constexpr uint32_t A_D = 32;        // hidden 1024 in tiles
-constexpr uint32_t A_H = 24;        // 24 heads
-constexpr uint32_t A_HD = 4;        // head_dim 128 in tiles
-constexpr uint32_t A_ATT = 96;      // 24 * 4 = 3072 in tiles
-constexpr uint32_t A_F = 128;       // ffn 4096 in tiles
-constexpr uint32_t KV_VID = 20;     // 13 clean + 7 future video KV tiles
-constexpr uint32_t KV_MIX = 23;     // 20 video + 3 action KV tiles
-constexpr uint32_t KV_CTX = 5;      // 129 context tokens = 5 tiles
+constexpr uint32_t A_L       = 30;
+constexpr uint32_t A_MT      = 3;    // ceil(80 / 32) = 3 row tiles (96 rows, valid 0..79)
+constexpr uint32_t A_D       = 32;   // hidden 1024 in tiles
+constexpr uint32_t A_H       = 24;   // 24 heads
+constexpr uint32_t A_HD      = 4;    // head_dim 128 in tiles
+constexpr uint32_t A_ATT     = 96;   // 24 * 4 = 3072 in tiles
+constexpr uint32_t A_F       = 128;  // ffn 4096 in tiles
+constexpr uint32_t KV_VID    = 20;   // 13 clean + 7 future video KV tiles
+constexpr uint32_t KV_MIX    = 23;   // 20 video + 3 action KV tiles
+constexpr uint32_t KV_CTX    = 5;    // 129 context tokens = 5 tiles
 constexpr uint32_t MAX_STEPS = 16;
 
-// ------------------------------------------------------------------ Op kinds
-constexpr uint32_t OP_DONE = 0;
-constexpr uint32_t OP_NOP = 0xFF;
-constexpr uint32_t A_ENC = 1;
-constexpr uint32_t A_NORM = 2;
-constexpr uint32_t A_SA_ALL = 3;
-constexpr uint32_t A_O_PROJ = 4;
-constexpr uint32_t A_CA_ALL = 5;
-constexpr uint32_t A_FF0 = 6;
-constexpr uint32_t A_FF2 = 7;
-constexpr uint32_t A_HEAD = 8;
+// Continuous weight ring geometry: 8 slots x 16 tiles = 128 bfp8 tiles (139,264 B)
+constexpr uint32_t WP_TILES     = 16;
+constexpr uint32_t WP_BYTES     = WP_TILES * lw::T8;        // 17,408 B
+constexpr uint32_t W_RING_PAGES = 8;
+constexpr uint32_t W_RING_TILES = W_RING_PAGES * WP_TILES;  // 128 tiles = 139,264 B
+constexpr uint32_t W_TRID_DEPTH = 4;                        // depth-4 trid (trids 1..4)
 
-constexpr uint32_t SA_ROLE_Q = 0;
-constexpr uint32_t SA_ROLE_K = 1;
-constexpr uint32_t SA_ROLE_V = 2;
-constexpr uint32_t SA_ROLE_HQ = 3;
-constexpr uint32_t SA_ROLE_HK = 4;
+// Compact 1-row (64 B = 32 bf16) VEC slots per layer (20 slots/layer on wid 0..95)
+constexpr uint32_t VS_SA_QKV_B = 0;   // 0..3: Q/K/V bias (4: wid 0..23 Q, 32..55 K, 64..87 V)
+constexpr uint32_t VS_SA_NW    = 4;   // 4..7: SA norm_q (0..23) / norm_k (32..55)
+constexpr uint32_t VS_SA_O_B   = 8;   // 8: SA O bias (1, wid<32)
+constexpr uint32_t VS_N2_W     = 9;   // 9: norm2 weight (1, wid<32)
+constexpr uint32_t VS_N2_B     = 10;  // 10: norm2 bias (1, wid<32)
+constexpr uint32_t VS_CA_Q_B   = 11;  // 11: CA Q bias (1, all wid<96: h=wid%24, d=wid/24)
+constexpr uint32_t VS_CA_NQ    = 12;  // 12..15: CA norm_q weight (4, wid<24)
+constexpr uint32_t VS_CA_O_B   = 16;  // 16: CA O bias (1, wid<32)
+constexpr uint32_t VS_FF0_B    = 17;  // 17..18: FF0 bias (2, wid<64)
+constexpr uint32_t VS_FF2_B    = 19;  // 19: FF2 bias (1, wid<32)
+constexpr uint32_t VS_PER_L    = 20;
+constexpr uint32_t VS_ENC_B    = A_L * VS_PER_L;      // slot 600
+constexpr uint32_t VS_HEAD_B   = A_L * VS_PER_L + 1;  // slot 601
+constexpr uint32_t VEC_SLOTS   = 608;
+constexpr uint32_t VEC_BYTES   = VEC_SLOTS * 64;      // 38,912 B
+constexpr uint32_t SM_SLOTS    = A_L * 6;             // 180 vectors/step on wid 0..31
+constexpr uint32_t SM_BYTES    = SM_SLOTS * 64;       // 11,520 B
+constexpr uint32_t VECL1_BYTES = 51200;
 
-// Per-layer bfp8 8-bank weight arena region byte offsets (uniform across all 30 layers!)
-constexpr uint32_t OFF_SA_QKV = 0;
-constexpr uint32_t OFF_SA_O   = OFF_SA_QKV + 9 * 128 * lw::T8;
-constexpr uint32_t OFF_CA_Q   = OFF_SA_O   + 12 * 32 * lw::T8;
-constexpr uint32_t OFF_CA_O   = OFF_CA_Q   + 3 * 128 * lw::T8;
-constexpr uint32_t OFF_FF0    = OFF_CA_O   + 12 * 32 * lw::T8;
-constexpr uint32_t OFF_FF2    = OFF_FF0    + 8 * 64 * lw::T8;
+// ------------------------------------------------------------------ Circular Buffers (0..26 < 32!)
+// Dynamic CBs (0..16) aliased onto CB_BIG (476 KB = 487,424 B):
+constexpr uint32_t CB_W16    = 0;   // bf16 (BRISC->TRISC0: enc/head weights)
+constexpr uint32_t CB_S16    = 1;   // bf16 (BRISC->TRISC0: zero-init row-0 staging for CST_E0!)
+constexpr uint32_t CB_PART   = 2;   // fp32 UnpackToDestFp32 (BRISC->TRISC0: O_PROJ / FF2 partials)
+constexpr uint32_t CB_STAT   = 3;   // fp32 Default (BRISC->TRISC0: Hub stats & CA_Q peer sq FPU reduce!)
+constexpr uint32_t CB_MR     = 4;   // fp32 UnpackToDestFp32 (BRISC->TRISC0: [mu,rstd] / rstd)
+constexpr uint32_t CB_K      = 5;   // bfp8 (BRISC->TRISC0: up to 92 K tiles)
+constexpr uint32_t CB_V      = 6;   // bfp8 (BRISC->TRISC0: up to 92 V tiles)
+constexpr uint32_t CB_Q_PEER = 7;   // bf16 (BRISC->TRISC0: 9 Q_raw peer tiles in 96-core CA_Q)
+constexpr uint32_t CB_O16    = 8;   // bf16 (TRISC2->BRISC)
+constexpr uint32_t CB_O8     = 9;   // bfp8 (TRISC2->BRISC: K_a / V_a direct into B_K/B_V + 80*T8!)
+constexpr uint32_t CB_O32    = 10;  // fp32 (TRISC2->BRISC)
+constexpr uint32_t CB_Q      = 11;  // bf16 (TRISC2->TRISC0 or BRISC->TRISC0: Q[4] or Q[12])
+constexpr uint32_t CB_SC     = 12;  // bf16 (TRISC2->TRISC0: scores/P[23] & SA/CA Q/K raw)
+constexpr uint32_t CB_M      = 13;  // bf16 (TRISC2->TRISC0: SDPA row max)
+constexpr uint32_t CB_MF     = 14;  // fp32 UnpackToDestFp32 (TRISC2->TRISC0: max/inv_l)
+constexpr uint32_t CB_PF     = 15;  // fp32 Default (TRISC2->TRISC0: P_unnorm[23] & A_NORM [x,x^2] & CA/SA sq)
+constexpr uint32_t CB_BIG    = 16;  // raw 487,424 B container!
+// Static permanent CBs (17..26):
+constexpr uint32_t CB_W8     = 17;  // bfp8 [128] continuous depth-4 weight streaming ring (139,264 B!)
+constexpr uint32_t CB_XRES   = 18;  // fp32 [3] permanent residual slice on wid 0..31 (UnpackToDestFp32)
+constexpr uint32_t CB_XT     = 19;  // fp32 [3] permanent Euler x_t on wid 0 (UnpackToDestFp32)
+constexpr uint32_t CB_ACT    = 20;  // bf16 [102] (A_ENC / A_HEAD, aliased onto 204 KB CB_ACT container!)
+constexpr uint32_t CB_ROPE   = 21;  // bf16 [12] 1D Action RoPE (3 rows x [cos0, cos1, sin0, sin1])
+constexpr uint32_t CB_MSK    = 22;  // bf16 [4]  [0]=clean(12), [1]=fut(19), [2]=act(22), [3]=ctx(4)
+constexpr uint32_t CB_CONST  = 23;  // bf16 [4]  constants
+constexpr uint32_t CB_CTRL   = 24;  // raw [128 B] boot control [num_steps, deltas[0..15]]
+constexpr uint32_t CB_VECL1  = 25;  // raw [51,200 B] compact VEC (0..38912) + step_mod (38912..50432)
+constexpr uint32_t CB_SYNC   = 26;  // raw [1024 B] sync words + wid_xy table (256 B) + ctrl (128 B)
+constexpr uint32_t CB_ACT8   = 27;  // bfp8 [192] SHARED Band-local activation (XN 96t / CTX 96t / H 192t = 204 KB!)
+constexpr uint32_t N_CBS     = 28;
 
-// Per-layer VEC tile offsets (stride = 960 tiles/layer)
-constexpr uint32_t VL_SA_QKV_B = 0;
-constexpr uint32_t VL_SA_NQ    = 288;
-constexpr uint32_t VL_SA_NK    = 384;
-constexpr uint32_t VL_SA_O_B   = 480;
-constexpr uint32_t VL_N2_W     = 512;
-constexpr uint32_t VL_N2_B     = 544;
-constexpr uint32_t VL_CA_Q_B   = 576;
-constexpr uint32_t VL_CA_NQ    = 672;
-constexpr uint32_t VL_CA_O_B   = 768;
-constexpr uint32_t VL_FF0_B    = 800;
-constexpr uint32_t VL_FF2_B    = 928;
-constexpr uint32_t VL_STRIDE   = 960;
+constexpr uint32_t BIG_BYTES  = 7 * 69632;  // 487,424 B (476 KB, exact multiple of T8, T16, T32!)
+constexpr uint32_t CTRL_BYTES = 128;
+constexpr uint32_t STRIDE     = 16;
+constexpr uint32_t WIDXY_OFF     = 32 * STRIDE;  // 512..768
+constexpr uint32_t CTRL_SYNC_OFF = 768;          // 768..896
+constexpr uint32_t SYNC_BYTES    = 1024;
 
-// ------------------------------------------------------------------ Circular Buffers (0..24)
-// Dynamic CBs (0..17) aliased onto ONE unified 1088 KB CB_ARENA (1,114,112 B = 16 * 69,632 B):
-constexpr uint32_t CB_ACT = 0;      // bf16 Hub-multicast activation region at arena offset 0 (XN / CTX / H)
-constexpr uint32_t CB_W8 = 1;       // bfp8 weights
-constexpr uint32_t CB_W16 = 2;      // bf16 weights (enc / head)
-constexpr uint32_t CB_S16 = 3;      // bf16 side (bias / gate / norm_w / mod)
-constexpr uint32_t CB_PART = 4;     // fp32 split-K partials (UnpackToDestFp32)
-constexpr uint32_t CB_O16 = 5;      // bf16 output
-constexpr uint32_t CB_O32 = 6;      // fp32 output
-constexpr uint32_t CB_STAT = 7;     // fp32 Hub stats gather (FPU operand)
-constexpr uint32_t CB_TOT = 8;      // fp32 Hub reduced stats (FPU operand)
-constexpr uint32_t CB_MR = 9;       // fp32 [mu, rstd] / [rstd] broadcast (UnpackToDestFp32)
-constexpr uint32_t CB_Q = 10;       // bf16 Q (12 tiles = 3 rows x 4 hd)
-constexpr uint32_t CB_K = 11;       // bf16 K (up to 92 tiles = 23 rows x 4 hd)
-constexpr uint32_t CB_V = 12;       // bf16 V (up to 92 tiles = 23 rows x 4 hd)
-constexpr uint32_t CB_SC = 13;      // bf16 attn scores / P (up to 23 tiles)
-constexpr uint32_t CB_M = 14;       // bf16 attn row max (1 tile)
-constexpr uint32_t CB_MF = 15;      // fp32 attn row max / inv_l (UnpackToDestFp32)
-constexpr uint32_t CB_PF = 16;      // fp32 attn P_unnorm (FPU operand, up to 23 tiles)
-constexpr uint32_t CB_ARENA = 17;   // raw 1,114,112 B contiguous L1 arena!
-// Static permanent L1-resident CBs (18..24):
-constexpr uint32_t CB_XRES = 18;    // fp32 [3] permanent residual slice on cores 0..31 (UnpackToDestFp32)
-constexpr uint32_t CB_XT = 19;      // fp32 [3] permanent Euler x_t on core 0 (UnpackToDestFp32)
-constexpr uint32_t CB_ROPE = 20;    // bf16 [12] 1D Action RoPE (3 rows x [cos0, cos1, sin0, sin1])
-constexpr uint32_t CB_MSK = 21;     // bf16 [4] [0]=clean(12), [1]=fut(19), [2]=act(22), [3]=ctx(4)
-constexpr uint32_t CB_CONST = 22;   // bf16 [4] resident constants
-constexpr uint32_t CB_OPD = 23;     // raw [64 B] x 4 slots NCRISC -> TRISC
-constexpr uint32_t CB_SYNC = 24;    // raw [1024 B] sync words + core_xy (256 B) + CTRL (128 B)
-constexpr uint32_t N_CBS = 25;
+// ------------------------------------------------------------------ Worker offsets inside CB_BIG (487,424 B)
+constexpr uint32_t B_S16     = 0;       // 8 * 2048  =  16,384 (PERMANENTLY zeroed rows 1..31!)
+constexpr uint32_t B_MR_Q    = 16384;   // 6 * 4096  =  24,576 (Band 0 [mu(0..2), rstd(3..5)] & Q_rstd(0..2))
+constexpr uint32_t B_MR_K    = 40960;   // 3 * 4096  =  12,288 (Band 1 K_rstd(0..2))
+constexpr uint32_t B_O32     = 53248;   // 6 * 4096  =  24,576
+constexpr uint32_t B_O16     = 77824;   // 12 * 2048 =  24,576
+constexpr uint32_t B_Q       = 102400;  // 12 * 2048 =  24,576 (4t for 1-row SA SDPA, 12t for 3-row CA SDPA)
+constexpr uint32_t B_SC      = 126976;  // 23 * 2048 =  47,104 (SA Q/K raw[12], CA Q raw[0..2], SDPA SC[23])
+constexpr uint32_t B_Q_PEER  = 133120;  // 9 * 2048  =  18,432 (B_SC + 3*T16: CA_Q peer raw[1..3], disjoint from B_SC[0..2]!)
+constexpr uint32_t B_M       = 174080;  // 1 * 2048  =   2,048
+constexpr uint32_t B_MF      = 176128;  // 1 * 4096  =   4,096
+constexpr uint32_t B_PF      = 180224;  // 23 * 4096 =  94,208 (SDPA PF[23], A_NORM [x,x^2][6], SA/CA sq[3])
+constexpr uint32_t B_PART    = 180224;  // 6 * 4096  =  24,576 (O_PROJ/FF2 partials; popped BEFORE packing B_PF!)
+constexpr uint32_t B_CA_SQP  = 192512;  // 9 * 4096  =  36,864 (B_PF + 3*T32: CA_Q peer sq[1..3], disjoint from B_PF[0..2]!)
+constexpr uint32_t B_NOISE   = 180224;  // 3 * 4096  =  12,288
+constexpr uint32_t B_K       = 274432;  // 92 * 1088 = 100,096 (bfp8 K: 80 video + 12 action!)
+constexpr uint32_t B_W16     = 274432;  // 32 * 2048 =  65,536 (enc/head weights)
+constexpr uint32_t B_V       = 374528;  // 92 * 1088 = 100,096 (bfp8 V: 80 video + 12 action -> 474,624 <= 487,424!)
 
-constexpr uint32_t ARENA_BYTES = 1114112;  // 1088 KB = 1024*1088 = 544*2048 = 272*4096!
-constexpr uint32_t OPD_BYTES = 64;
-constexpr uint32_t STRIDE = 16;
-constexpr uint32_t COREXY_OFF = 32 * STRIDE;       // 512..768
-constexpr uint32_t CTRL_OFF = COREXY_OFF + 256;    // 768..896 (128 B)
-constexpr uint32_t SYNC_BYTES = 1024;
-
-// Arena sub-offsets inside CB_ARENA (1,114,112 B):
-// Shared Hub-multicast activation sizes starting at 0:
-constexpr uint32_t XN_BYTES = A_MT * A_D * lw::T16;     // 96 * 2048 = 196,608
-constexpr uint32_t CTX_BYTES = A_MT * A_ATT * lw::T16;  // 288 * 2048 = 589,824
-constexpr uint32_t H_BYTES = A_MT * A_F * lw::T16;      // 384 * 2048 = 786,432
-
-// 1) A_ENC / A_HEAD:
-constexpr uint32_t EH_W = XN_BYTES;                 // 196,608 (+32*2048 = 262,144)
-constexpr uint32_t EH_S16 = EH_W + 32 * lw::T16;    // 262,144 (+2048 = 264,192)
-constexpr uint32_t EH_O16 = 266240;                 // (+3*2048 = 272,384)
-constexpr uint32_t EH_O32 = 274432;                 // (+3*4096 = 286,720)
-
-// 2) A_NORM:
-constexpr uint32_t AN_HUB_STAT = XN_BYTES;                      // 196,608 (+192*4096 = 983,040)
-constexpr uint32_t AN_HUB_TOT = AN_HUB_STAT + A_D * A_MT * 2 * lw::T32; // 983,040 (+24,576 = 1,007,616)
-constexpr uint32_t AN_HUB_O32 = AN_HUB_TOT + A_MT * 2 * lw::T32;// 1,007,616 (+24,576 = 1,032,192 <= 1,114,112!)
-constexpr uint32_t AN_S16 = XN_BYTES;                           // 196,608 (+4096 = 200,704)
-constexpr uint32_t AN_O32 = 200704;                             // (+6*4096 = 225,280)
-constexpr uint32_t AN_MR = 225280;                              // (+6*4096 = 249,856)
-constexpr uint32_t AN_O16 = 249856;                             // (+3*2048 = 256,000)
-
-// 3) A_SA_ALL & A_CA_ALL:
-constexpr uint32_t AA_W8 = XN_BYTES;                            // 196,608 (+128*1088 = 335,872)
-constexpr uint32_t AA_S16 = 335872;                             // (+8*2048 = 352,256)
-constexpr uint32_t AA_Q = 352256;                               // (+12*2048 = 376,832)
-constexpr uint32_t AA_K = 376832;                               // (+92*2048 = 565,248)
-constexpr uint32_t AA_V = 565248;                               // (+92*2048 = 753,664)
-constexpr uint32_t AA_SC = 753664;                              // (+23*2048 = 800,768)
-constexpr uint32_t AA_M = 800768;                               // (+2048 = 802,816)
-constexpr uint32_t AA_MF = 806912;                              // (+4096 = 811,008)
-constexpr uint32_t AA_PF = 811008;                              // (+23*4096 = 905,216)
-constexpr uint32_t AA_MR = 905216;                              // (+3*4096 = 917,504)
-constexpr uint32_t AA_O32 = 917504;                             // (+3*4096 = 929,792)
-constexpr uint32_t AA_O16 = 929792;                             // (+12*2048 = 954,368 <= 1,114,112!)
-constexpr uint32_t AA_H_STAT = CTX_BYTES;                       // 589,824 (+72*4096 = 884,736)
-constexpr uint32_t AA_H_TOT = AA_H_STAT + A_H * A_MT * lw::T32; // 884,736 (+12,288 = 897,024)
-constexpr uint32_t AA_H_O32 = AA_H_TOT + A_MT * lw::T32;        // 897,024 (+12,288 = 909,312 <= 1,114,112!)
-
-// 4) A_O_PROJ (3x32 split-K; CTX sits at 0..589,824):
-constexpr uint32_t AO_W8 = CTX_BYTES;                           // 589,824 (+32*1088 = 624,640)
-constexpr uint32_t AO_PART = 626688;                            // (+6*4096 = 651,264)
-constexpr uint32_t AO_S16 = 651264;                             // (+2*2048 = 655,360)
-constexpr uint32_t AO_O32 = 655360;                             // (+3*4096 = 667,648)
-
-// 5) A_FF0 (64 cores; XN sits at 0..196,608; Hub gathers H at 0..786,432):
-constexpr uint32_t AF0_W8 = XN_BYTES;                           // 196,608 (+64*1088 = 266,240)
-constexpr uint32_t AF0_S16 = 266240;                            // (+2*2048 = 270,336)
-constexpr uint32_t AF0_O16 = 270336;                            // (+6*2048 = 282,624)
-
-// 6) A_FF2 (2x32 split-K; H sits at 0..786,432):
-constexpr uint32_t AF2_W8 = H_BYTES;                            // 786,432 (+64*1088 = 856,064)
-constexpr uint32_t AF2_PART = 856064;                           // (+3*4096 = 868,352)
-constexpr uint32_t AF2_S16 = 868352;                            // (+2*2048 = 872,448)
-constexpr uint32_t AF2_O32 = 872448;                            // (+3*4096 = 884,736 <= 1,114,112!)
+// Hub (HUB0/HUB1) offsets inside CB_BIG:
+constexpr uint32_t B_H_NORM  = 0;       // 6 * 4096 = 24,576 (transposed [sum_x(0..2), sum_x2(3..5)])
+constexpr uint32_t B_H_CAQ   = 24576;   // 3 * 4096 = 12,288 (transposed [sum_sq(0..2)], rows 24..31 = 0!)
+constexpr uint32_t B_H_SAQ   = 36864;   // 3 * 4096 = 12,288 (transposed [sum_sq(0..2)], rows 24..31 = 0!)
+constexpr uint32_t B_H_O32   = 49152;   // 6 * 4096 = 24,576 (Hub output [mu,rstd] / [rstd] -> 73,728)
 
 // ------------------------------------------------------------------ Sync words (at CB_SYNC base, 0..31)
-constexpr uint32_t S_GO = 0;
-constexpr uint32_t S_ARR = 1;
-constexpr uint32_t S_NCDONE = 2;
-constexpr uint32_t S_BRDONE = 3;
-constexpr uint32_t S_SRC_GO = 4;
-constexpr uint32_t S_STAT = 5;
-constexpr uint32_t S_MR = 6;
-constexpr uint32_t S_KV_ARR = 7;
-constexpr uint32_t S_PART = 8;
-constexpr uint32_t S_GATH = 9;
-constexpr uint32_t S_BCAST = 10;
-
-// TRISC OPD word indices (16 uint32 = 64 B):
-constexpr uint32_t OD_KIND = 0;
-constexpr uint32_t OD_ARG0 = 1;
-constexpr uint32_t OD_ARG1 = 2;
-constexpr uint32_t OD_ARG2 = 3;
-constexpr uint32_t OD_BASE = 4;
-constexpr uint32_t OD_N = 5;
+constexpr uint32_t S_GO       = 0;
+constexpr uint32_t S_ARR      = 1;
+constexpr uint32_t S_BOOT     = 2;
+constexpr uint32_t S_SRC_GO   = 3;
+constexpr uint32_t S_SRC_MR   = 4;
+constexpr uint32_t S_SRC_BC   = 5;
+constexpr uint32_t S_STAT     = 6;
+constexpr uint32_t S_MR_Q     = 7;
+constexpr uint32_t S_MR_K     = 8;
+constexpr uint32_t S_KV_ARR   = 9;
+constexpr uint32_t S_CAQ_ARR  = 10;
+constexpr uint32_t S_PART     = 11;
+constexpr uint32_t S_GATH     = 12;
+constexpr uint32_t S_XN_RDY   = 13;
+constexpr uint32_t S_XN01_RDY = 14;
+constexpr uint32_t S_ACT_RDY  = 15;
+constexpr uint32_t S_H_RDY    = 16;
+constexpr uint32_t S_XT_RDY   = 17;
 
 // ------------------------------------------------------------------ Compile-time args
-constexpr uint32_t CT_EPS = 0;       // f32_bits(1e-6)
-constexpr uint32_t CT_INV_D = 1;     // f32_bits(1.0 / 1024.0)
-constexpr uint32_t CT_INV_A = 2;     // f32_bits(1.0 / 3072.0)
-constexpr uint32_t CT_ACC = 3;
+constexpr uint32_t CT_EPS   = 0;
+constexpr uint32_t CT_INV_D = 1;
+constexpr uint32_t CT_INV_A = 2;
+constexpr uint32_t CT_ACC   = 3;
 
 // ------------------------------------------------------------------ Per-core runtime args
-constexpr uint32_t R_X = 0;
-constexpr uint32_t R_Y = 1;
-constexpr uint32_t R_LIN = 2;
-constexpr uint32_t R_HUBX = 3;
-constexpr uint32_t R_HUBY = 4;
-constexpr uint32_t R_HUB2X = 5;
-constexpr uint32_t R_HUB2Y = 6;
-constexpr uint32_t R_GX0 = 7;
-constexpr uint32_t R_GY0 = 8;
-constexpr uint32_t R_GX1 = 9;
-constexpr uint32_t R_GY1 = 10;
-constexpr uint32_t R_N = 11;
+constexpr uint32_t R_X       = 0;
+constexpr uint32_t R_Y       = 1;
+constexpr uint32_t R_LIN     = 2;
+constexpr uint32_t R_WID     = 3;   // 0..95 worker, 96..98 HUB0..2, 0xFF spare
+constexpr uint32_t R_GX0     = 4;
+constexpr uint32_t R_GY0     = 5;
+constexpr uint32_t R_GX1     = 6;
+constexpr uint32_t R_GY1     = 7;
+constexpr uint32_t R_W_OFF   = 8;
+constexpr uint32_t R_W_PAGES = 9;
+constexpr uint32_t R_NOCY0   = 10;  // 10..19: physical NoC Y for logical rows 0..9
+constexpr uint32_t R_N       = 20;
 
 // ------------------------------------------------------------------ Common runtime args
-constexpr uint32_t C_CTRL = 0;        // uint32 ROW_MAJOR [32] (128B: [num_steps, delta0..15])
-constexpr uint32_t C_NOISE = 1;       // fp32 [96, 32] input noise
-constexpr uint32_t C_OUT = 2;         // fp32 [96, 32] output denoised actions
-constexpr uint32_t C_KV_ALL = 3;      // bf16 [30*20*32, 3072] Video self-attn K cache
-constexpr uint32_t C_VV_ALL = 4;      // bf16 [30*20*32, 3072] Video self-attn V cache
-constexpr uint32_t C_KAC_ALL = 5;     // bf16 [30*5*32, 3072] Action cross-attn K cache
-constexpr uint32_t C_VAC_ALL = 6;     // bf16 [30*5*32, 3072] Action cross-attn V cache
-constexpr uint32_t C_STEPMOD = 7;     // bf16 [16*30*6*32, 32] TILE_LAYOUT runtime step_mod
-constexpr uint32_t C_VEC = 8;         // bf16 [30*VL_STRIDE + 33, 32] biases + norm_w
-constexpr uint32_t C_WENC = 9;        // bf16 [32, 1024] action_encoder weight (32 tiles)
-constexpr uint32_t C_WHEAD = 10;      // bf16 [1024, 32] action_head weight (32 tiles)
-constexpr uint32_t C_ROPE = 11;       // bf16 [12*32, 32] 1D Action RoPE
-constexpr uint32_t C_MSK = 12;        // bf16 [4*32, 32] [0]=clean(12), [1]=fut(19), [2]=act(22), [3]=ctx(4)
-constexpr uint32_t C_CONST = 13;      // bf16 [4*32, 32] constants
-constexpr uint32_t C_COREXY = 14;     // 256-byte core_xy table
-constexpr uint32_t C_WE0 = 15;        // 15..44: 30 layer bfp8 8-bank weight arenas!
-constexpr uint32_t N_COMMON = 45;
+constexpr uint32_t C_CTRL    = 0;
+constexpr uint32_t C_NOISE   = 1;
+constexpr uint32_t C_OUT     = 2;
+constexpr uint32_t C_KV_ALL  = 3;   // bfp8 [30*20*32, 3072] Video self-attn K cache
+constexpr uint32_t C_VV_ALL  = 4;   // bfp8 [30*20*32, 3072] Video self-attn V cache
+constexpr uint32_t C_KAC_ALL = 5;   // bfp8 [30*5*32, 3072]  Action cross-attn K cache
+constexpr uint32_t C_VAC_ALL = 6;   // bfp8 [30*5*32, 3072]  Action cross-attn V cache
+constexpr uint32_t C_STEPMOD = 7;   // compact 1-row [16*32, 180*32] bf16 ROW_MAJOR
+constexpr uint32_t C_VEC     = 8;   // compact 1-row [96, 608*32] bf16 ROW_MAJOR
+constexpr uint32_t C_WENC    = 9;
+constexpr uint32_t C_WHEAD   = 10;
+constexpr uint32_t C_ROPE    = 11;
+constexpr uint32_t C_MSK     = 12;
+constexpr uint32_t C_CONST   = 13;
+constexpr uint32_t C_WIDXY   = 14;
+constexpr uint32_t C_WE_ALL  = 15;  // unified 8-bank bfp8 weight arena (869 MB)
+constexpr uint32_t N_COMMON  = 16;
 
 }  // namespace la

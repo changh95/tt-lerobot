@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Stage 2 (EVO_PREFIX) NCRISC (NoC 0):
-//   - Hybrid Vision+Token embedding lookup + tilize directly from C_VIS_OUT & C_EMB into X_V
-//   - bfp8 8-bank striped weight feeders + compute core receivers + QKV bias / RoPE / residual side reads
-//   - RMSNorm reads (+ final language_model.norm.weight) & Causal GQA 7:1 Attention reads (keys 0..r only!)
+// Stage 2 (EVO_PREFIX) NCRISC (NoC 0) — Unfused W_PDOWN (bfp8 H_V) + 4-Feeder KV Multicast!
 #include "api/dataflow/dataflow_api.h"
 #include "ep_defs.hpp"
 
@@ -110,7 +107,7 @@ FORCE_INLINE uint32_t side16_n(const Op& o, uint32_t p) {
     }
     return (p < P_HQ + P_HKV) ? (2 + 4 * o.rpb) : 2;
 }
-FORCE_INLINE uint32_t side32_n(const Op& o) { return (o.epi == E_RES) ? (2 * o.rpb) : 0; }
+FORCE_INLINE uint32_t side32_n(const Op& o) { return (o.epi == E_RES) ? (mm_ct(o.what) * o.rpb) : 0; }
 
 EVO_OS void read_side(const Op& o, uint32_t p, uint32_t r0) {
     const uint32_t rp = o.rpb;
@@ -118,7 +115,6 @@ EVO_OS void read_side(const Op& o, uint32_t p, uint32_t r0) {
     if (n16) {
         cb_reserve_back(CB_S16, n16);
         uint32_t a = get_write_ptr(CB_S16);
-        // Bias pair first
         rdp(C_BQKV, T16, o.layer * P_NQKV + 2 * p + 0, a + 0 * T16);
         rdp(C_BQKV, T16, o.layer * P_NQKV + 2 * p + 1, a + 1 * T16);
         a += 2 * T16;
@@ -136,11 +132,19 @@ EVO_OS void read_side(const Op& o, uint32_t p, uint32_t r0) {
     if (n32) {
         cb_reserve_back(CB_S32, n32);
         uint32_t a = get_write_ptr(CB_S32);
-        for (uint32_t r = 0; r < rp; ++r) {
-            const uint32_t row = (r0 + r < PT) ? (r0 + r) : (PT - 1);
-            rdp(C_X_V, T32, row * P_D + 2 * p + 0, a);
-            rdp(C_X_V, T32, row * P_D + 2 * p + 1, a + T32);
-            a += 2 * T32;
+        if (mm_is_col1(o.what)) {
+            for (uint32_t r = 0; r < rp; ++r) {
+                const uint32_t row = (r0 + r < PT) ? (r0 + r) : (PT - 1);
+                rdp(C_X_V, T16, row * P_D + p, a);
+                a += T16;
+            }
+        } else {
+            for (uint32_t r = 0; r < rp; ++r) {
+                const uint32_t row = (r0 + r < PT) ? (r0 + r) : (PT - 1);
+                rdp(C_X_V, T16, row * P_D + 2 * p + 0, a);
+                rdp(C_X_V, T16, row * P_D + 2 * p + 1, a + T16);
+                a += 2 * T16;
+            }
         }
     }
     noc_async_read_barrier();
@@ -160,12 +164,12 @@ EVO_OS void mm_receive(const Op& o, const Core& c, const Lay& L, uint32_t A, uin
     const uint32_t rp = o.rpb, r0 = c.y * rp, nq = mm_nq(o), p0 = mm_pair0(o, c.x);
     const uint32_t pt = mm_page_tiles(o), wpages = np * nq, itiles = rp * o.piece;
     cb_point(CB_W, A + L.w, L.w_slots * pt, T8);
-    cb_point(CB_IN0, A + L.in0, nq * itiles, T16);
+    cb_point(CB_IN08, A + L.in0, nq * itiles, T8);
     if (o.epi == E_BIAS_ROPE) {
         cb_point(CB_S16, A + L.s16, 2 * (2 + 4 * rp), T16);
     }
     if (o.epi == E_RES) {
-        cb_point(CB_S32, A + L.s32, 4 * rp, T32);
+        cb_point(CB_S32, A + L.s32, 4 * rp, T16);
     }
     const bool has_side = (o.epi == E_BIAS_ROPE || o.epi == E_RES);
     const uint32_t spairs = has_side ? np : 0;
@@ -173,7 +177,7 @@ EVO_OS void mm_receive(const Op& o, const Core& c, const Lay& L, uint32_t A, uin
     uint32_t ip = 0, wc = 0, wp = 0, sp = 0;
     while (ip < nq || wp < wpages || sp < spairs) {
         if (ip < nq && s_read(S_IV0 + ip) >= fl + 1) {
-            cb_push_back(CB_IN0, itiles);
+            cb_push_back(CB_IN08, itiles);
             ++ip;
         }
         if (wc < wpages && cb_free(CB_W) >= (wc - wp + 1) * pt) {
@@ -238,13 +242,13 @@ EVO_OS void feed_w(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_
 
 EVO_OS void norm_read(const Op& o, const Core& c, const Lay& L, uint32_t A, NState& st) {
     const bool is_final = (o.what == W_FINAL_RMS);
-    cb_point(CB_X32, A + L.x32, 7, T32);
+    cb_point(CB_X32, A + L.x32, 7, T16);
     cb_point(CB_R, A + L.r, NCG_P, T32);
     const uint32_t r = c.lin / NCG_P, c0 = (c.lin % NCG_P) * 7;
     cb_reserve_back(CB_X32, 7);
     const uint32_t ax = get_write_ptr(CB_X32);
     for (uint32_t t = 0; t < 7; ++t) {
-        rdp(C_X_V, T32, r * P_D + c0 + t, ax + t * T32);
+        rdp(C_X_V, T16, r * P_D + c0 + t, ax + t * T16);
     }
     if (is_final) {
         cb_point(CB_S16, A + L.s16, 7, T16);
@@ -265,21 +269,53 @@ EVO_OS void norm_read(const Op& o, const Core& c, const Lay& L, uint32_t A, NSta
     cb_push_back(CB_R, NCG_P);
 }
 
-EVO_OS void attn_read(const Op& o, const Core& c, const Lay& L, uint32_t A) {
+// 4-feeder KV multicast (eliminates 36-46x redundant DRAM reads of K_V and V_V!)
+EVO_OS void feed_kv(const Core& c, const Lay& L, uint32_t A, uint32_t k) {
+    const uint32_t f = c.x - KVF_X0;
+    const uint32_t half = PT * P_NKV;          // K pages (e.g. 18*4 = 72, 23*4 = 92)
+    const uint32_t total = 2u * half;          // K + V pages (144..184)
+    const uint32_t per = total / 4u;           // exact multiple of 4 since total = 8 * PT!
+    const uint32_t p0 = f * per;
+    const auto kc = dram(C_K_V, T16);
+    const auto vc = dram(C_V_V, T16);
+    const uint32_t base = A + L.kv;
+    constexpr uint32_t CH = 16u;
+    for (uint32_t q0 = 0; q0 < per; q0 += CH) {
+        const uint32_t n = (per - q0 < CH) ? (per - q0) : CH;
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t p = p0 + q0 + i;
+            if (p < half) {
+                noc_async_read_page(p, kc, base + p * T16);
+            } else {
+                noc_async_read_page(p - half, vc, base + p * T16);
+            }
+        }
+        noc_async_read_barrier();
+        noc_async_write_multicast(
+            base + (p0 + q0) * T16,
+            mcast_addr(c.gx0, c.gy0, c.gx1, c.gy1, base + (p0 + q0) * T16),
+            n * T16,
+            NCORES - 1u,
+            false);
+    }
+    noc_async_write_barrier();
+    mcast_flag(c.gx0, c.gy0, c.gx1, c.gy1, NCORES - 1u, 0, 0, 0, S_SRC_KV, S_KV_VAL0 + f, (k << 16) + 1u);
+}
+
+EVO_OS void attn_read(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_t k) {
     const uint32_t r = c.lin / 4;
-    const uint32_t g = (c.lin / 2) & 1u;  // KV head 0 or 1
-    const uint32_t sub = c.lin & 1u;      // sub 0 -> 4 Q heads, sub 1 -> 3 Q heads
+    const uint32_t g = (c.lin / 2) & 1u;
+    const uint32_t sub = c.lin & 1u;
     const uint32_t qh0 = g * P_GQA + sub * 4;
     const uint32_t nqh = (sub == 0) ? 4 : 3;
-    const uint32_t nkt = r + 1;  // Causal shortcut: keys > r are strictly masked!
+    const uint32_t nkt = r + 1;
 
     cb_point(CB_Q, A + L.q, nqh * P_HD, T16);
-    cb_point(CB_KV, A + L.kv, 2 * nkt * P_HD, T16);
+    cb_point(CB_KV, A + L.kv, 2 * PT * P_NKV, T16);
     cb_point(CB_MSK, A + L.msk, nkt, T16);
     cb_reserve_back(CB_Q, nqh * P_HD);
-    cb_reserve_back(CB_KV, 2 * nkt * P_HD);
     cb_reserve_back(CB_MSK, nkt);
-    const uint32_t aq = get_write_ptr(CB_Q), akv = get_write_ptr(CB_KV), am = get_write_ptr(CB_MSK);
+    const uint32_t aq = get_write_ptr(CB_Q), am = get_write_ptr(CB_MSK);
     for (uint32_t hh = 0; hh < nqh; ++hh) {
         const uint32_t h = qh0 + hh;
         for (uint32_t d = 0; d < P_HD; ++d) {
@@ -288,20 +324,19 @@ EVO_OS void attn_read(const Op& o, const Core& c, const Lay& L, uint32_t A) {
     }
     for (uint32_t t = 0; t < nkt; ++t) {
         rdp(C_MASK, T16, r * PT + t, am + t * T16);
-        for (uint32_t d = 0; d < P_HD; ++d) {
-            rdp(C_K_V, T16, t * P_NKV + g * P_HD + d, akv + (t * P_HD + d) * T16);
-            rdp(C_V_V, T16, t * P_NKV + g * P_HD + d, akv + ((nkt + t) * P_HD + d) * T16);
-        }
     }
     noc_async_read_barrier();
     cb_push_back(CB_Q, nqh * P_HD);
-    cb_push_back(CB_KV, 2 * nkt * P_HD);
     cb_push_back(CB_MSK, nkt);
+
+    // Wait for all 4 KV feeders to finish multicasting K|V into A + L.kv!
+    for (uint32_t f = 0; f < 4u; ++f) {
+        wait_ge(S_KV_VAL0 + f, (k << 16) + 1u);
+    }
+    cb_reserve_back(CB_KV, 2 * PT * P_NKV);
+    cb_push_back(CB_KV, 2 * PT * P_NKV);
 }
 
-// Hybrid Vision + Token embedding lookup:
-//   src_idx[rt*32 + i] has bit 31 == 0 -> C_EMB row (1792 B/row)
-//   src_idx[rt*32 + i] has bit 31 == 1 -> C_VIS_OUT token v = tok & 0x7FFFFFFF (TILE_LAYOUT!)
 EVO_OS void embed_read(const Op& o, const Core& c, const Lay& L, uint32_t A) {
     cb_point(CB_S16, A + L.s16, 7, T16);
     const uint32_t ids = A + L.tok;
@@ -346,7 +381,6 @@ EVO_OS void embed_read(const Op& o, const Core& c, const Lay& L, uint32_t A) {
     noc_async_read_barrier();
     invalidate_l1_cache();
 
-    // Unpack any vision rows directly from vbuf (bf16 tile face layout) into rm
     for (uint32_t i = 0; i < 32; ++i) {
         const uint32_t t = tok[i];
         if (t & 0x80000000u) {
@@ -367,7 +401,6 @@ EVO_OS void embed_read(const Op& o, const Core& c, const Lay& L, uint32_t A) {
         }
     }
 
-    // Tilize rm [32 x 224 bf16] into 7 bf16 tiles in CB_S16
     cb_reserve_back(CB_S16, 7);
     const uint32_t dst = get_write_ptr(CB_S16);
     for (uint32_t r = 0; r < 32; ++r) {
@@ -393,7 +426,7 @@ EVO_OS void push_opd(const Op& o, const Lay& L, const Core& c, uint32_t A) {
     for (uint32_t i = 0; i < OD_N; ++i) {
         d[i] = 0;
     }
-    uint32_t kind = K_NOP, a0 = 0, a1 = 0;
+    uint32_t kind = K_NOP, a0 = 0, a1 = 0, a2 = 0;
     if (o.kind == K_MM) {
         kind = (c.y < o.nb && mm_pairs(o, c.x) > 0) ? K_MM : K_NOP;
     } else if (o.kind == K_NORM && c.lin < o.items) {
@@ -401,8 +434,9 @@ EVO_OS void push_opd(const Op& o, const Lay& L, const Core& c, uint32_t A) {
         a0 = (o.what == W_FINAL_RMS) ? 1u : 0u;
     } else if (o.kind == K_ATTN && c.lin < o.items) {
         kind = K_ATTN;
-        a0 = (c.lin / 4) + 1;           // nkt = r + 1
-        a1 = ((c.lin & 1u) == 0) ? 4 : 3;  // nqh
+        a0 = (c.lin / 4) + 1;
+        a1 = ((c.lin & 1u) == 0) ? 4 : 3;
+        a2 = (c.lin / 2) & 1u;  // KV head g (0 or 1)
     } else if (o.kind == K_EMBED && c.lin < o.items) {
         kind = K_EMBED;
     }
@@ -420,6 +454,7 @@ EVO_OS void push_opd(const Op& o, const Lay& L, const Core& c, uint32_t A) {
     d[OD_WSLOTS] = L.w_slots;
     d[OD_ARG0] = a0;
     d[OD_ARG1] = a1;
+    d[OD_ARG2] = a2;
     const uint32_t off[OA_N] = {L.in0, L.w,   L.s16, L.s32, L.o16, L.o32, L.x32, L.scr, L.r,
                                 L.q,   L.kv,  L.msk, L.ss,  L.m,   L.pl,  L.op_, L.pm,  L.d};
     for (uint32_t i = 0; i < OA_N; ++i) {
@@ -464,8 +499,10 @@ void kernel_main() {
                 }
                 break;
             case K_ATTN:
-                if (c.lin < o.items) {
-                    attn_read(o, c, L, A);
+                if (c.y == KVF_Y && c.x >= KVF_X0) {
+                    feed_kv(c, L, A, op);
+                } else if (c.lin < o.items) {
+                    attn_read(o, c, L, A, op);
                 }
                 break;
             case K_EMBED:

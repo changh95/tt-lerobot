@@ -1,4 +1,4 @@
-"""Stage 1 (``DM05_VISION``) host driver: weight arenas, DRAM scratch, & persistent ``ttnn.generic_op``."""
+"""Stage 1 (``DM05_VISION``) host driver v2: 2-cam batched single pass, ct=1 bfp8 SigLIP, 96-core FlashAttn."""
 
 from __future__ import annotations
 
@@ -14,21 +14,26 @@ from tt_lerobot.megakernel.common import (
     upload_bank_striped_arena,
 )
 from . import config as C
-from .weights import DM05FoldedWeights, pack_pair_striped_arena, row_bcast_tiles
+from .weights import DM05FoldedWeights, pack_general_striped_arena, row_bcast_tiles
 
 KDIR = Path(__file__).resolve().parent / "kernels"
 DV_KERNELS = {r: str(KDIR / f"dv_{r}.cpp") for r in ("ncrisc", "brisc", "trisc")}
 
 # Must match dv_defs.hpp
-CB_IN0, CB_W8, CB_W16, CB_S16, CB_S32, CB_PART = 0, 1, 2, 3, 4, 5
-CB_O16, CB_O32, CB_X32, CB_SCR, CB_R = 6, 7, 8, 9, 10
-CB_Q, CB_KV, CB_SS, CB_M, CB_OP, CB_PM, CB_PL, CB_D = 11, 12, 13, 14, 15, 16, 17, 18
+CB_IN0, CB_IN08, CB_W8, CB_W16, CB_S16, CB_S32 = 0, 1, 2, 3, 4, 5
+CB_O8, CB_O16, CB_O32, CB_X32, CB_SCR, CB_R = 6, 7, 8, 9, 10, 11
+CB_Q, CB_KV, CB_SS, CB_M, CB_OP, CB_PL, CB_D = 12, 13, 14, 15, 16, 17, 18
 CB_CONST, CB_SYNC, CB_OPD, CB_ARENA = 19, 20, 21, 22
 OPD_BYTES = 256
-SYNC_BYTES = 64 * 16
+SYNC_BYTES = 96 * 16
 T8, T16, T32 = 1088, 2048, 4096
-# Worst L1 op: W_SFC2 (MM_S) = 864,896 B; leave ample headroom inside 1,395,712 B worker L1
-ARENA_BYTES = 983_040  # 960 KiB
+# Worst L1 op: W_SFC2 (MM_R ct=1, RPB=8, bfp8 H_S, w_slots=2) = 1,294,464 B; fits in 1,371,136 B with 18 KB headroom!
+ARENA_BYTES = 1_294_592
+
+
+def _ct1_col(p: int, t: int) -> int:
+    del t
+    return p
 
 
 def _pair_col(p: int, t: int) -> int:
@@ -74,7 +79,7 @@ def make_base_constants_tensor(device) -> Any:
 
 
 class DM05VisionProgram:
-    """Persistent ``DM05_VISION`` stage (27L SigLIP-1152 + PostLN + 2x2 AvgPool + mm_norm + mm_proj)."""
+    """Persistent ``DM05_VISION`` stage v2: 2-camera batched single pass."""
 
     def __init__(
         self,
@@ -89,6 +94,7 @@ class DM05VisionProgram:
         self.preset = preset
         self.ncol = preset.grid_x
         self.ncores = preset.n_cores
+        self.num_cams = preset.num_cameras
         dram = ttnn.DRAM_MEMORY_CONFIG
 
         def up_bf16(name: str, t: torch.Tensor):
@@ -109,12 +115,12 @@ class DM05VisionProgram:
                 ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dtype, layout, device, dram),
             )
 
-        # Bank-striped arenas: PatchEmbed & mm_proj in bf16; 27L SigLIP in bfp8 (2x BW)
+        # Bank-striped arenas: PatchEmbed in bf16 (ct=1); 27L SigLIP (ct=1) & mm_proj (ct=2) in bfp8!
         self.wpatch = registry.register(
             "dv/wpatch",
             upload_bank_striped_arena(
                 device,
-                pack_pair_striped_arena([(weights.w_patch, C.S_D // 2, 19, _pair_col)]),
+                pack_general_striped_arena([(weights.w_patch, C.S_D, 1, 19, _ct1_col)]),
                 dtype=ttnn.bfloat16,
             ),
         )
@@ -122,19 +128,19 @@ class DM05VisionProgram:
             "dv/wproj",
             upload_bank_striped_arena(
                 device,
-                pack_pair_striped_arena([(weights.w_proj_folded, C.V_D // 2, 12, _pair_col)]),
+                pack_general_striped_arena([(weights.w_proj_folded, C.V_D // 2, 2, 12, _pair_col)]),
                 dtype=ttnn.bfloat16,
             ),
         )
         self.ws = []
         svec_tiles = []
         for l, lay in enumerate(weights.siglip_layers):
-            a = pack_pair_striped_arena(
+            a = pack_general_striped_arena(
                 [
-                    (lay.w_qkv, C.S_NQKV // 2, 12, _pair_col),
-                    (lay.w_o, C.S_D // 2, 16, _pair_col),
-                    (lay.w_fc1, C.S_I // 2, 12, _pair_col),
-                    (lay.w_fc2, C.S_D // 2, 17, _pair_col),
+                    (lay.w_qkv, C.S_NQKV, 1, 12, _ct1_col),
+                    (lay.w_o, C.S_D, 1, 16, _ct1_col),
+                    (lay.w_fc1, C.S_I, 1, 12, _ct1_col),
+                    (lay.w_fc2, C.S_D, 1, 17, _ct1_col),
                 ]
             )
             self.ws.append(registry.register(f"dv/ws_{l}", upload_bank_striped_arena(device, a, dtype=ttnn.bfloat8_b)))
@@ -156,19 +162,21 @@ class DM05VisionProgram:
         self.consts_vis = registry.register("dv/consts_vis", make_vision_constants_tensor(device))
         self.consts_base = registry.register("dv/consts_base", make_base_constants_tensor(device))
 
-        # DRAM scratch (reused across cameras inside the single persistent launch)
-        self.x_s = scratch("dv/x_s", [C.PATCHES_PER_CAM, C.S_HIDDEN], ttnn.float32)
-        self.xn_s = scratch("dv/xn_s", [C.PATCHES_PER_CAM, C.S_HIDDEN], ttnn.bfloat16)
-        self.qkv_s = scratch("dv/qkv_s", [C.PATCHES_PER_CAM, C.S_NQKV * TILE], ttnn.bfloat16)
-        self.ctx_s = scratch("dv/ctx_s", [C.PATCHES_PER_CAM, C.S_DCTX * TILE], ttnn.bfloat16)
-        self.h_s = scratch("dv/h_s", [C.PATCHES_PER_CAM, C.S_I_PAD], ttnn.bfloat16)
-        self.pool_s = scratch("dv/pool_s", [C.TOKENS_PER_CAM, C.S_HIDDEN], ttnn.float32)
-        self.pool_n = scratch("dv/pool_n", [C.TOKENS_PER_CAM, C.S_HIDDEN], ttnn.bfloat16)
-        self.img_tile = scratch("dv/img_tile", [C.TOKENS_PER_CAM, C.V_HIDDEN], ttnn.bfloat16)
-        # Persistent ROW_MAJOR output consumed directly by DM05_PREFIX W_EMBED!
+        # Batched DRAM scratch (bf16 X_S cuts 1,528 MB -> 764 MB DRAM traffic!)
+        bat_patches = self.num_cams * C.PATCHES_PER_CAM
+        bat_tokens = self.num_cams * C.TOKENS_PER_CAM
+        self.x_s = scratch("dv/x_s", [bat_patches, C.S_HIDDEN], ttnn.bfloat16)
+        self.xn_s = scratch("dv/xn_s", [bat_patches, C.S_HIDDEN], ttnn.bfloat16)
+        self.xn_s8 = scratch("dv/xn_s8", [bat_patches, C.S_HIDDEN], ttnn.bfloat8_b)
+        self.qkv_s = scratch("dv/qkv_s", [bat_patches, C.S_NQKV * TILE], ttnn.bfloat8_b)
+        self.ctx_s = scratch("dv/ctx_s", [bat_patches, C.S_DCTX * TILE], ttnn.bfloat8_b)
+        self.h_s = scratch("dv/h_s", [bat_patches, C.S_I_PAD], ttnn.bfloat8_b)
+        self.pool_s = scratch("dv/pool_s", [bat_tokens, C.S_HIDDEN], ttnn.float32)
+        self.pool_n = scratch("dv/pool_n", [bat_tokens, C.S_HIDDEN], ttnn.bfloat16)
+        self.img_tile = scratch("dv/img_tile", [bat_tokens, C.V_HIDDEN], ttnn.bfloat16)
         self.img_rm = scratch(
             "dv/img_rm",
-            [preset.num_cameras * C.TOKENS_PER_CAM, C.V_HIDDEN],
+            [bat_tokens, C.V_HIDDEN],
             ttnn.bfloat16,
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )
@@ -216,6 +224,7 @@ class DM05VisionProgram:
             addr(im2col),
             addr(self.x_s),
             addr(self.xn_s),
+            addr(self.xn_s8),
             addr(self.qkv_s),
             addr(self.ctx_s),
             addr(self.h_s),
@@ -250,11 +259,12 @@ class DM05VisionProgram:
             cbd(5 * T16, CB_CONST, bf16, T16),
             cbd(SYNC_BYTES, CB_SYNC, bf16, SYNC_BYTES),
             cbd(2 * OPD_BYTES, CB_OPD, bf16, OPD_BYTES),
-            cbd(T8, CB_W8, bfp8, T8),
         ]
-        for idx in (CB_IN0, CB_W16, CB_S16, CB_O16, CB_Q, CB_KV, CB_SS, CB_M, CB_OP, CB_PM):
+        for idx in (CB_IN08, CB_W8, CB_O8, CB_Q, CB_KV):
+            cbs.append(cbd(T8, idx, bfp8, T8))
+        for idx in (CB_IN0, CB_W16, CB_S16, CB_S32, CB_O16, CB_SS, CB_M, CB_OP, CB_D):
             cbs.append(cbd(T16, idx, bf16, T16))
-        for idx in (CB_S32, CB_PART, CB_O32, CB_X32, CB_SCR, CB_R, CB_PL, CB_D):
+        for idx in (CB_O32, CB_X32, CB_SCR, CB_R, CB_PL):
             cbs.append(cbd(T32, idx, fp32, T32))
         cbs.append(cbd(ARENA_BYTES, CB_ARENA, bf16, ARENA_BYTES))
         return cbs
@@ -280,7 +290,7 @@ class DM05VisionProgram:
                 rt_empty[x][y] = []
 
         modes = [ttnn.UnpackToDestMode.Default] * 64
-        for idx in (CB_S32, CB_PART, CB_PL):
+        for idx in (CB_PL,):
             modes[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cc = ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi2,
@@ -295,6 +305,13 @@ class DM05VisionProgram:
             ("DM05_MM_FID", str(self.preset.mm_fidelity)),
             ("DM05_ATT_FID", str(self.preset.att_fidelity)),
         ]
+        import os
+        if os.environ.get("DM05_DV_PROF") == "1":
+            defines.append(("DV_PROF", "1"))
+        if os.environ.get("DM05_DV_XN16", "0") == "1":
+            defines.append(("DV_XN16", "1"))
+        if os.environ.get("DM05_DV_ATT_LOFI", "1") == "1":
+            defines.append(("DV_ATT_LOFI", "1"))
         fp = ttnn.KernelDescriptor.SourceType.FILE_PATH
         dm = ttnn.DataMovementConfigDescriptor
         kernels = [
@@ -337,6 +354,7 @@ class DM05VisionProgram:
             im2col,
             self.x_s,
             self.xn_s,
+            self.xn_s8,
             self.qkv_s,
             self.ctx_s,
             self.h_s,

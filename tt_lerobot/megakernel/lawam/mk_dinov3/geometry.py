@@ -27,7 +27,7 @@ D = _parse_defs()
 globals().update(D)
 
 Core = Tuple[int, int]
-T16, T32 = 2048, 4096
+T8, T16, T32 = 1088, 2048, 4096
 
 
 def split(total: int, parts: int) -> List[int]:
@@ -168,9 +168,9 @@ class CB:
 def cb_table(slots: int = 16) -> List[CB]:
     t = lambda i, f, n, u=False: CB(((i, f, T16 if f == "bf16" else T32, u),), n * (T16 if f == "bf16" else T32))
     return [
-        CB(((CB_W, "bf16", T16, False),), slots * PAGE_TILES * T16),
+        CB(((CB_W, "bfp8", T8, False),), slots * PAGE_TILES * T8),
         t(CB_INX, "bf16", D_T),
-        CB(((CB_INF, "bf16", T16, False), (CB_INA, "bf16", T16, False), (CB_PIX, "bf16", T16, False)), INF_CAP * T16),
+        CB(((CB_INF, "bfp8", T8, False), (CB_INA, "bf16", T16, False), (CB_PIX, "bf16", T16, False)), INF_CAP * T8),
         t(CB_X, "fp32", NX_MAX, True),
         t(CB_STAT, "fp32", C_MAX),
         t(CB_SUM, "fp32", 2),
@@ -180,7 +180,7 @@ def cb_table(slots: int = 16) -> List[CB]:
         t(CB_EXT, "bf16", 1),
         t(CB_TAB, "fp32", 4, True),
         t(CB_OUT, "bf16", OUT_CAP),
-        t(CB_FO, "bf16", FO_CAP),
+        CB(((CB_FO, "bfp8", T8, False),), 2 * FO_CAP * T8),
         t(CB_CONST, "bf16", N_CONST),
         t(CB_KK, "bf16", M * HD_T),
         t(CB_VV, "bf16", M * HD_T),

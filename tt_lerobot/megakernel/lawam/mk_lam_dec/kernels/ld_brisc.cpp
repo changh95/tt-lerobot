@@ -12,6 +12,7 @@ constexpr auto acc_dram = TensorAccessorArgs<CT_ACC0>();
 
 struct Me {
     uint32_t idx, role, x, y, h0, nh, n0, nx, f0, nf, y0, ny, nit, it[2], head, rx0, ry0, rx1, ry1, rn;
+    uint32_t fx, fy, coly1;
     uint32_t rowx0, rowx1, nocy[M];
     uint32_t ax0, ay0, ax1, ay1, nall, hubx, huby, nl, nband, vlm_m;
     bool band() const { return role & R_BAND; }
@@ -38,6 +39,26 @@ FORCE_INLINE void land(uint32_t cb, uint32_t cap) {
 FORCE_INLINE auto dram(uint32_t addr, uint32_t page_bytes) { return TensorAccessor(acc_dram, addr, page_bytes); }
 LD_NOINL void rd16(uint32_t addr, uint32_t page, uint32_t l1) { noc_async_read_page(page, dram(addr, T16), l1); }
 LD_NOINL void rd32(uint32_t addr, uint32_t page, uint32_t l1) { noc_async_read_page(page, dram(addr, T32), l1); }
+
+constexpr uint32_t STAGE_M = M + 1;  // odd stride (9) breaks 16-way DRAM 8-bank collisions!
+
+LD_NOINL void unicast_flag(uint32_t dx, uint32_t dy, uint32_t src, uint32_t dst, uint32_t bytes,
+                           uint32_t flag_word, uint32_t v) {
+    const uint32_t srcw = sync_addr(W_SRCU);
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(srcw) = v;
+    noc_async_write(src, get_noc_addr(dx, dy, dst), bytes);
+    noc_async_write(srcw, get_noc_addr(dx, dy, sync_addr(flag_word)), 4);
+    noc_async_writes_flushed();
+}
+
+LD_NOINL void relay_row(uint32_t addr, uint32_t bytes, uint32_t flag_word, uint32_t src_word, uint32_t v) {
+    const uint32_t y = me.nocy[me.y];
+    const uint32_t srcw = sync_addr(W_SRC + src_word);
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(srcw) = v;
+    noc_async_write_multicast(addr, mcast_addr(me.rowx0, y, me.rowx1, y, addr), bytes, C - 1, true);
+    noc_semaphore_set_multicast(srcw, mcast_addr(me.rowx0, y, me.rowx1, y, sync_addr(flag_word)), C - 1);
+    noc_async_writes_flushed();
+}
 
 LD_NOINL void row_mcast(uint32_t row, uint32_t src, uint32_t dst, uint32_t bytes, uint32_t flag_word,
                         uint32_t src_word, uint32_t v) {
@@ -76,6 +97,9 @@ void load_args() {
     me.rx1 = rt(A_RX1);
     me.ry1 = rt(A_RY1);
     me.rn = rt(A_RN);
+    me.fx = rt(A_FX);
+    me.fy = rt(A_FY);
+    me.coly1 = rt(A_COLY1);
     me.rowx0 = rt(A_ROWX0);
     me.rowx1 = rt(A_ROWX1);
     for (uint32_t i = 0; i < M; ++i) {
@@ -134,36 +158,46 @@ void init_consts() {
 }
 
 // ------------------------------------------------------------------ QFormer on R_QF (core (0, 8))
-// Streams act_sel + h_vlm columns and QFormer weights via CB_QFW (16-tile ring) to TRISC,
-// then writes silu(c) [32, 1024] (32 tiles) to C_CBUF and broadcasts W_QF = 1 to all cores!
-void qf_push_tiles(uint32_t dram_addr, uint32_t page0, uint32_t n) {
+// Streams act_sel + h_vlm columns and QFormer weights in double-buffered QFW_SLOT(16)-tile bursts (never wraps CB_QFW!).
+void qf_push_burst(uint32_t dram_addr, uint32_t page0, uint32_t n) {
+    cb_reserve_back(CB_QFW, QFW_SLOT);
+    const uint32_t a = get_write_ptr(CB_QFW);
+    const auto d = dram(dram_addr, T16);
     for (uint32_t i = 0; i < n; ++i) {
-        cb_reserve_back(CB_QFW, 1);
-        rd16(dram_addr, page0 + i, get_write_ptr(CB_QFW));
-        noc_async_read_barrier();
-        cb_push_back(CB_QFW, 1);
+        noc_async_read_page(page0 + i, d, a + i * T16);
     }
+    noc_async_read_barrier();
+    cb_push_back(CB_QFW, QFW_SLOT);
 }
 
 void run_qformer() {
     const uint32_t vm = me.vlm_m;
-    // 1) Push act_sel [vm tiles]
-    qf_push_tiles(ca(C_ACTSEL), 0, vm);
-    // 2) For each column tile j = 0..63 of h_vlm (2048/32 = 64), push h_vlm[0..vm-1, j]
+    // 1) Push act_sel [vm tiles] in 1 slot
+    qf_push_burst(ca(C_ACTSEL), 0, vm);
+    // 2) For each column tile j = 0..63 of h_vlm, push h_vlm[0..vm-1, j] in 1 double-buffered slot!
+    const auto hv = dram(ca(C_HVLM), T16);
     for (uint32_t j = 0; j < 64; ++j) {
+        cb_reserve_back(CB_QFW, QFW_SLOT);
+        const uint32_t a = get_write_ptr(CB_QFW);
         for (uint32_t r = 0; r < vm; ++r) {
-            cb_reserve_back(CB_QFW, 1);
-            rd16(ca(C_HVLM), r * 64 + j, get_write_ptr(CB_QFW));
-            noc_async_read_barrier();
-            cb_push_back(CB_QFW, 1);
+            noc_async_read_page(r * 64 + j, hv, a + r * T16);
         }
+        noc_async_read_barrier();
+        cb_push_back(CB_QFW, QFW_SLOT);
     }
-    // 3) Stream QFormer weights 0..QF_WACT-1 (165 tiles)
-    qf_push_tiles(ca(C_QFW), 0, QF_WACT);
-    // 4) Step 8: interleave streaming 8 tiles (4x (W_act_in, b_act_in)) with draining 4 tiles of silu(c) from CB_OUT!
+    // 3) Stream QFormer weights in 16-tile bursts: W_k(4x16), X_k(1), W_v(4x16), X_v(1), Q_MASK..W_ff2(2x16), b_ff2(1), g/b_fin(2)
+    for (uint32_t b0 = 0; b0 < 64; b0 += 16) qf_push_burst(ca(C_QFW), QF_WK + b0, 16);
+    qf_push_burst(ca(C_QFW), QF_XK, 1);
+    for (uint32_t b0 = 0; b0 < 64; b0 += 16) qf_push_burst(ca(C_QFW), QF_WV + b0, 16);
+    qf_push_burst(ca(C_QFW), QF_XV, 1);
+    qf_push_burst(ca(C_QFW), QF_QM, 16);
+    qf_push_burst(ca(C_QFW), QF_QM + 16, 16);
+    qf_push_burst(ca(C_QFW), QF_BFF2, 1);
+    qf_push_burst(ca(C_QFW), QF_GFIN, 2);
+    // 4) Step 8: interleave 8-tile bursts of (W_act_in, b_act_in) with draining 4 tiles of silu(c) from CB_OUT!
     const auto cb = dram(ca(C_CBUF), T16);
     for (uint32_t b0 = 0; b0 < D_T; b0 += 4) {
-        qf_push_tiles(ca(C_QFW), QF_WACT + 2 * b0, 8);
+        qf_push_burst(ca(C_QFW), QF_WACT + 2 * b0, 8);
         cb_wait_front(CB_OUT, OUT_CAP);
         const uint32_t s = get_read_ptr(CB_OUT);
         for (uint32_t k = 0; k < 4; ++k) {
@@ -181,10 +215,33 @@ void run_qformer() {
     noc_async_writes_flushed();
 }
 
+// Column-Hub (y=0) all-gather of 6 AdaLN modulations computed in parallel by rows y = 0..5 -> 1 contention-free mcast!
+void mod_exchange(uint32_t l) {
+    const uint32_t base_off = (l & 1u) * 6 * NX_MAX * T32;
+    if (me.y < 6) {
+        cb_wait_front(CB_MODO, NX_MAX);
+        const uint32_t dst = cb_base(CB_MOD) + base_off + me.y * NX_MAX * T32;
+        unicast_flag(me.fx, me.fy, get_read_ptr(CB_MODO), dst, me.nx * T32, W_MOD + me.y, l + 1);
+        cb_pop_front(CB_MODO, NX_MAX);
+    }
+    if (me.y == 0) {
+        wait_all(W_MOD, 6, l + 1);
+        const uint32_t addr = cb_base(CB_MOD) + base_off;
+        const uint32_t srcw = sync_addr(W_SRCMOD);
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(srcw) = l + 1;
+        noc_async_write_multicast(addr, mcast_addr(me.fx, me.fy, me.fx, me.coly1, addr), 6 * NX_MAX * T32, M - 1, true);
+        noc_semaphore_set_multicast(srcw, mcast_addr(me.fx, me.fy, me.fx, me.coly1, sync_addr(W_MOD_DONE)), M - 1);
+        noc_async_writes_flushed();
+    } else {
+        wait_ge(W_MOD_DONE, l + 1);
+    }
+    land(CB_MOD, 6 * NX_MAX);
+}
+
 // ------------------------------------------------------------------ Band init & AdaLN exchanges
 void init_band() {
     const uint32_t b = me.y;
-    cb_reserve_back(CB_HT, INF_CAP);
+    cb_reserve_back(CB_HT, INA_CAP);
     {
         const uint32_t a = get_write_ptr(CB_HT);
         for (uint32_t k = 0; k < IN_T; ++k) {
@@ -199,7 +256,7 @@ void init_band() {
         }
     }
     noc_async_read_barrier();
-    cb_push_back(CB_HT, INF_CAP);
+    cb_push_back(CB_HT, INA_CAP);
     cb_push_back(CB_PB, 2 * M);
 }
 
@@ -214,23 +271,33 @@ void read_cbuf() {
     cb_push_back(CB_C, D_T);
 }
 
-// Stats-only exchange: ship CB_STO -> CB_STAT, wait all C columns -> land CB_STAT
+// Row-Hub stats exchange: unicast CB_STO -> (0, y) -> 1 contention-free horizontal mcast!
 void stat_exchange(uint32_t n) {
-    const uint32_t b = me.y;
+    const uint32_t y = me.nocy[me.y];
     cb_wait_front(CB_STO, 1);
-    row_mcast(b, get_read_ptr(CB_STO), cb_base(CB_STAT) + me.x * T32, T32, W_ST + me.x, SRC_ST, n + 1);
+    unicast_flag(me.rowx0, y, get_read_ptr(CB_STO), cb_base(CB_STAT) + me.x * T32, T32, W_ST + me.x, n + 1);
     cb_pop_front(CB_STO, 1);
-    wait_all(W_ST, C, n + 1);
+    if (me.x == 0) {
+        wait_all(W_ST, C, n + 1);
+        relay_row(cb_base(CB_STAT), C * T32, W_ST_DONE, SRC_ST, n + 1);
+    } else {
+        wait_ge(W_ST_DONE, n + 1);
+    }
     land(CB_STAT, C_MAX);
 }
 
-// Modulated x exchange: ship CB_OUT (nx tiles) -> CB_INX, wait all C columns -> land CB_INX
+// Row-Hub modulated x exchange: unicast CB_OUT -> (0, y) -> 1 contention-free horizontal mcast!
 void ix_exchange(uint32_t n) {
-    const uint32_t b = me.y;
+    const uint32_t y = me.nocy[me.y];
     cb_wait_front(CB_OUT, OUT_CAP);
-    row_mcast(b, get_read_ptr(CB_OUT), cb_base(CB_INX) + me.n0 * T16, me.nx * T16, W_IX + me.x, SRC_IX, n + 1);
+    unicast_flag(me.rowx0, y, get_read_ptr(CB_OUT), cb_base(CB_INX) + me.n0 * T16, me.nx * T16, W_IX + me.x, n + 1);
     cb_pop_front(CB_OUT, OUT_CAP);
-    wait_all(W_IX, C, n + 1);
+    if (me.x == 0) {
+        wait_all(W_IX, C, n + 1);
+        relay_row(cb_base(CB_INX), D_T * T16, W_IX_DONE, SRC_IX, n + 1);
+    } else {
+        wait_ge(W_IX_DONE, n + 1);
+    }
     land(CB_INX, D_T);
 }
 
@@ -240,7 +307,7 @@ void qkv(uint32_t l) {
     for (uint32_t j = 0; j < me.nh; ++j) {
         const uint32_t u = me.h0 + j;
         cb_wait_front(CB_OUT, OUT_CAP);
-        noc_async_write_page((par * NHU + u) * M + me.y, st, get_read_ptr(CB_OUT));
+        noc_async_write_page((par * NHU + u) * STAGE_M + me.y, st, get_read_ptr(CB_OUT));
         noc_async_writes_flushed();
         cb_pop_front(CB_OUT, OUT_CAP);
     }
@@ -253,8 +320,9 @@ void kv_read(uint32_t l) {
     const uint32_t par = l & 1, h = me.head;
     const auto st = dram(ca(C_STAGE), STAGE_PAGE);
     const uint32_t kk = cb_base(CB_KK), vv = cb_base(CB_VV);
-    for (uint32_t j = 0; j < M; ++j) {
-        noc_async_read_page((par * NHU + NHEAD + h) * M + j, st, kk + j * STAGE_PAGE);
+    for (uint32_t jj = 0; jj < M; ++jj) {
+        const uint32_t j = (jj + h) & 7u;
+        noc_async_read_page((par * NHU + NHEAD + h) * STAGE_M + j, st, kk + j * STAGE_PAGE);
     }
     noc_async_read_barrier();
     const uint32_t sk = sync_addr(W_SRC + SRC_KV), sv = sync_addr(W_SRC + SRC_KV + 1);
@@ -262,8 +330,9 @@ void kv_read(uint32_t l) {
     noc_async_write_multicast_loopback_src(kk, mcast_addr(me.rx0, me.ry0, me.rx1, me.ry1, kk), M * STAGE_PAGE, me.rn,
                                            true);
     noc_semaphore_set_multicast_loopback_src(sk, mcast_addr(me.rx0, me.ry0, me.rx1, me.ry1, sync_addr(W_KVK)), me.rn);
-    for (uint32_t j = 0; j < M; ++j) {
-        noc_async_read_page((par * NHU + 2 * NHEAD + h) * M + j, st, vv + j * STAGE_PAGE);
+    for (uint32_t jj = 0; jj < M; ++jj) {
+        const uint32_t j = (jj + h) & 7u;
+        noc_async_read_page((par * NHU + 2 * NHEAD + h) * STAGE_M + j, st, vv + j * STAGE_PAGE);
     }
     noc_async_read_barrier();
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sv) = l + 1;
@@ -276,7 +345,7 @@ void kv_read(uint32_t l) {
 void att_item(uint32_t l, uint32_t it) {
     const uint32_t h = it / 16, r = it % 16, par = l & 1;
     cb_reserve_back(CB_AQ, HD_T);
-    noc_async_read_page((par * NHU + h) * M + r, dram(ca(C_STAGE), STAGE_PAGE), get_write_ptr(CB_AQ));
+    noc_async_read_page((par * NHU + h) * STAGE_M + r, dram(ca(C_STAGE), STAGE_PAGE), get_write_ptr(CB_AQ));
     wait_ge(W_KVK, l + 1);
     land(CB_KK, M * HD_T);
     noc_async_read_barrier();
@@ -284,7 +353,8 @@ void att_item(uint32_t l, uint32_t it) {
     wait_ge(W_KVV, l + 1);
     land(CB_VV, M * HD_T);
     cb_wait_front(CB_OUT, OUT_CAP);
-    row_mcast(r, get_read_ptr(CB_OUT), cb_base(CB_INA) + 2 * h * T16, HD_T * T16, W_IA + h, SRC_IA, l + 1);
+    unicast_flag(me.rowx0, me.nocy[r], get_read_ptr(CB_OUT), cb_base(CB_INA) + 2 * h * T16, HD_T * T16,
+                 W_IA + h, l + 1);
     cb_pop_front(CB_OUT, OUT_CAP);
 }
 
@@ -299,8 +369,13 @@ void att(uint32_t l) {
 }
 
 void proj(uint32_t l) {
-    wait_all(W_IA, NHEAD, l + 1);
-    land(CB_INA, INF_CAP);
+    if (me.x == 0) {
+        wait_all(W_IA, NHEAD, l + 1);
+        relay_row(cb_base(CB_INA), D_T * T16, W_IA_DONE, SRC_IA, l + 1);
+    } else {
+        wait_ge(W_IA_DONE, l + 1);
+    }
+    land(CB_INA, INA_CAP);
     stat_exchange(2 * l + 1);
     ix_exchange(2 * l + 1);
 }
@@ -312,22 +387,26 @@ void fc1(uint32_t l) {
         const uint32_t f = blk * FB;
         if (f < me.nf) {
             const uint32_t nb = me.nf - f < FB ? me.nf - f : FB;
-            const uint32_t dst = cb_base(CB_INF) + (me.f0 + f) * T16;
-            noc_async_write_multicast_loopback_src(get_read_ptr(CB_FO), mcast_addr(me.rowx0, y, me.rowx1, y, dst),
-                                                   nb * T16, C, false);
+            const uint32_t dst = cb_base(CB_INF) + (me.f0 + f) * T8;
+            noc_async_write(get_read_ptr(CB_FO), get_noc_addr(me.rowx0, y, dst), nb * T8);
             noc_async_writes_flushed();
         }
         cb_pop_front(CB_FO, FO_CAP);
     }
-    noc_async_write_barrier();
-    const uint32_t srcw = sync_addr(W_SRC + SRC_IF);
+    const uint32_t srcw = sync_addr(W_SRCU);
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(srcw) = l + 1;
-    noc_semaphore_set_multicast_loopback_src(srcw, mcast_addr(me.rowx0, y, me.rowx1, y, sync_addr(W_IF + me.x)), C);
+    noc_async_write(srcw, get_noc_addr(me.rowx0, y, sync_addr(W_IF + me.x)), 4);
     noc_async_writes_flushed();
+    if (me.x == 0) {
+        wait_all(W_IF, C, l + 1);
+        relay_row(cb_base(CB_INF), F_T * T8, W_IF_DONE, SRC_IF, l + 1);
+    }
 }
 
 void fc2(uint32_t l, bool last_layer) {
-    wait_all(W_IF, C, l + 1);
+    if (me.x != 0) {
+        wait_ge(W_IF_DONE, l + 1);
+    }
     land(CB_INF, INF_CAP);
     if (!last_layer) {
         stat_exchange(2 * l + 2);
@@ -377,6 +456,7 @@ void kernel_main() {
     const uint32_t nl = me.nl;
     for (uint32_t l = 0; l < nl; ++l) {
         if (me.band()) {
+            mod_exchange(l);
             ix_exchange(2 * l);
             qkv(l);
         }

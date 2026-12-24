@@ -28,16 +28,18 @@ def run_all(
     push: bool = True,
     mm_fidelity: int = 2,
     att_fidelity: int = 2,
+    demo_work_dir: str = "/tmp/g05_demo_work",
 ) -> Dict:
     out_root = Path(stage_dir)
-    demo_work_dir = Path("/tmp/g05_demo_work_chip1")
-    if demo_work_dir.exists():
-        shutil.rmtree(demo_work_dir)
-    demo_work_dir.mkdir(parents=True, exist_ok=True)
+    work_dir = Path(demo_work_dir)
+    if work_dir.exists():
+        shutil.rmtree(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
 
     print(
-        f"[g05] Loading {weights_repo} onto Blackhole Chip 1 "
-        f"(mm_fid={mm_fidelity}, att_fid={att_fidelity})...",
+        f"[g05] Loading {weights_repo} onto Blackhole device "
+        f"(TT_VISIBLE_DEVICES={os.environ.get('TT_VISIBLE_DEVICES', '0')}, "
+        f"mm_fid={mm_fidelity}, att_fid={att_fidelity})...",
         flush=True,
     )
     model = G05Megakernel.from_pretrained(
@@ -68,6 +70,8 @@ def run_all(
 
         # 2. Closed-loop LIBERO-Spatial MuJoCo evaluation (all 10 tasks x episodes_per_task = 20 episodes!)
         call_counter = [0]
+        e2e_ms_all: List[float] = []
+        dev_ms_all: List[float] = []
 
         def reset_ep() -> None:
             call_counter[0] = 0
@@ -82,6 +86,8 @@ def run_all(
                 state=obs["state"],
                 seed=seed_val,
             )
+            dev_ms_all.append(float(pred.device_ms))
+            e2e_ms_all.append(float(pred.total_ms))
             return pred.actions, pred.device_ms
 
         backend_stamp = (
@@ -96,7 +102,7 @@ def run_all(
             weights_repo=weights_repo,
             backend_stamp=backend_stamp,
             predict_chunk_fn=predict_chunk_fn,
-            output_demo_dir=demo_work_dir,
+            output_demo_dir=work_dir,
             task_ids=tuple(range(10)),
             episodes_per_task=episodes_per_task,
             n_action_steps=model.n_action_steps,
@@ -106,10 +112,19 @@ def run_all(
             fps=20,
             reset_fn=reset_ep,
         )
+        e2e_arr = np.asarray(e2e_ms_all, dtype=np.float64)
+        dev_arr = np.asarray(dev_ms_all, dtype=np.float64)
+        manifest["device_ms_median"] = round(float(np.median(dev_arr)), 3)
+        manifest["device_ms_p10"] = round(float(np.percentile(dev_arr, 10)), 3)
+        manifest["device_ms_p90"] = round(float(np.percentile(dev_arr, 90)), 3)
+        manifest["e2e_ms_median"] = round(float(np.median(e2e_arr)), 3)
+        manifest["e2e_ms_p10"] = round(float(np.percentile(e2e_arr, 10)), 3)
+        manifest["e2e_ms_p90"] = round(float(np.percentile(e2e_arr, 90)), 3)
         print(
             f"[libero_spatial] DONE: {manifest['n_success']}/{manifest['n_episodes']} "
             f"({manifest['success_rate_pct']}%, CI95={manifest['wilson_ci95_pct']}) "
-            f"median={manifest['infer_ms_median']} ms (p10={manifest['infer_ms_p10']}, p90={manifest['infer_ms_p90']})",
+            f"device_ms={manifest['device_ms_median']} ms (p10={manifest['device_ms_p10']}, p90={manifest['device_ms_p90']}) | "
+            f"e2e_ms={manifest['e2e_ms_median']} ms (p10={manifest['e2e_ms_p10']}, p90={manifest['e2e_ms_p90']})",
             flush=True,
         )
 
@@ -128,15 +143,15 @@ def run_all(
             stages_summary=[
                 (
                     "Stage 1 (`G05_VISION`)",
-                    "Batched 24L Qwen3.5 Vision Tower (`256x256 -> 256 patches/cam`, `H=1024`, 16 heads, 2D axial RoPE, 1-pass `N=8` FlashAttn, Horner GELU-tanh, bfp8 block arenas) + `2x2` Spatial Merge Repack (`64 tokens/cam`) + Merger MLP (`4096 -> 4096 -> 2048`, exact erf GELU, bf16).",
+                    "Batched 24L Qwen3.5 Vision Tower (`256x256 -> 256 patches/cam`, `H=1024`, 16 heads, column-staggered 8-bank `bfp8`, boot-resident compact biases & 2D RoPE, 96-core 3-way KV-exchange `ROW_MOP` FlashAttn, hoisted Horner GELU) + `trid` `2x2` Spatial Merge + `bfp8` Merger MLP (`4.49 ms`).",
                 ),
                 (
                     "Stage 2 (`G05_PREFIX`)",
-                    "On-device Proprio MLP (`20 -> 2048 -> 2048`) + Multimodal Embedding Gather (Text + Vision + Proprio) + 24L Hybrid Qwen3.5 VLM (`H=2048`, `MLP=6144`): 18 GatedDeltaNet linear-attention layers (`H=16`, `HD=128`, causal depthwise conv1d via `S1..3/T1..3` shift matrices, SiLU, L2-norm, chunk-32 gated delta rule via Blackhole SFPU `triangle_solve_tile<Float32>`, L1-resident `[128,128]` FP32 recurrent state, fused `Qwen3_5RMSNormGated`) + 6 Full-Attention layers (`{3,7,11,15,19,23}`, `H_Q=8`, `H_KV=2`, `HD=256`, Q-gate, QK-norm, partial M-RoPE `64/256`, 1-pass causal FlashAttn) -> 6 persistent KV caches.",
+                    "On-device Proprio MLP + Multimodal Embed + 24L Hybrid Qwen3.5 VLM (`H=2048`, `MLP=6144`): 18 GatedDeltaNet linear-attention layers (`96-core` parallel `W_GDN_SCAN` with 1x `triangle_solve_tile` + FPU `ROW_MOP`, `LoFi` shift conv1d, fused `W_GDN_AB` + `Qwen3_5RMSNormGated`) + 6 Full-Attention layers (`bfp8` KV caches + 1D row KV multicast) (`8.03 ms`).",
                 ),
                 (
                     "Stage 3 (`G05_EXPERT`)",
-                    "24L Qwen3.5 Flow Action Expert (`chunk_size=32 -> RT=1`, `H=1024`, `MLP=4096`, `H_Q=8`, `H_KV=2`, `HD=256`, permanent-L1 2-slot residual `CB_XRES`, Hub-multicast `CB_XN/CB_CTX/CB_HDOWN/CB_RSTD`, exact FP32 AdaRMS scale/shift/gate, Q-gate, QK-norm, partial RoPE, 18 self-only + 6 cross+self attention layers, SwiGLU, bfp8 bank-striped arenas) x runtime `N` Euler steps (`1..16`) with `action_dim_is_pad` masking.",
+                    "Zero-global-barrier 104-core continuous depth-4 `trid` 24L Qwen3.5 Flow Action Expert (`chunk_size=32 -> RT=1`, permanent-L1 fp32 residual `CB_XRES`, permanent L1-resident 6-layer `bfp8` KV cache, L1-resident compact AdaRMS modulators, fused L1-to-L1 `QKV -> QK-Norm/RoPE -> FlashAttn * sigmoid(Gate)`, 64B DRAM `ctrl_buf` for zero-recapture runtime `N` Euler steps `1..16`; `14.02 ms` @ `N=10`, `362.3 GB/s`).",
                 ),
             ],
             compiled_params=[
@@ -148,8 +163,8 @@ def run_all(
                 ("att_fidelity", "G05_ATT_FID", "HiFi2 (2) / HiFi3 (3)", str(att_fidelity)),
             ],
             runtime_params=[
-                ("num_steps", "num_steps (common_rt_arg + AdaRMS table)", "1..16", "10"),
-                ("dt", "dt (common_rt_arg f32_bits)", "(-1.0 / num_steps)", "-0.1"),
+                ("num_steps", "num_steps (64B DRAM ctrl_buf + L1 compact AdaRMS, zero recapture)", "1..16", "10"),
+                ("dt", "dt (64B DRAM ctrl_buf f32_bits)", "(-1.0 / num_steps)", "-0.1"),
                 ("prompt_bucket", "prompt_bucket (per-request trace select)", "{64, 96, 128}", "auto"),
                 ("images", "images (fixed-address patches [512, 1536])", "num_cameras RGB frames", "required"),
                 ("prompt / instruction", "prompt (fixed-address tok_src/masks/M-RoPE)", "natural language", "required"),
@@ -173,7 +188,7 @@ def run_all(
                 (g05_pkg_dir.parent / "__init__.py", "tt_lerobot/megakernel/__init__.py"),
                 (common_py, "tt_lerobot/megakernel/common.py"),
             ],
-            demo_dir=demo_work_dir,
+            demo_dir=work_dir,
             extra_tags=("g05", "opengalaxea", "qwen3_5", "gated-deltanet", "lerobot", "libero", "flow-matching"),
         )
         pkg_root = build_and_upload_hf_package(spec, stage_dir=out_root, push=push)
@@ -202,13 +217,17 @@ def main() -> None:
     parser.add_argument("--no-push", action="store_true")
     parser.add_argument("--mm-fid", type=int, default=2)
     parser.add_argument("--att-fid", type=int, default=2)
+    parser.add_argument("--demo-work-dir", default="/tmp/g05_demo_work")
+    parser.add_argument("--stage-dir", default="/home/ttuser/experiments/tt-lerobot/outputs/hf_packages/g05-base-p150")
     args = parser.parse_args()
     summary = run_all(
         weights_repo=args.weights,
+        stage_dir=args.stage_dir,
         episodes_per_task=args.episodes_per_task,
         push=not args.no_push,
         mm_fidelity=args.mm_fid,
         att_fidelity=args.att_fid,
+        demo_work_dir=args.demo_work_dir,
     )
     print("\n=== FINAL SUMMARY ===")
     print(json.dumps(summary, indent=2))

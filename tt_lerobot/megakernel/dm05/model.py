@@ -350,7 +350,7 @@ class DM05Megakernel:
         return time.perf_counter() - t0
 
     def reconfigure_runtime_steps(self, num_steps: int, dt: Optional[float] = None) -> None:
-        """Change runtime ``num_steps`` (1..16) & ``dt`` without recompiling ANY C++ binary!"""
+        """Change runtime ``num_steps`` (1..16) & ``dt`` in-place via 64B ``ctrl_buf`` (ZERO trace recapture!)."""
         import ttnn
 
         if not 1 <= int(num_steps) <= C.MAX_NUM_STEPS:
@@ -359,24 +359,9 @@ class DM05Megakernel:
         new_dt = (-1.0 / float(new_steps)) if dt is None else float(dt)
         if new_steps == self.num_steps and abs(new_dt - self.dt) < 1e-9:
             return
-        self.release_traces()
         self.num_steps = new_steps
         self.dt = new_dt
         self.expert_shared.upload_step_schedule(self.num_steps, self.dt)
-        # Re-capture traces with new runtime common_args (zero C++ recompilation!)
-        for b in self.prompt_buckets:
-            self._enqueue_bucket(b)
-        ttnn.synchronize_device(self.device)
-        self.registry.verify()
-        for b in self.prompt_buckets:
-            self.device.set_program_cache_misses_allowed(False)
-            tid = ttnn.begin_trace_capture(self.device, cq_id=0)
-            try:
-                self._enqueue_bucket(b)
-            finally:
-                ttnn.end_trace_capture(self.device, tid, cq_id=0)
-                self.device.set_program_cache_misses_allowed(True)
-            self.traces[b] = tid
         ttnn.synchronize_device(self.device)
 
     def select_prompt_bucket(
@@ -499,7 +484,6 @@ class DM05Megakernel:
             put(text_host["cos_e_fu"], self.cos_e_fu_buf)
             put(text_host["sin_e_fu"], self.sin_e_fu_buf)
             self._resident_expert_key = exp_key
-        ttnn.synchronize_device(self.device)
         t_up1 = time.perf_counter()
 
         # Replay ONE Metal trace containing DM05_VISION -> DM05_PREFIX -> DM05_EXPERT!

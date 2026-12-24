@@ -131,16 +131,16 @@ class LaWAMMegakernelModel:
 
         # Build all 6 persistent generic_op stages
         rd = make_reader(self.weights)
-        self.vision = VisionMK(self.device, fold_vision(rd), slots=12, timings=self.timings)
+        self.vision = VisionMK(self.device, fold_vision(rd), slots=40, timings=self.timings)
         llm_layers, llm_norm = extract_llm_layers(rd)
         self.prefix = PrefixMK(self.device, llm_layers, llm_norm, buckets=self.buckets, timings=self.timings)
-        self.dinov3 = DINOv3MK(self.device, fold_dinov3(rd), slots=16, timings=self.timings)
-        self.lam_dec = LAMDecoderMK(self.device, fold_lam_decoder(rd), slots=16, timings=self.timings)
-        self.dit_prep = DiTPrepMK(self.device, rd, slots=16, timings=self.timings)
+        self.dinov3 = DINOv3MK(self.device, fold_dinov3(rd), slots=64, timings=self.timings)
+        self.lam_dec = LAMDecoderMK(self.device, fold_lam_decoder(rd), slots=60, timings=self.timings)
+        self.dit_prep = DiTPrepMK(self.device, rd, slots=24, timings=self.timings)
         self.dit_loop = DiTLoopMK(
             self.device,
             self.weights,
-            slots=4,
+            slots=64,
             action_hz=float(action_hz),
             max_steps=16,
             timings=self.timings,

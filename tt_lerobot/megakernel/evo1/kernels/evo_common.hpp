@@ -68,6 +68,30 @@ inline void evo_relu_fast() {
 }
 inline void evo_relu_fast_init() {}
 
+// Fast branchless SFPI SiLU: silu(x) = relu(x) - |x| * e / (1 + e), e = exp(-|x|) in (0, 1]
+// Uses exp_21f range reduction + degree-5 minimax Horner for 1/(1+e) on [0, 1] (max abs err 1.3e-5, zero recip!).
+template <bool is_fp32_dest_acc_en, int ITERATIONS = 8>
+inline void evo_silu_fast() {
+    sfpi::vFloat c0 = EXP_21F_BF16_C0;
+    sfpi::vFloat c1 = EXP_21F_BF16_C1;
+    sfpi::vFloat c2 = EXP_21F_BF16_C2;
+#pragma GCC unroll 1
+    for (int d = 0; d < ITERATIONS; ++d) {
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        sfpi::vFloat t = sfpi::setsgn(x, 0);
+        sfpi::vFloat nt = sfpi::setsgn(x, 1);  // -|x| <= 0
+        sfpi::vFloat e = _sfpu_exp_21f_bf16_<true>(nt, c0, c1, c2);
+        sfpi::vFloat q = e * -1.109016687e-01f + 4.340958893e-01f;
+        q = q * e + -7.848469615e-01f;
+        q = q * e + 9.585866332e-01f;
+        q = q * e + -9.969338775e-01f;
+        q = q * e + 9.999624491e-01f;
+        sfpi::dst_reg[0] = (x + t) * 0.5f - (t * e) * q;
+        sfpi::dst_reg++;
+    }
+}
+inline void evo_silu_fast_init() {}
+
 }  // namespace ckernel::sfpu
 #endif
 

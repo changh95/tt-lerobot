@@ -195,7 +195,12 @@ class MolmoAct2Megakernel:
 
         self.vision_prog = MolmoVisionProgram(self.device, self.weights, self.presets[0], self.registry)
         self.prefix_shared = MolmoPrefixWeightsOnDevice(
-            self.device, self.weights, max_pt=max_pt, registry=self.registry, consts=self.vision_prog.consts_base
+            self.device,
+            self.weights,
+            max_pt=max_pt,
+            registry=self.registry,
+            consts=self.vision_prog.consts_base,
+            ncol=self.grid_x,
         )
         self.expert_shared = MolmoExpertWeightsOnDevice(
             self.device, self.weights, max_pt=max_pt, registry=self.registry, consts=self.vision_prog.consts_base
@@ -311,6 +316,7 @@ class MolmoAct2Megakernel:
         noise_10_32: torch.Tensor,
         num_steps: int,
         dt: Optional[float] = None,
+        tokenized: Optional[Tuple[List[int], List[int]]] = None,
     ) -> None:
         import ttnn
 
@@ -325,28 +331,30 @@ class MolmoAct2Megakernel:
             self.im2col,
         )
 
-        # 3. Token stream + cached mask/RoPE (state tokens change per step, mask/RoPE cached per instruction!)
-        pt_in = self.preprocessor.build_prefix_tensors(prompt, state, slot.preset)
+        # 3. Token stream + cached mask/RoPE: check prompt cache key BEFORE building 2D mask & RoPE!
+        ids, tt = tokenized if tokenized is not None else self.preprocessor.tokenize(prompt, state)
+        tok_i32 = self.preprocessor.build_tokens_tensor(ids, slot.preset)
         ttnn.copy_host_to_device_tensor(
-            ttnn.from_torch(pt_in["tokens"].contiguous(), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT),
+            ttnn.from_torch(tok_i32, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT),
             slot.tokens,
         )
-        shape_key = (prompt.strip(), int(pt_in["seq_len"]))
+        shape_key = (prompt.strip(), len(ids))
         if slot._last_prompt_shape_key != shape_key:
+            mr = self.preprocessor.build_mask_rope_tensors(prompt, ids, tt, slot.preset)
             ttnn.copy_host_to_device_tensor(
-                ttnn.from_torch(pt_in["prefix_mask_2d"].contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT),
+                ttnn.from_torch(mr["prefix_mask_2d"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT),
                 slot.prefix_mask,
             )
             ttnn.copy_host_to_device_tensor(
-                ttnn.from_torch(pt_in["cos_p"].contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT),
+                ttnn.from_torch(mr["cos_p"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT),
                 slot.cos_p,
             )
             ttnn.copy_host_to_device_tensor(
-                ttnn.from_torch(pt_in["sin_p"].contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT),
+                ttnn.from_torch(mr["sin_p"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT),
                 slot.sin_p,
             )
             ttnn.copy_host_to_device_tensor(
-                ttnn.from_torch(pt_in["exp_pmask"].contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT),
+                ttnn.from_torch(mr["exp_pmask"], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT),
                 slot.exp_pmask,
             )
             slot._last_prompt_shape_key = shape_key
@@ -392,7 +400,7 @@ class MolmoAct2Megakernel:
         )
         req_seed = seed if seed is not None else (request.seed if request is not None else None)
 
-        ids, _ = self.preprocessor.tokenize(prompt, state)
+        ids, tt = self.preprocessor.tokenize(prompt, state)
         bucket = self.select_bucket(len(ids), req_bucket)
         self.capture(bucket)
 
@@ -413,6 +421,7 @@ class MolmoAct2Megakernel:
             state=state,
             noise_10_32=noise_t,
             num_steps=req_steps,
+            tokenized=(ids, tt),
         )
         out_dev = self.replay(bucket)
         out_host = ttnn.to_torch(out_dev)[: self.horizon, : self.action_dim].float()

@@ -2,8 +2,9 @@
 //
 // Stage 2 (G05_PREFIX) BRISC (NoC 1):
 //   - Boot barrier + per-op hub barrier
-//   - Distributed mode-R in0 sources
-//   - Output writers for Proprio MLP, RMSNorm, QK-Norm, FullAttn, GDN Conv, GDN Scan, O, GU, Down
+//   - Distributed mode-R in0 sources (bfp8 for VLM layers!)
+//   - Output writers for Proprio MLP, RMSNorm (bfp8), QK-Norm (bfp8 K), FullAttn (bfp8 ctx),
+//     96-core GDN Conv (bf16), GDN Scan (bfp8 ctx), fused W_GDN_IN (+AB pair 128), GU (bfp8 H_V), O, Down
 #include "api/dataflow/dataflow_api.h"
 #include "gp_defs.hpp"
 
@@ -35,6 +36,12 @@ FORCE_INLINE void wait_ge(uint32_t w, uint32_t v) {
     while (s_read(w) < v) {
     }
 }
+FORCE_INLINE void wait_credits(uint32_t word0, uint32_t n, const uint32_t* base, uint32_t add) {
+    for (uint32_t r = 0; r < n; ++r) {
+        while (s_read(word0 + r) < base[r] + add) {
+        }
+    }
+}
 FORCE_INLINE void mcast_flag(
     uint32_t x0,
     uint32_t y0,
@@ -49,7 +56,6 @@ FORCE_INLINE void mcast_flag(
     uint32_t val) {
     if (bytes) {
         noc_async_write_multicast(src, mcast_addr(x0, y0, x1, y1, dst), bytes, ndst, true);
-        noc_async_writes_flushed();
     }
     *s_ptr(src_w) = val;
     noc_semaphore_set_multicast(s_addr(src_w), mcast_addr(x0, y0, x1, y1, s_addr(flg_w)), ndst);
@@ -103,7 +109,6 @@ FORCE_INLINE uint32_t in0_arg(const Op& o) {
         case W_PROP1: return C_STATE;
         case W_PROP2: return C_PROP_N;
         case W_GDN_IN:
-        case W_GDN_AB:
         case W_FQKV:
         case W_FQKV_LAST:
         case W_VGU: return C_XN_V;
@@ -114,11 +119,12 @@ FORCE_INLINE uint32_t in0_arg(const Op& o) {
 
 G05_OS void in0_source(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_t k) {
     const uint32_t rp = o.rpb, kt = o.kt, pc = o.piece, q = c.x, r0 = c.y * rp;
-    const auto src = bdram(in0_arg(o), T16);
+    const uint32_t it = mm_itile(o);
+    const auto src = bdram(in0_arg(o), it);
     const uint32_t dst = A + L.in0, y = c.nocy[c.y];
     for (uint32_t r = 0; r < rp; ++r) {
         for (uint32_t kk = 0; kk < pc; ++kk) {
-            noc_async_read_page((r0 + r) * kt + q * pc + kk, src, dst + (r * kt + q * pc + kk) * T16);
+            noc_async_read_page((r0 + r) * kt + q * pc + kk, src, dst + (r * kt + q * pc + kk) * it);
         }
     }
     noc_async_read_barrier();
@@ -126,12 +132,35 @@ G05_OS void in0_source(const Op& o, const Core& c, const Lay& L, uint32_t A, uin
         wait_ge(S_IV0 + q - 1, (k << 16) + 1);
     }
     for (uint32_t r = 0; r < rp; ++r) {
-        const uint32_t a = dst + (r * kt + q * pc) * T16;
-        noc_async_write_multicast(a, mcast_addr(c.rowx0, y, c.rowx1, y, a), pc * T16, NCOL - 1, false);
+        const uint32_t a = dst + (r * kt + q * pc) * it;
+        noc_async_write_multicast(a, mcast_addr(c.rowx0, y, c.rowx1, y, a), pc * it, NCOL - 1, false);
     }
     noc_async_write_barrier();
     *s_ptr(S_IV0 + q) = (k << 16) + 1;
     mcast_flag(c.rowx0, y, c.rowx1, y, NCOL - 1, 0, 0, 0, S_SRC_I, S_IV0 + q, (k << 16) + 1);
+}
+
+// Pure NoC 1 column multicaster on y == WF_Y (0 contention with NCRISC NoC 0 DRAM reads!)
+G05_OS void feed_w_mcast(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_t k, uint32_t* wbase) {
+    const uint32_t nq = mm_nq(o), np = mm_pairs(o, c.x), pages = np * nq, pb = mm_page_bytes(o), nr = o.nb;
+    if (pages == 0) {
+        return;
+    }
+    const uint32_t s0 = A + L.stage, dst = A + L.w;
+    const uint32_t y0 = c.nocy[0], y1 = c.nocy[nr - 1];
+    const uint32_t base_tag = k << 16;
+    for (uint32_t j = 0; j < pages; ++j) {
+        wait_ge(S_WF_PROD, base_tag + j + 1);
+        wait_credits(S_W_RDY0, nr, wbase, j + 1);
+        mcast_flag(
+            c.colx, y0, c.colx, y1, nr, s0 + (j & 7u) * pb, dst + (j % L.w_slots) * pb, pb, S_SRC_W, S_W_VAL,
+            base_tag + j + 1);
+        asm volatile("fence" ::: "memory");
+        *s_ptr(S_WF_CONS) = base_tag + j + 1;
+    }
+    for (uint32_t r = 0; r < nr; ++r) {
+        wbase[r] += pages;
+    }
 }
 
 G05_OS void mm_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
@@ -140,14 +169,25 @@ G05_OS void mm_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
         return;
     }
     const uint32_t rp = o.rpb, p0 = mm_pair0(o, c.x), r0 = c.y * rp;
-    const bool is16 = (o.what == W_GDN_IN || o.what == W_GDN_AB || o.what == W_FQKV || o.what == W_FQKV_LAST ||
-                       o.what == W_VGU);
-    const uint32_t ocb = is16 ? CB_O16 : CB_O32;
-    const uint32_t tb = is16 ? T16 : T32;
-    cb_point(ocb, A + (is16 ? L.o16 : L.o32), 4 * rp, tb);
+    if (o.what == W_VGU) {
+        cb_point(CB_O8, A + L.o8, 4 * rp, T8);
+    } else if (o.what == W_GDN_IN || o.what == W_FQKV || o.what == W_FQKV_LAST || o.what == W_VO || o.what == W_VDOWN) {
+        cb_point(CB_O16, A + L.o16, 4 * rp, T16);
+        if (o.what == W_FQKV || o.what == W_FQKV_LAST) {
+            cb_point(CB_O8, A + L.o8, 4 * rp, T8);
+        }
+    } else {
+        cb_point(CB_O32, A + L.o32, 4 * rp, T32);
+    }
     const uint32_t n = (o.epi == E_SWIGLU) ? rp : (2 * rp);
     for (uint32_t s = 0; s < np; ++s) {
         const uint32_t p = p0 + s;
+        const bool out8 = (o.what == W_VGU) || (o.what == W_FQKV && p >= P_NQ + P_NKV / 2) ||
+                          (o.what == W_FQKV_LAST && p >= P_NKV / 2);
+        const bool is16 = !out8 && (o.what == W_GDN_IN || o.what == W_FQKV || o.what == W_FQKV_LAST ||
+                                    o.what == W_VO || o.what == W_VDOWN);
+        const uint32_t ocb = out8 ? CB_O8 : (is16 ? CB_O16 : CB_O32);
+        const uint32_t tb = out8 ? T8 : (is16 ? T16 : T32);
         cb_wait_front(ocb, n);
         const uint32_t l1 = get_read_ptr(ocb);
         for (uint32_t i = 0; i < n; ++i) {
@@ -159,19 +199,23 @@ G05_OS void mm_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
                 case W_PROP1: wrp(C_PROP_H, T32, col, src); break;
                 case W_PROP2: wrp(C_PROP_OUT, T32, col, src); break;
                 case W_VO:
-                case W_VDOWN: wrp(C_X_V, T32, row * P_D + col, src); break;
-                case W_VGU: wrp(C_H_V, T16, row * P_I + p, src); break;
+                case W_VDOWN: wrp(C_X_V, T16, row * P_D + col, src); break;
+                case W_VGU: wrp(C_H_V, T8, row * P_I + p, src); break;
                 case W_GDN_IN: {
-                    const uint32_t blk = col / GDN_DT;  // 0=Q, 1=K, 2=V, 3=Z
-                    const uint32_t c_in = col % GDN_DT;
-                    const uint32_t dst_arg = (blk == 0)   ? C_Q_RAW
-                                             : (blk == 1) ? C_K_RAW
-                                             : (blk == 2) ? C_V_RAW
-                                                          : C_Z_V;
-                    wrp(dst_arg, T16, row * GDN_DT + c_in, src);
+                    if (col < GDN_IN_N) {
+                        const uint32_t blk = col / GDN_DT;  // 0=Q, 1=K, 2=V, 3=Z
+                        const uint32_t c_in = col % GDN_DT;
+                        const uint32_t dst_arg = (blk == 0)   ? C_Q_RAW
+                                                 : (blk == 1) ? C_K_RAW
+                                                 : (blk == 2) ? C_V_RAW
+                                                              : C_Z_V;
+                        wrp(dst_arg, T16, row * GDN_DT + c_in, src);
+                    } else {
+                        // Fused W_GDN_AB pair 128!
+                        wrp(C_AB_RAW, T16, row * 2 + (col - GDN_IN_N), src);
+                    }
                     break;
                 }
-                case W_GDN_AB: wrp(C_AB_RAW, T16, row * 2 + col, src); break;
                 case W_FQKV: {
                     const uint32_t fidx = full_idx(o.layer);
                     if (col < P_NQ) {
@@ -181,7 +225,7 @@ G05_OS void mm_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
                     } else if (col < 2 * P_NQ + P_NKV) {
                         wrp(C_K_RAW, T16, row * P_NKV + (col - 2 * P_NQ), src);
                     } else {
-                        wrp(C_VC0 + fidx, T16, row * P_NKV + (col - 2 * P_NQ - P_NKV), src);
+                        wrp(C_VC0 + fidx, T8, row * P_NKV + (col - 2 * P_NQ - P_NKV), src);
                     }
                     break;
                 }
@@ -190,7 +234,7 @@ G05_OS void mm_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
                     if (col < P_NKV) {
                         wrp(C_K_RAW, T16, row * P_NKV + col, src);
                     } else {
-                        wrp(C_VC0 + fidx, T16, row * P_NKV + (col - P_NKV), src);
+                        wrp(C_VC0 + fidx, T8, row * P_NKV + (col - P_NKV), src);
                     }
                     break;
                 }
@@ -203,7 +247,7 @@ G05_OS void mm_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
 }
 
 G05_OS void rms_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
-    cb_point(CB_O16, A + L.o16, 8, T16);
+    cb_point(CB_O8, A + L.o8, 8, T8);
     cb_point(CB_O32, A + L.o32, 1, T32);
     const uint32_t r = c.lin / NCG_P, grp = c.lin % NCG_P, c0 = grp * 8;
     cb_wait_front(CB_O32, 1);
@@ -221,13 +265,13 @@ G05_OS void rms_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
     }
     cb_pop_front(CB_O32, 1);
     for (uint32_t t0 = 0; t0 < 8; t0 += 4) {
-        cb_wait_front(CB_O16, 4);
-        const uint32_t l1 = get_read_ptr(CB_O16);
+        cb_wait_front(CB_O8, 4);
+        const uint32_t l1 = get_read_ptr(CB_O8);
         for (uint32_t t = 0; t < 4; ++t) {
-            wrp(C_XN_V, T16, r * P_D + c0 + t0 + t, l1 + t * T16);
+            wrp(C_XN_V, T8, r * P_D + c0 + t0 + t, l1 + t * T8);
         }
         noc_async_writes_flushed();
-        cb_pop_front(CB_O16, 4);
+        cb_pop_front(CB_O8, 4);
     }
 }
 
@@ -246,16 +290,18 @@ G05_OS void ln_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
         inc_w(cra(C_NOCX0 + g % NCOL), c.nocy[g / NCOL], S_NR);
     }
     cb_pop_front(CB_O32, 2);
-    for (uint32_t t = 0; t < 8; ++t) {
-        cb_wait_front(CB_O16, 1);
-        wrp(C_PROP_N, T16, c0 + t, get_read_ptr(CB_O16));
+    for (uint32_t t0 = 0; t0 < 8; t0 += 4) {
+        cb_wait_front(CB_O16, 4);
+        const uint32_t l1 = get_read_ptr(CB_O16);
+        for (uint32_t t = 0; t < 4; ++t) {
+            wrp(C_PROP_N, T16, c0 + t0 + t, l1 + t * T16);
+        }
         noc_async_writes_flushed();
-        cb_pop_front(CB_O16, 1);
+        cb_pop_front(CB_O16, 4);
     }
 }
 
 G05_OS void qknorm_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
-    cb_point(CB_O16, A + L.o16, P_HD, T16);
     const bool last_only_k = (o.what == W_FQKNORM_LAST);
     const uint32_t n_heads = last_only_k ? P_HKV : (P_HQ + P_HKV);
     const uint32_t r = c.lin / n_heads;
@@ -265,58 +311,128 @@ G05_OS void qknorm_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
     const uint32_t fidx = full_idx(o.layer);
     const uint32_t dst_arg = is_k ? (C_KC0 + fidx) : C_Q_V;
     const uint32_t dst_stride = is_k ? P_NKV : P_NQ;
+    const uint32_t ocb = is_k ? CB_O8 : CB_O16;
+    const uint32_t tb = is_k ? T8 : T16;
+    cb_point(ocb, A + (is_k ? L.o8 : L.o16), P_HD, tb);
 
     for (uint32_t d0 = 0; d0 < P_HD; d0 += 4) {
-        cb_wait_front(CB_O16, 4);
-        const uint32_t l1 = get_read_ptr(CB_O16);
+        cb_wait_front(ocb, 4);
+        const uint32_t l1 = get_read_ptr(ocb);
         for (uint32_t j = 0; j < 4; ++j) {
-            wrp(dst_arg, T16, r * dst_stride + h * P_HD + d0 + j, l1 + j * T16);
+            wrp(dst_arg, tb, r * dst_stride + h * P_HD + d0 + j, l1 + j * tb);
         }
         noc_async_writes_flushed();
-        cb_pop_front(CB_O16, 4);
+        cb_pop_front(ocb, 4);
     }
 }
 
 G05_OS void fattn_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
-    cb_point(CB_O16, A + L.o16, P_HD, T16);
-    const uint32_t r = c.lin / P_HQ, h = c.lin % P_HQ;
+    uint32_t r = 0, h = 0;
+    if (!fattn_map(c.x, c.y, r, h)) {
+        return;
+    }
+    cb_point(CB_O8, A + L.o8, P_HD, T8);
     for (uint32_t d0 = 0; d0 < P_HD; d0 += 4) {
-        cb_wait_front(CB_O16, 4);
-        const uint32_t l1 = get_read_ptr(CB_O16);
+        cb_wait_front(CB_O8, 4);
+        const uint32_t l1 = get_read_ptr(CB_O8);
         for (uint32_t j = 0; j < 4; ++j) {
-            wrp(C_CTX_V, T16, r * P_D + h * P_HD + d0 + j, l1 + j * T16);
+            wrp(C_CTX_V, T8, r * P_D + h * P_HD + d0 + j, l1 + j * T8);
         }
         noc_async_writes_flushed();
-        cb_pop_front(CB_O16, 4);
+        cb_pop_front(CB_O8, 4);
     }
 }
 
 G05_OS void gdn_conv_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
-    cb_point(CB_O32, A + L.o32, 2 * GDN_HD, T32);
-    const uint32_t h = c.lin / 3, comp = c.lin % 3;
-    const uint32_t dst_arg = (comp == 0) ? C_GDN_Q : (comp == 1) ? C_GDN_K : C_GDN_V;
-    for (uint32_t t = 0; t < PT; ++t) {
-        cb_wait_front(CB_O32, GDN_HD);
-        const uint32_t l1 = get_read_ptr(CB_O32);
-        for (uint32_t d = 0; d < GDN_HD; ++d) {
-            wrp(dst_arg, T32, t * GDN_DT + h * GDN_HD + d, l1 + d * T32);
-        }
-        noc_async_writes_flushed();
-        cb_pop_front(CB_O32, GDN_HD);
-    }
-}
-
-G05_OS void gdn_scan_write(const Op& o, const Core& c, const Lay& L, uint32_t A) {
     cb_point(CB_O16, A + L.o16, 2 * GDN_HD, T16);
-    const uint32_t h = c.lin;
-    for (uint32_t i = 0; i < PT; ++i) {
+    const uint32_t half = c.lin / 48;
+    const uint32_t hc = c.lin % 48;
+    const uint32_t h = hc / 3, comp = hc % 3;
+    const uint32_t t_start = (half == 0) ? 0u : (PT / 2);
+    const uint32_t t_end = (half == 0) ? (PT / 2) : PT;
+    const uint32_t dst_arg = (comp == 0) ? C_GDN_Q : (comp == 1) ? C_GDN_K : C_GDN_V;
+    for (uint32_t t = t_start; t < t_end; ++t) {
         cb_wait_front(CB_O16, GDN_HD);
         const uint32_t l1 = get_read_ptr(CB_O16);
         for (uint32_t d = 0; d < GDN_HD; ++d) {
-            wrp(C_CTX_V, T16, i * GDN_DT + h * GDN_HD + d, l1 + d * T16);
+            wrp(dst_arg, T16, t * GDN_DT + h * GDN_HD + d, l1 + d * T16);
         }
         noc_async_writes_flushed();
         cb_pop_front(CB_O16, GDN_HD);
+    }
+}
+
+G05_OS void gdn_scan_write(const Op& o, const Core& c, const Lay& L, uint32_t A, uint32_t k, uint32_t& scan_rdy) {
+    const uint32_t h = c.lin / GDN_SCAN_W;
+    const uint32_t w = c.lin % GDN_SCAN_W;
+    cb_point(CB_O8, A + L.o8, 2 * GDN_HD, T8);
+
+    if (w == 0) {
+        // Head leader: writes local chunks (i=0, 6) from CB_O8 -> C_CTX_V,
+        // and ships remote chunks' out[4] from CB_O32 -> worker w's CB_R for parallel Step 10!
+        cb_point(CB_O32, A + L.r, 8, T32);
+        for (uint32_t i = 0; i < PT; ++i) {
+            if ((i % GDN_SCAN_W) == 0u) {
+                cb_wait_front(CB_O8, GDN_HD);
+                const uint32_t l1 = get_read_ptr(CB_O8);
+                for (uint32_t d = 0; d < GDN_HD; ++d) {
+                    wrp(C_CTX_V, T8, i * GDN_DT + h * GDN_HD + d, l1 + d * T8);
+                }
+                noc_async_writes_flushed();
+                cb_pop_front(CB_O8, GDN_HD);
+            } else {
+                const uint32_t w_dst = i % GDN_SCAN_W;
+                const uint32_t gen = (i / GDN_SCAN_W) + 1;
+                const uint32_t dlin = h * GDN_SCAN_W + w_dst;
+                const uint32_t dx = cra(C_NOCX0 + dlin % NCOL), dy = c.nocy[dlin / NCOL];
+                cb_wait_front(CB_O32, 4);
+                noc_async_write(get_read_ptr(CB_O32), get_noc_addr(dx, dy, A + L.r), 4 * T32);
+                noc_async_write_barrier();
+                *s_ptr(S_SRC_I) = (k << 16) + gen;
+                asm volatile("fence" ::: "memory");
+                noc_async_write(s_addr(S_SRC_I), get_noc_addr(dx, dy, s_addr(S_IV0 + 5)), 16);
+                noc_async_writes_flushed();
+                cb_pop_front(CB_O32, 4);
+            }
+        }
+        return;
+    }
+
+    // Remote worker w in 1..5:
+    //   1. Ship prepared 18-tile fp32 package -> Leader (CB_S32 + CB_X32)
+    //   2. Write own Step-10 RMSNormGated output (CB_O8) -> C_CTX_V in parallel!
+    cb_point(CB_O32, A + L.o32, 18, T32);
+    const uint32_t lead_lin = h * GDN_SCAN_W;
+    const uint32_t lx = cra(C_NOCX0 + lead_lin % NCOL), ly = c.nocy[lead_lin / NCOL];
+    const uint32_t slot = w - 1;
+    const uint32_t dst_s32 = A + L.s32 + slot * 4 * T32;
+    const uint32_t dst_x32 = A + L.x32 + slot * 14 * T32;
+    uint32_t gen = 0;
+    for (uint32_t i = w; i < PT; i += GDN_SCAN_W) {
+        ++gen;
+        if (gen > 1) {
+            ++scan_rdy;
+            wait_ge(S_SCAN_RDY, scan_rdy);
+        }
+        cb_wait_front(CB_O32, 18);
+        const uint32_t src = get_read_ptr(CB_O32);
+        noc_async_write(src, get_noc_addr(lx, ly, dst_s32), 4 * T32);
+        noc_async_write(src + 4 * T32, get_noc_addr(lx, ly, dst_x32), 14 * T32);
+        noc_async_write_barrier();
+        *s_ptr(S_SRC_I) = (k << 16) + gen;
+        asm volatile("fence" ::: "memory");
+        noc_async_write(s_addr(S_SRC_I), get_noc_addr(lx, ly, s_addr(S_IV0 + slot)), 16);
+        noc_async_writes_flushed();
+        cb_pop_front(CB_O32, 18);
+
+        // Write parallel Step-10 output for chunk i -> C_CTX_V!
+        cb_wait_front(CB_O8, GDN_HD);
+        const uint32_t l1 = get_read_ptr(CB_O8);
+        for (uint32_t d = 0; d < GDN_HD; ++d) {
+            wrp(C_CTX_V, T8, i * GDN_DT + h * GDN_HD + d, l1 + d * T8);
+        }
+        noc_async_writes_flushed();
+        cb_pop_front(CB_O8, GDN_HD);
     }
 }
 
@@ -357,6 +473,13 @@ void kernel_main() {
     load_core(c);
     boot(c);
     const uint32_t A = cbase(CB_ARENA);
+    uint32_t scan_rdy = 0;
+#ifdef G05_PROF_GP
+    volatile tt_l1_ptr uint32_t* prof = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(A + 720896);
+    if (c.is_hub()) {
+        prof[0] = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
+    }
+#endif
     for (uint32_t op = 0; op < N_OPS; ++op) {
         Op o;
         Lay L;
@@ -386,9 +509,7 @@ void kernel_main() {
                 }
                 break;
             case K_FATTN:
-                if (c.lin < o.items) {
-                    fattn_write(o, c, L, A);
-                }
+                fattn_write(o, c, L, A);
                 break;
             case K_GDN_CONV:
                 if (c.lin < o.items) {
@@ -397,12 +518,24 @@ void kernel_main() {
                 break;
             case K_GDN_SCAN:
                 if (c.lin < o.items) {
-                    gdn_scan_write(o, c, L, A);
+                    gdn_scan_write(o, c, L, A, op, scan_rdy);
                 }
                 break;
             default: break;
         }
         op_end(c, op);
+#ifdef G05_PROF_GP
+        if (c.is_hub()) {
+            prof[op + 1] = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
+        }
+#endif
     }
+#ifdef G05_PROF_GP
+    if (c.is_hub()) {
+        asm volatile("fence" ::: "memory");
+        wrp(C_PROP_OUT, T32, 0, A + 720896);
+        noc_async_write_barrier();
+    }
+#endif
     noc_async_full_barrier();
 }

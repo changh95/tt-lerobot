@@ -105,8 +105,8 @@ class FastWAMCompiledPreset:
     action_horizon: int = ACTION_HORIZON  # 32 (exact 1 tile)
     video_layers: int = V_LAYERS
     action_layers: int = A_LAYERS
-    mm_fidelity: int = 3  # HiFi3 for bfp8 matmuls
-    att_fidelity: int = 3  # HiFi3 for SDPA
+    mm_fidelity: int = 2  # HiFi2 for bfp8 matmuls
+    att_fidelity: int = 2  # HiFi2 for SDPA
 
     def to_common_preset(self) -> CompiledPreset:
         return CompiledPreset(

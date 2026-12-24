@@ -10,6 +10,8 @@ from typing import Dict, List, Optional, Tuple
 
 import torch
 
+from tt_lerobot.megakernel.common import upload_bank_striped_arena
+
 from ..config import DINOV3_EPS
 from . import arena as A
 from . import geometry as G
@@ -22,7 +24,7 @@ def f32_bits(x: float) -> int:
 
 
 class DINOv3MK:
-    def __init__(self, device, w: Dict, *, slots: int = 16, eps: float = DINOV3_EPS, timings: Optional[Dict[str, float]] = None):
+    def __init__(self, device, w: Dict, *, slots: int = 24, eps: float = DINOV3_EPS, fidelity: str = "HiFi2", timings: Optional[Dict[str, float]] = None):
         import ttnn
 
         t0 = time.perf_counter()
@@ -32,6 +34,7 @@ class DINOv3MK:
         self.geo = G.build(*self.grid)
         self.slots = int(slots)
         self.eps = float(eps)
+        self.fidelity = str(fidelity)
 
         self._noc: Dict[Tuple[int, int], Tuple[int, int]] = {}
         for x in range(self.grid[0]):
@@ -40,13 +43,10 @@ class DINOv3MK:
                 self._noc[(x, y)] = (int(c.x), int(c.y))
 
         dram = ttnn.DRAM_MEMORY_CONFIG
-        up_rm = lambda t: ttnn.from_torch(
-            t.reshape(1, 1, *t.shape), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dram
-        )
         tile = lambda t, dt: ttnn.from_torch(t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=device, memory_config=dram)
 
-        self.patch = up_rm(A.arena([A.patch_stream(w, c) for c in self.geo.cols]))
-        self.blocks = [up_rm(A.block_arena(b, self.geo)) for b in w["blocks"]]
+        self.patch = upload_bank_striped_arena(device, A.arena([A.patch_stream(w, c) for c in self.geo.cols]), dtype=ttnn.bfloat8_b)
+        self.blocks = [upload_bank_striped_arena(device, A.block_arena(b, self.geo), dtype=ttnn.bfloat8_b) for b in w["blocks"]]
         self.consts = tile(A.untilize(A.const_tiles()).reshape(1, 1, -1, 32).float(), ttnn.bfloat16)
         self.posb = tile(w["posb"].reshape(1, 1, 288, 768).float(), ttnn.float32)
         self.rope = tile(w["rope"].reshape(1, 1, 288, 128).float(), ttnn.float32)
@@ -93,7 +93,7 @@ class DINOv3MK:
             return self._desc[key]
         gx, gy = self.grid
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
-        fmt = {"bf16": ttnn.bfloat16, "fp32": ttnn.float32, "raw": ttnn.bfloat16}
+        fmt = {"bfp8": ttnn.bfloat8_b, "bf16": ttnn.bfloat16, "fp32": ttnn.float32, "raw": ttnn.bfloat16}
         cbs = []
         modes = [ttnn.UnpackToDestMode.Default] * 64
         for cb in G.cb_table(self.slots):
@@ -112,11 +112,12 @@ class DINOv3MK:
         for x in range(gx):
             for y in range(gy):
                 rt[x][y] = args[(x, y)]
+        fid_map = {"LoFi": 0, "HiFi2": 2, "HiFi3": 3, "HiFi4": 4}
         cc = ttnn.ComputeConfigDescriptor(
-            math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
+            math_fidelity=getattr(ttnn.MathFidelity, self.fidelity), fp32_dest_acc_en=True, dst_full_sync_en=True, math_approx_mode=False
         )
         cc.unpack_to_dest_mode = modes
-        defines = [("DV_N_RT_ARGS", str(G.N_RT_ARGS))]
+        defines = [("DV_N_RT_ARGS", str(G.N_RT_ARGS)), ("DV_FID", str(fid_map[self.fidelity]))]
         fp = ttnn.KernelDescriptor.SourceType.FILE_PATH
         dm = ttnn.DataMovementConfigDescriptor
         kernels = [

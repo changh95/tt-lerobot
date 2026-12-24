@@ -55,12 +55,12 @@ def main() -> None:
         license_name="mit",
         paper_arxiv="2606.15768",
         stages_summary=[
-            ("VISION (`VisionMK`)", "Qwen3-VL-2B 24L ViT + DeepStack mergers (blocks 5, 11, 17, 23), 2 cameras x 256 patches -> 128 x 2048 (`8.87 ms`, PCC `0.999985`)"),
-            ("PREFIX (`PrefixMK`)", "Qwen3-VL-2B first 16 LM layers + final RMSNorm -> full `h_vlm [S_b, 2048]` (`6.45 ms`, PCC `0.999984`)"),
-            ("DINOV3 (`DINOv3MK`)", "DINOv3 ViT-B/16 11 active layers (`n=-2`) + LayerScale fold + 2-pass exact fp32 softmax -> `h_t [256, 768]` (`1.99 ms`, PCC `0.999731`)"),
-            ("LAM_DECODER (`LAMDecoderMK`)", "VLMToLAMQFormer + 12L AdaLN LAMDecoderV2 + `last_ln` -> predicted latent frame `h_{t+1} [256, 768]` (`3.16 ms`, PCC `0.999553`)"),
-            ("DIT_PREP (`DiTPrepMK`)", "`enc_vlm` (2048 -> 768 + LN) + all 8 cross-attention layers' K/V (4 VLM + 4 Image) (`0.26 ms`, PCC `0.999992-1.000000`)"),
-            ("DIT_LOOP (`DiTLoopMK`)", "16L AlternateVLDiT x runtime `N` Euler steps on 8x8=64 cores with 100% L1-resident cross K/V (`1.57 / 5.88 / 14.35 ms` for `N = 1 / 4 / 10`, E2E PCC `0.999999`)"),
+            ("VISION (`VisionMK`)", "Qwen3-VL-2B 24L ViT + DeepStack mergers (blocks 5, 11, 17, 23), 8-bank `bfloat8_b` + contention-free `NOC_1` horizontal relay, 2 cameras x 256 patches -> 128 x 2048 (`4.06 ms`, `2.16x` speedup)"),
+            ("PREFIX (`PrefixMK`)", "Qwen3-VL-2B first 16 LM layers + final RMSNorm, 8-bank `bfloat8_b` + `HiFi2`/`LoFi` -> full `h_vlm [S_b, 2048]` (`3.61 ms`, `239.9 GB/s`)"),
+            ("DINOV3 (`DINOv3MK`)", "DINOv3 ViT-B/16 11 active layers (`n=-2`) + LayerScale fold + 8-bank `bfloat8_b` -> `h_t [256, 768]` (`1.20 ms`)"),
+            ("LAM_DECODER (`LAMDecoderMK`)", "Double-buffered 16-tile QFormer + 12L AdaLN LAMDecoderV2 (6-row parallel AdaLN) + `last_ln` -> predicted latent frame `h_{t+1} [256, 768]` (`1.75 ms`)"),
+            ("DIT_PREP (`DiTPrepMK`)", "`enc_vlm` (2048 -> 768 + LN) + all 8 cross-attention layers' K/V (4 VLM + 4 Image) (`0.21 ms`)"),
+            ("DIT_LOOP (`DiTLoopMK`)", "16L AlternateVLDiT x runtime `N` Euler steps with 8-bank `bfloat8_b`, 2-way parallel L1-resident cross-attention + 4-way parallel LN stats tree + `VectorMode::R` Horner GELU (`6.08 ms` @ `N=10`, `336.5 GB/s`, E2E PCC `0.9999`)"),
         ],
         compiled_params=[
             ("worker_grid", "PI05_DISPATCH / TT_MK_DISPATCH", "`11x10` (scalable tensix) or `12x10` (eth)", "11x10"),
@@ -71,7 +71,7 @@ def main() -> None:
             ("lam_dec_layers", "LaWAMCompiledPreset.lam_dec_layers", "12 (LAMDecoderV2 AdaLN)", "12"),
             ("dit_layers", "LaWAMCompiledPreset.dit_layers", "16 (AlternateVLDiT)", "16"),
             ("action_horizon", "LaWAMCompiledPreset.action_horizon", "8 valid action tokens", "8"),
-            ("mm_fidelity", "LaWAMCompiledPreset.mm_fidelity", "HiFi4", "HiFi4"),
+            ("mm_fidelity", "LaWAMCompiledPreset.mm_fidelity", "HiFi2 (`LoFi` on MLP/merger, `HiFi4` on stats/masks/QFormer)", "HiFi2"),
         ],
         runtime_params=[
             ("num_steps", "LaWAMRuntimeRequest.num_steps / POST /predict", "`1..16` (no recompile)", "10"),

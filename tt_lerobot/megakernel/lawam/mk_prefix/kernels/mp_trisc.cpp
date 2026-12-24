@@ -29,7 +29,7 @@ inline void mp_swiglu(const std::uint32_t g, const std::uint32_t u, const std::u
         const sfpi::vFloat rr = sfpi::dst_reg[r * T];
         const sfpi::vFloat x = sfpi::dst_reg[g * T] * rr;
         const sfpi::vFloat y = sfpi::dst_reg[u * T] * rr;
-        const sfpi::vFloat sx = x * _sfpu_sigmoid_<true>(x);
+        const sfpi::vFloat sx = x * _sfpu_sigmoid_<false>(x);
         sfpi::dst_reg[g * T] = sx * y;
         sfpi::dst_reg++;
     }
@@ -46,7 +46,7 @@ namespace {
 constexpr uint32_t M = get_compile_time_arg_val(CT_M);
 constexpr uint32_t C = get_compile_time_arg_val(CT_C);
 #ifdef MP_SLIM
-constexpr uint32_t S16_CAP = F_T;
+constexpr uint32_t S16_CAP = AKV_CAP;
 #else
 constexpr uint32_t S16_CAP = M_MAX;
 #endif
@@ -54,20 +54,36 @@ constexpr uint32_t S16_CAP = M_MAX;
 #ifdef MP_FID
 constexpr MathFidelity FID = static_cast<MathFidelity>(MP_FID);
 #else
-constexpr MathFidelity FID = MathFidelity::HiFi4;
+constexpr MathFidelity FID = MathFidelity::HiFi2;
 #endif
+constexpr MathFidelity MLP_FID = MathFidelity::LoFi;
+constexpr MathFidelity HIFI4 = MathFidelity::HiFi4;
 
+template <MathFidelity F = FID>
 ALWI void mm_init_f(uint32_t in0, uint32_t in1, uint32_t transpose = 0) {
     reconfig_data_format(in1, in0);
-    MATH((llk_math_matmul_init<FID, MM_THROTTLE>(in0, in1, transpose)));
+    MATH((llk_math_matmul_init<F, MM_THROTTLE>(in0, in1, transpose)));
     UNPACK((llk_unpack_AB_matmul_init(in0, in1, transpose)));
 }
+template <MathFidelity F = FID>
 ALWI void mm_f(uint32_t in0, uint32_t in1, uint32_t t0, uint32_t t1, uint32_t dst) {
     UNPACK((llk_unpack_AB_matmul(in0, in1, t0, t1)));
-    MATH((llk_math_matmul<FID, MM_THROTTLE>(dst)));
+    MATH((llk_math_matmul<F, MM_THROTTLE>(dst)));
 }
+template <uint32_t CT, MathFidelity F = FID>
+ALWI void mm_init_ct(uint32_t in0, uint32_t in1) {
+    reconfig_data_format(in1, in0);
+    MATH((llk_math_matmul_init<F, MM_THROTTLE>(in0, in1, 0, CT, 1)));
+    UNPACK((llk_unpack_AB_matmul_init(in0, in1, 0, CT, 1, 1)));
+}
+template <uint32_t CT, MathFidelity F = FID>
+ALWI void mm_ct(uint32_t in0, uint32_t in1, uint32_t t0, uint32_t t1, uint32_t dst) {
+    UNPACK((llk_unpack_AB_matmul(in0, in1, t0, t1, CT, 1, 1)));
+    MATH((llk_math_matmul<F, MM_THROTTLE>(dst, CT, 1)));
+}
+template <MathFidelity F = FID>
 ALWI void mm_w(uint32_t in0, uint32_t t0, uint32_t t1, uint32_t dst) {
-    mm_f(in0, CB_W, t0, t1, dst);
+    mm_f<F>(in0, CB_W, t0, t1, dst);
 }
 NOINL void load(uint32_t cb, uint32_t tile, uint32_t dst) {
     reconfig_data_format_srca(cb);
@@ -92,7 +108,7 @@ NOINL void faddc(uint32_t a, uint32_t bits) {
 }
 NOINL void frsqrt(uint32_t a) {
     rsqrt_tile_init();
-    rsqrt_tile(a);
+    rsqrt_tile<RsqrtMode::Fast>(a);
 }
 NOINL void frecip(uint32_t a) {
     recip_tile_init();
@@ -117,6 +133,14 @@ struct WS {
             t = 0;
         }
     }
+    template <uint32_t N>
+    ALWI void done_n() {
+        t += N;
+        if (t == PAGE_TILES) {
+            cb_pop_front(CB_W, PAGE_TILES);
+            t = 0;
+        }
+    }
 };
 WS ws;
 
@@ -127,12 +151,33 @@ NOINL void skip_w(uint32_t n) {
     }
 }
 
+template <MathFidelity F = FID>
 NOINL void mm_stream(uint32_t in0, uint32_t k0, uint32_t k1, uint32_t nj, uint32_t dst0) {
-    mm_init_f(in0, CB_W);
+    if (nj == 4) {
+        mm_init_ct<4, F>(in0, CB_W);
+        for (uint32_t k = k0; k < k1; ++k) {
+            const uint32_t w = ws.next();
+            mm_ct<4, F>(in0, CB_W, k, w, dst0);
+            ws.done_n<4>();
+        }
+        return;
+    }
+    if ((nj & 1u) == 0u) {
+        mm_init_ct<2, F>(in0, CB_W);
+        for (uint32_t k = k0; k < k1; ++k) {
+            for (uint32_t j = 0; j < nj; j += 2) {
+                const uint32_t w = ws.next();
+                mm_ct<2, F>(in0, CB_W, k, w, dst0 + j);
+                ws.done_n<2>();
+            }
+        }
+        return;
+    }
+    mm_init_f<F>(in0, CB_W);
     for (uint32_t k = k0; k < k1; ++k) {
         for (uint32_t j = 0; j < nj; ++j) {
             const uint32_t w = ws.next();
-            mm_w(in0, k, w, dst0 + j);
+            mm_w<F>(in0, k, w, dst0 + j);
             ws.done();
         }
     }
@@ -176,16 +221,19 @@ NOINL void residual_out(bool pop_old) {
     cb_reserve_back(CB_STO, 1);
     cb_reserve_back(CB_OUT, OUT_CAP);
     tile_regs_acquire();
-    mm_init_f(CB_SQ, CB_CONST);
-    mm_f(CB_SQ, CB_CONST, 0, C_ONES, 0);
+    mm_init_f<HIFI4>(CB_SQ, CB_CONST);
+    mm_f<HIFI4>(CB_SQ, CB_CONST, 0, C_ONES, 0);
     reconfig_data_format_srca(CB_X);
     copy_init(CB_X);
     for (uint32_t j = 0; j < nx; ++j) {
         copy_tile(CB_X, j, 1 + j);
     }
     for (uint32_t j = 0; j < nx; ++j) {
-        load(CB_G, j, 7);
-        fmul(1 + j, 7, 1 + j);
+        reconfig_data_format_srca(CB_G);
+        copy_init(CB_G);
+        copy_tile(CB_G, j, 7);
+        mul_binary_tile_init();
+        mul_binary_tile(1 + j, 7, 1 + j);
     }
     tile_regs_commit();
     tile_regs_wait();
@@ -205,10 +253,9 @@ NOINL void rstd_in() {
     cb_wait_front(CB_STAT, C_MAX);
     cb_reserve_back(CB_RS, 1);
     tile_regs_acquire();
-    load(CB_STAT, 0, 0);
-    for (uint32_t i = 1; i < C; ++i) {
-        load(CB_STAT, i, 1);
-        fadd(0, 1, 0);
+    mm_init_f<HIFI4>(CB_STAT, CB_CONST);
+    for (uint32_t c = 0; c < C; ++c) {
+        mm_f<HIFI4>(CB_STAT, CB_CONST, c, C_IDENT, 0);
     }
     fscale(0, me.inv_d);
     faddc(0, me.eps);
@@ -293,8 +340,8 @@ NOINL void qkv_head(uint32_t hh) {
     cb_wait_front(CB_ACC, HD_T);
     cb_reserve_back(CB_OUT, OUT_CAP);
     tile_regs_acquire();
-    mm_init_f(CB_SQ, CB_CONST);
-    mm_f(CB_SQ, CB_CONST, 0, C_ONES, 0);
+    mm_init_f<HIFI4>(CB_SQ, CB_CONST);
+    mm_f<HIFI4>(CB_SQ, CB_CONST, 0, C_ONES, 0);
     fscale(0, me.inv_hd);
     faddc(0, me.eps);
     frsqrt(0);
@@ -400,9 +447,9 @@ NOINL void qkv() {
 
 NOINL void att_item(uint32_t it) {
     const uint32_t r = it % 16, KT = r + 1;
-    cb_wait_front(CB_AKV, F_T);
+    cb_wait_front(CB_AKV, AKV_CAP);
     cb_wait_front(CB_KK, KV_TILES);
-    cb_reserve_back(CB_A32, F_T / 2);
+    cb_reserve_back(CB_A32, A32_CAP);
     cb_reserve_back(CB_S16, S16_CAP);
     for (uint32_t j0 = 0; j0 < KT; j0 += ATT_CHUNK) {
         const uint32_t n = KT - j0 < ATT_CHUNK ? KT - j0 : ATT_CHUNK;
@@ -413,9 +460,9 @@ NOINL void att_item(uint32_t it) {
                 mm_f(CB_AKV, CB_KK, AKV_Q + d, (j0 + jj) * HD_T + d, jj);
             }
         }
-        mm_init_f(CB_CONST, CB_AKV);
+        mm_init_f<HIFI4>(CB_CONST, CB_AKV);
         for (uint32_t jj = 0; jj < n; ++jj) {
-            mm_f(CB_CONST, CB_AKV, C_IDENT, AKV_MSK + j0 + jj, jj);
+            mm_f<HIFI4>(CB_CONST, CB_AKV, C_IDENT, AKV_MSK + j0 + jj, jj);
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -425,7 +472,7 @@ NOINL void att_item(uint32_t it) {
         }
         tile_regs_release();
     }
-    cb_push_back(CB_A32, F_T / 2);
+    cb_push_back(CB_A32, A32_CAP);
     cb_push_back(CB_S16, S16_CAP);
     cb_wait_front(CB_S16, S16_CAP);
     cb_reserve_back(CB_M, 1);
@@ -454,9 +501,9 @@ NOINL void att_item(uint32_t it) {
     tile_regs_release();
     cb_push_back(CB_MF, 1);
     cb_pop_front(CB_M, 1);
-    cb_wait_front(CB_A32, F_T / 2);
+    cb_wait_front(CB_A32, A32_CAP);
     cb_wait_front(CB_MF, 1);
-    cb_reserve_back(CB_AP, F_T / 2);
+    cb_reserve_back(CB_AP, A32_CAP);
     for (uint32_t j0 = 0; j0 < KT; j0 += ATT_CHUNK) {
         const uint32_t n = KT - j0 < ATT_CHUNK ? KT - j0 : ATT_CHUNK;
         tile_regs_acquire();
@@ -470,9 +517,9 @@ NOINL void att_item(uint32_t it) {
         for (uint32_t jj = 0; jj < n; ++jj) {
             sub_binary_tile(jj, 7, jj);
         }
-        exp_tile_init<false>();
+        exp_tile_init<false, 0x3F800000, InputClamping::ClampToNegative, false>();
         for (uint32_t jj = 0; jj < n; ++jj) {
-            exp_tile<false>(jj);
+            exp_tile<false, false, InputClamping::ClampToNegative, 8, false>(jj);
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -481,26 +528,25 @@ NOINL void att_item(uint32_t it) {
         }
         tile_regs_release();
     }
-    cb_push_back(CB_AP, F_T / 2);
-    cb_pop_front(CB_A32, F_T / 2);
+    cb_push_back(CB_AP, A32_CAP);
+    cb_pop_front(CB_A32, A32_CAP);
     cb_pop_front(CB_MF, 1);
-    cb_wait_front(CB_AP, F_T / 2);
+    cb_wait_front(CB_AP, A32_CAP);
     cb_reserve_back(CB_OUT, OUT_CAP);
     tile_regs_acquire();
-    mm_init_f(CB_AP, CB_CONST);
+    mm_init_f<HIFI4>(CB_AP, CB_CONST);
     for (uint32_t j = 0; j < KT; ++j) {
-        mm_f(CB_AP, CB_CONST, AP_P + j, C_ONES, 0);
+        mm_f<HIFI4>(CB_AP, CB_CONST, AP_P + j, C_ONES, 0);
     }
     cb_wait_front(CB_VV, KV_TILES);
-    mm_init_f(CB_AP, CB_VV);
+    mm_init_ct<HD_T>(CB_AP, CB_VV);
     for (uint32_t j = 0; j < KT; ++j) {
-        for (uint32_t d = 0; d < HD_T; ++d) {
-            mm_f(CB_AP, CB_VV, AP_P + j, j * HD_T + d, 1 + d);
-        }
+        mm_ct<HD_T>(CB_AP, CB_VV, AP_P + j, j * HD_T, 1);
     }
     frecip(0);
+    mul_binary_tile_init();
     for (uint32_t d = 0; d < HD_T; ++d) {
-        fmul(1 + d, 0, 1 + d);
+        mul_binary_tile(1 + d, 0, 1 + d);
     }
     tile_regs_commit();
     tile_regs_wait();
@@ -510,8 +556,8 @@ NOINL void att_item(uint32_t it) {
     }
     tile_regs_release();
     cb_push_back(CB_OUT, OUT_CAP);
-    cb_pop_front(CB_AP, F_T / 2);
-    cb_pop_front(CB_AKV, F_T);
+    cb_pop_front(CB_AP, A32_CAP);
+    cb_pop_front(CB_AKV, AKV_CAP);
     cb_pop_front(CB_KK, KV_TILES);
     cb_pop_front(CB_VV, KV_TILES);
 }
@@ -619,15 +665,12 @@ NOINL void gateup() {
         h_acquire();
         if (t < 2) {
             load(CB_RS, 0, 2);
-            mm_init_f(CB_INX, CB_W);
+            mm_init_ct<2, MLP_FID>(CB_INX, CB_W);
         }
         for (uint32_t k = 0; k < D_T; ++k) {
-            uint32_t w = ws.next();
-            mm_w(CB_INX, k, w, 0);
-            ws.done();
-            w = ws.next();
-            mm_w(CB_INX, k, w, 1);
-            ws.done();
+            const uint32_t w = ws.next();
+            mm_ct<2, MLP_FID>(CB_INX, CB_W, k, w, 0);
+            ws.done_n<2>();
         }
         h_commit();
         if (slot == 0) {
@@ -654,9 +697,9 @@ NOINL void gateup() {
 
 NOINL void downproj(uint32_t l, bool last_run, bool full) {
     const uint32_t b = me.y;
-    cb_wait_front(CB_INF, F_T);
+    cb_wait_front(CB_INF, INF_CAP);
     tile_regs_acquire();
-    mm_stream(CB_INF, 0, F_T, me.nx, 0);
+    mm_stream<MLP_FID>(CB_INF, 0, F_T, me.nx, 0);
     if (l < N_DEEP && b < IMG_BANDS) {
         cb_wait_front(CB_DP, D_T);
         mm_init_f(CB_DP, CB_DP);
@@ -668,7 +711,7 @@ NOINL void downproj(uint32_t l, bool last_run, bool full) {
         cb_pop_front(CB_DP, D_T);
     }
     add_residual();
-    cb_pop_front(CB_INF, F_T);
+    cb_pop_front(CB_INF, INF_CAP);
     if (!last_run) {
         residual_out(true);
         return;
