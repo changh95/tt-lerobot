@@ -111,7 +111,7 @@ Beyond MuJoCo LIBERO-Spatial & LIBERO-10 (`345/360 = 95.8%`), our Blackhole mega
 | RL: Blackhole `SAC`, `TD-MPC` & Multi-Policy `GRPO` | Partial | `TTSACTrainer` (`0.99998`), `TDMPCTTML` (`3,685 samp/s`, `28.2 ms` CEM), & 5-policy `tt-lerobot-grpo` Done; gRPC HIL-SERL daemon not wrapped |
 | Console CLIs (10 compute + 13 pure-CPU + 2 extras) | Done / Partial | `eval`, `policy-server`, `rollout`, `record`, `vlm-server`, `score`, `info`, `cluster`, `grpo` Done; `train` covers 8 policies + 2 rewards |
 
-![Blackhole-trained pi0.5 LIBERO Spatial closed-loop rollout via 53 ms megakernel](docs/assets/pi05_libero_spatial_success.png)
+![Blackhole-trained pi0.5 LIBERO Spatial closed-loop rollout via 28.4 ms megakernel](docs/assets/pi05_libero_spatial_success.png)
 
 ---
 
