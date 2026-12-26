@@ -2,6 +2,26 @@
 
 ---
 
+## 2026-12-26 (Part 2) — Multi-Simulator Closed-Loop Expansion (5 Non-LIBERO Simulators, 14 Showcases, 8 HF Repos Updated)
+- **RoboTwin 2.0 (SAPIEN 3 Dual-Arm AgileX on AMD Radeon Vulkan, Chip 3)**:
+  - `smolvla` (`lerobot/smolvla_robotwin`): **13/16 (`81.3%`)**, **`15.37 ms`** (`58.4×` vs CPU), `PCC = 0.999961`.
+  - `g05` (`lerobot/g05_robotwin20`): **12/16 (`75.0%`)**, **`29.61 ms`** (`128.9×` vs CPU), `PCC = 0.999982`.
+  - `lingbot_vla_v2` (`lerobot/lingbot_vla_v2_robotwin`): **12/16 (`75.0%`)**, **`147.18 ms`** (`68.1×` vs CPU), `PCC = 0.999995`.
+- **SimplerEnv Real-to-Sim Bridge WidowX (SAPIEN 2.2 on AMD Radeon Vulkan, Chip 2)**:
+  - `eo1` (`IPEC-COMMUNITY/eo1-qwen25_vl-bridge`): **13/20 (`65.0%`)** across all 4/4 tasks, **`118.90 ms`**, `PCC = 0.999964` (upgraded `eo1-base-p150` to real closed-loop!).
+  - `xvla` (`lerobot/xvla-widowx`): **12/20 (`60.0%`)** (`table_1: 80%`), **`63.62 ms`**, `PCC = 0.999950`.
+  - `vla_jepa` (`lerobot/VLA-JEPA-SimplerEnv`): **11/20 (`55.0%`)** across 4/4 tasks, **`11.38 ms` (`88 Hz`)**, `PCC = 0.999514`.
+- **RoboCasa365 Photorealistic MuJoCo Kitchen (3-cam PandaOmron, Chip 0)**:
+  - `pi05` (`lerobot/pi05_robocasa`): **9/20 (`45.0%`)** across 6 distinct kitchen tasks, **`39.81 ms` (`25.1 Hz`)**, `PCC = 0.998599`.
+  - `smolvla` (`lerobot/smolvla_robocasa`): **6/20 (`30.0%`)** across 5 distinct kitchen tasks, **`15.40 ms` (`64.9 Hz`)**, `PCC = 0.999938`.
+- **Meta-World MT50 & ALOHA Sim (`gym-aloha`, MuJoCo EGL, Chip 1)**:
+  - `pi05` MT50 (`tiantianx/pi05_metaworld`): **15/20 (`75.0%`)**, 9/10 iconic tasks (`basketball`, `soccer`, `hammer`, `door`, `window`, `coffee`, `faucet`, `drawer`, `button`), **`25.28 ms` (`39.6 Hz`)**, `PCC = 0.997965`.
+  - `smolvla` MT50 (`lerobot/smolvla_metaworld`): **12/20 (`60.0%`)**, 7/10 tasks, **`10.58 ms` (`94.6 Hz`)**, `PCC = 0.999758`.
+  - ALOHA Sim ViperX: `pi0` (`8/20 = 40%`, `24.38 ms` `41 Hz`), `smolvla` (`4/30`, `10.57 ms` `94.6 Hz`), `ACT ttml` TransferCube (`13/20 = 65%`, `34.58 ms`) & Insertion (`3/20`, `40.79 ms`).
+- Published all 12 megakernel multi-simulator showcases to 8 HF repos (`eo1`, `lingbot-vla-v2`, `g05`, `xvla`, `vla-jepa`, `pi05`, `smolvla`, `pi0`) under `demo/{robotwin2,simplerenv,robocasa,metaworld,aloha_sim}/`.
+
+---
+
 ## 2026-12-26 — All 7 Remaining HF Benchmark Video Demos + All 5 Existing OCI Container Rebuilds Live-Verified & Published
 
 ### 7 Live Blackhole Video Demos Added to Hugging Face (All H.264 `yuv420p` `.mp4` + 2×2 Posters + `manifest.json`)

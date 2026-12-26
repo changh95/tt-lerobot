@@ -63,6 +63,24 @@ Reusable in-kernel L1-to-L1 Blackhole Fabric AllReduce library (`tt_lerobot/mega
 | [`lingbot-va-base-p300x2`](https://huggingface.co/changh95/lingbot-va-base-p300x2) (5B + 3D VAE) | `404.5 ms` (`340` kv14) | `273.6 ms` (`235` kv14) | **`238.27 ms`** dev / `249.5 ms` E2E (`204.0` kv14, **`15.6 ms/act`**) | `6.7 → 3.55 → 2.23 GiB` | **19/20 (`95.0%`)** LIBERO-10 |
 | [`longwam-base-p300x2`](https://huggingface.co/changh95/longwam-base-p300x2) (5B + 3D VAE) | `279.1 ms` (`166` v0) | `213.3 ms` (`133` v0) | **`202.30 ms`** dev / `211.0 ms` E2E (`128.1` v0, **`1.37×`**) | `7.14 → 3.88 → 2.35 GiB` | **19/20 (`95.0%`)** Spatial |
 
+### 1c. Multi-Simulator Closed-Loop Benchmarks (Beyond LIBERO-Spatial: 5 Simulators, 14 Showcases)
+
+Beyond MuJoCo LIBERO-Spatial & LIBERO-10 (`345/360 = 95.8%`), our Blackhole megakernels & `ttml` policies are verified closed-loop across **5 additional diverse simulator suites** on QuietBox 2 (MuJoCo EGL + SAPIEN 2.2/3.0 on AMD Radeon Vulkan, zero CUDA GPU):
+
+| Simulator | Model / HF Repo | Checkpoint | Parity PCC (vs FP32) | Closed-Loop Success | Blackhole Device Latency |
+| :--- | :--- | :--- | :---: | :---: | :---: |
+| **RoboTwin 2.0** *(SAPIEN 3 dual-arm)* | [`smolvla-base-p150`](https://huggingface.co/changh95/smolvla-base-p150) | `lerobot/smolvla_robotwin` | `0.999961` | **13/16 (`81.3%`)** (8 tasks) | **`15.37 ms`** (`58.4×` CPU) |
+| **RoboTwin 2.0** *(SAPIEN 3 dual-arm)* | [`g05-base-p150`](https://huggingface.co/changh95/g05-base-p150) | `lerobot/g05_robotwin20` | `0.999982` | **12/16 (`75.0%`)** (8 tasks) | **`29.61 ms`** (`128.9×` CPU) |
+| **RoboTwin 2.0** *(SAPIEN 3 dual-arm)* | [`lingbot-vla-v2-base-p150`](https://huggingface.co/changh95/lingbot-vla-v2-base-p150) | `lerobot/lingbot_vla_v2_robotwin` | `0.999995` | **12/16 (`75.0%`)** (8 tasks) | **`147.18 ms`** (`68.1×` CPU) |
+| **SimplerEnv** *(SAPIEN 2.2 WidowX)* | [`eo1-base-p150`](https://huggingface.co/changh95/eo1-base-p150) | `IPEC-COMMUNITY/eo1-qwen25_vl-bridge` | `0.999964` | **13/20 (`65.0%`)** (4/4 tasks) | **`118.90 ms`** |
+| **SimplerEnv** *(SAPIEN 2.2 WidowX)* | [`xvla-base-p150`](https://huggingface.co/changh95/xvla-base-p150) | `lerobot/xvla-widowx` | `0.999950` | **12/20 (`60.0%`)** (`table_1: 80%`) | **`63.62 ms`** |
+| **SimplerEnv** *(SAPIEN 2.2 WidowX)* | [`vla-jepa-base-p150`](https://huggingface.co/changh95/vla-jepa-base-p150) | `lerobot/VLA-JEPA-SimplerEnv` | `0.999514` | **11/20 (`55.0%`)** (4/4 tasks) | **`11.38 ms` (`88 Hz`)** |
+| **RoboCasa365** *(MuJoCo kitchen)* | [`pi05-base-p150`](https://huggingface.co/changh95/pi05-base-p150) | `lerobot/pi05_robocasa` | `0.998599` | **9/20 (`45.0%`)** (6 tasks) | **`39.81 ms` (`25.1 Hz`)** |
+| **RoboCasa365** *(MuJoCo kitchen)* | [`smolvla-base-p150`](https://huggingface.co/changh95/smolvla-base-p150) | `lerobot/smolvla_robocasa` | `0.999938` | **6/20 (`30.0%`)** (5 tasks) | **`15.40 ms` (`64.9 Hz`)** |
+| **Meta-World MT50** *(MuJoCo)* | [`pi05-base-p150`](https://huggingface.co/changh95/pi05-base-p150) | `tiantianx/pi05_metaworld` | `0.997965` | **15/20 (`75.0%`)** (9/10 tasks) | **`25.28 ms` (`39.6 Hz`)** |
+| **Meta-World MT50** *(MuJoCo)* | [`smolvla-base-p150`](https://huggingface.co/changh95/smolvla-base-p150) | `lerobot/smolvla_metaworld` | `0.999758` | **12/20 (`60.0%`)** (7/10 tasks) | **`10.58 ms` (`94.6 Hz`)** |
+| **ALOHA Sim** *(MuJoCo ViperX)* | [`pi0-base-p150`](https://huggingface.co/changh95/pi0-base-p150) / `smolvla` / `ACT (ttml)` | `pi0_aloha` / `smolvla_aloha` / `act_aloha` | `0.9971–0.9999` | **8/20** (`pi0`) · **13/20** (`ACT`) · **4/30** (`smolvla`) | **`10.57–34.58 ms`** |
+
 ---
 
 ### 2. All 31 Policies Registered in LeRobot v0.7.1
