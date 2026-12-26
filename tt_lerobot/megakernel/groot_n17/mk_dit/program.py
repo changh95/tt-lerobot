@@ -12,11 +12,13 @@ import torch
 
 from tt_lerobot.megakernel.common import kernel_source_digest, upload_bank_striped_arena
 
-from ..config import ACTION_DIM_PAD, DEFAULT_NUM_STEPS, DIT_BLOCK_EPS, DIT_M_PAD, DIT_OUT_EPS
+from ..config import ACTION_DIM_PAD, DEFAULT_NUM_STEPS, DIT_BLOCK_EPS, DIT_M_PAD, DIT_OUT_EPS, GR00TN17LayoutSpec, LAYOUT_DROID
 from . import arena as A
 from . import geometry as G
 
+KDIR_LIBERO = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kernels_libero")
 KERNELS = {r: os.path.join(G.KDIR, f"gd_{r}.cpp") for r in ("ncrisc", "brisc", "trisc")}
+KERNELS_LIBERO = {r: os.path.join(KDIR_LIBERO, f"gd_{r}.cpp") for r in ("ncrisc", "brisc", "trisc")}
 TILE = 32
 
 
@@ -30,6 +32,7 @@ class DiTMK:
         device,
         host_weights: A.DiTWeightsHost,
         *,
+        layout_spec: GR00TN17LayoutSpec = LAYOUT_DROID,
         num_steps: int = DEFAULT_NUM_STEPS,
         fidelity: str = "HiFi2",
         mlp_fidelity: str = "LoFi",
@@ -40,6 +43,10 @@ class DiTMK:
 
         t0 = time.perf_counter()
         self.device = device
+        self.layout_spec = layout_spec
+        self.is_libero = layout_spec.layout == "libero_sim"
+        self._kdir = KDIR_LIBERO if self.is_libero else G.KDIR
+        self._kernels = KERNELS_LIBERO if self.is_libero else KERNELS
         self.host_weights = host_weights
         g = device.compute_with_storage_grid_size()
         self.grid = (int(g.x), int(g.y))
@@ -231,14 +238,14 @@ class DiTMK:
         )
         cc.unpack_to_dest_mode = modes
         kver = kernel_source_digest(
-            [os.path.join(G.KDIR, "gd_defs.hpp"), os.path.join(G.KDIR, "gd_dm.hpp"), *KERNELS.values()]
+            [os.path.join(self._kdir, "gd_defs.hpp"), os.path.join(self._kdir, "gd_dm.hpp"), *self._kernels.values()]
         )
         defines = [("GD_N_RT_ARGS", str(G.N_RT_ARGS)), ("GD_KVER", f"0x{kver[:8]}")] + self.defines
         fp = ttnn.KernelDescriptor.SourceType.FILE_PATH
         dm = ttnn.DataMovementConfigDescriptor
         kernels = [
             ttnn.KernelDescriptor(
-                kernel_source=KERNELS["ncrisc"],
+                kernel_source=self._kernels["ncrisc"],
                 source_type=fp,
                 core_ranges=cores,
                 compile_time_args=ct,
@@ -248,7 +255,7 @@ class DiTMK:
                 config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
             ),
             ttnn.KernelDescriptor(
-                kernel_source=KERNELS["brisc"],
+                kernel_source=self._kernels["brisc"],
                 source_type=fp,
                 core_ranges=cores,
                 compile_time_args=ct,
@@ -258,7 +265,7 @@ class DiTMK:
                 config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
             ),
             ttnn.KernelDescriptor(
-                kernel_source=KERNELS["trisc"],
+                kernel_source=self._kernels["trisc"],
                 source_type=fp,
                 core_ranges=cores,
                 compile_time_args=ct,

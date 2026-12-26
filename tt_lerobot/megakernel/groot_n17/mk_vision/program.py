@@ -16,6 +16,7 @@ from . import arena as A
 from . import geometry as G
 
 KERNELS = {r: os.path.join(G.KDIR, f"gv_{r}.cpp") for r in ("ncrisc", "brisc", "trisc")}
+KERNELS_LIBERO = {r: os.path.join(G.KDIR_LIBERO, f"gv_{r}.cpp") for r in ("ncrisc", "brisc", "trisc")}
 SLOTS_DEFAULT = 23
 
 
@@ -29,6 +30,7 @@ class VisionMK:
         device,
         w: Dict,
         *,
+        layout: str = "droid",
         slots: int = SLOTS_DEFAULT,
         eps: float = 1e-6,
         fidelity: str = "HiFi2",
@@ -40,12 +42,20 @@ class VisionMK:
 
         t0 = time.perf_counter()
         self.device = device
+        self.layout = str(layout)
+        self.is_libero = self.layout in ("libero_sim", "libero")
+        self._D = G.D_LIB if self.is_libero else G.D
+        self._kdir = G.KDIR_LIBERO if self.is_libero else G.KDIR
+        self._kernels = KERNELS_LIBERO if self.is_libero else KERNELS
+        d = self._D
+
         g = device.compute_with_storage_grid_size()
         self.grid = (int(g.x), int(g.y))
-        self.geo = G.build(*self.grid)
+        self.geo = G.build_libero(*self.grid) if self.is_libero else G.build(*self.grid)
         self.slots = int(slots)
-        if G.cb_bytes(self.slots) > 1380 * 1024:
-            raise ValueError(f"GR00T_VISION CBs {G.cb_bytes(self.slots)} B > 1380 KB (slots={self.slots})")
+        cb_sz = G.cb_bytes_libero(self.slots) if self.is_libero else G.cb_bytes(self.slots)
+        if cb_sz > 1380 * 1024:
+            raise ValueError(f"GR00T_VISION CBs {cb_sz} B > 1380 KB (slots={self.slots})")
         self.fidelity = str(fidelity)
         self.mlp_fidelity = str(mlp_fidelity)
         fid_map = {"LoFi": 0, "HiFi2": 2, "HiFi3": 3, "HiFi4": 4}
@@ -69,34 +79,34 @@ class VisionMK:
             ta = time.perf_counter()
             t = fn(*args)
             tb = time.perf_counter()
-            d = upload_bank_striped_arena(device, t, dtype=ttnn.bfloat8_b)
+            d_t = upload_bank_striped_arena(device, t, dtype=ttnn.bfloat8_b)
             tp[0] += tb - ta
             tp[1] += time.perf_counter() - tb
-            return d
+            return d_t
 
         self.patch = packed(lambda: A.arena([A.patch_stream(w, c) for c in geo.cols]))
         self.blocks = [packed(A.block_arena, b, geo) for b in w["blocks"]]
         self.mergers = [packed(A.mrg_arena, m, geo) for m in w["mergers"]]
 
         tile = lambda t, dt: ttnn.from_torch(t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=device, memory_config=dram)
-        self.consts = tile(A.untilize(A.const_tiles()).reshape(1, 1, -1, 32).float(), ttnn.bfloat16)
+        self.consts = tile(A.untilize(A.const_tiles(defs=d)).reshape(1, 1, -1, 32).float(), ttnn.bfloat16)
         self.ln_tbl = tile(A.block_ln_table(w["block_lns"], geo).reshape(1, 1, -1, 32), ttnn.bfloat16)
-        self.posb = tile(w["posb"].reshape(1, 1, G.MT * 32, 1024).float(), ttnn.float32)
-        self.rope = tile(w["rope"].reshape(1, 1, G.IMG_T * 32, 128).to(torch.bfloat16), ttnn.bfloat16)
+        self.posb = tile(w["posb"].reshape(1, 1, d["MT"] * 32, 1024).float(), ttnn.float32)
+        self.rope = tile(w["rope"].reshape(1, 1, d["IMG_T"] * 32, 128).to(torch.bfloat16), ttnn.bfloat16)
         self.stage = ttnn.from_torch(
-            torch.zeros(1, 1, 2 * G.NHU * (G.MT + 1), G.HD_T * G.T8 // 2, dtype=torch.bfloat16),
+            torch.zeros(1, 1, 2 * d["NHU"] * (d["MT"] + 1), d["HD_T"] * G.T8 // 2, dtype=torch.bfloat16),
             dtype=ttnn.bfloat16,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=device,
             memory_config=dram,
         )
-        self.mstage = tile(torch.zeros(1, 1, G.MM_T * 32, 4096), ttnn.bfloat16)
-        self.mfstage = tile(torch.zeros(1, 1, G.MM_T * 32, 4096), ttnn.bfloat8_b)
-        self.xdump = tile(torch.zeros(1, 1, G.MT * 32, 1024), ttnn.float32)
+        self.mstage = tile(torch.zeros(1, 1, d["MM_T"] * 32, 4096), ttnn.bfloat16)
+        self.mfstage = tile(torch.zeros(1, 1, d["MM_T"] * 32, 4096), ttnn.bfloat8_b)
+        self.xdump = tile(torch.zeros(1, 1, d["MT"] * 32, 1024), ttnn.float32)
 
         self.arena_bytes = (
-            geo.pages_total("patch") + G.N_BLOCKS * geo.pages_total("block") + G.N_MRG * geo.pages_total("mrg")
-        ) * G.PAGE_TILES * G.T8
+            geo.pages_total("patch") + d["N_BLOCKS"] * geo.pages_total("block") + d["N_MRG"] * geo.pages_total("mrg")
+        ) * d["PAGE_TILES"] * G.T8
         if timings is not None:
             timings["mk_vision_pack_s"] = tp[0]
             timings["mk_vision_upload_s"] = tp[1]
@@ -123,35 +133,39 @@ class VisionMK:
 
     def common_args(self, pix, img, deep, n_blocks: int, dump: bool) -> List[int]:
         g = self.geo
-        c = [0] * G.N_COMMON_ARGS
-        c[G.C_ALL_X0 : G.C_ALL_Y1 + 1] = G.rect_of(g, self.noc)
-        c[G.C_N_ALL] = g.n
-        c[G.C_HUB_X], c[G.C_HUB_Y] = self.noc(g.core(g.hub_idx))
-        c[G.C_NL] = int(n_blocks)
-        c[G.C_DUMP] = int(bool(dump))
-        c[G.C_EPS] = f32_bits(self.eps)
-        c[G.C_STAGE] = self.stage.buffer_address()
-        c[G.C_PIX] = pix.buffer_address()
-        c[G.C_POSB] = self.posb.buffer_address()
-        c[G.C_ROPE] = self.rope.buffer_address()
-        c[G.C_CONST] = self.consts.buffer_address()
-        c[G.C_MSTAGE] = self.mstage.buffer_address()
-        c[G.C_MFSTAGE] = self.mfstage.buffer_address()
-        c[G.C_IMG] = img.buffer_address()
+        d = self._D
+        c = [0] * d["N_COMMON_ARGS"]
+        c[d["C_ALL_X0"] : d["C_ALL_Y1"] + 1] = G.rect_of(g, self.noc)
+        c[d["C_N_ALL"]] = g.n
+        c[d["C_HUB_X"]], c[d["C_HUB_Y"]] = self.noc(g.core(g.hub_idx))
+        c[d["C_NL"]] = int(n_blocks)
+        c[d["C_DUMP"]] = int(bool(dump))
+        c[d["C_EPS"]] = f32_bits(self.eps)
+        c[d["C_STAGE"]] = self.stage.buffer_address()
+        c[d["C_PIX"]] = pix.buffer_address()
+        c[d["C_POSB"]] = self.posb.buffer_address()
+        c[d["C_ROPE"]] = self.rope.buffer_address()
+        c[d["C_CONST"]] = self.consts.buffer_address()
+        c[d["C_MSTAGE"]] = self.mstage.buffer_address()
+        c[d["C_MFSTAGE"]] = self.mfstage.buffer_address()
+        c[d["C_IMG"]] = img.buffer_address()
         for i in range(3):
-            c[G.C_DEEP0 + i] = deep[i].buffer_address()
-        c[G.C_XDUMP] = self.xdump.buffer_address()
-        c[G.C_PARENA] = self.patch.buffer_address()
+            c[d["C_DEEP0"] + i] = deep[i].buffer_address()
+        c[d["C_XDUMP"]] = self.xdump.buffer_address()
+        c[d["C_PARENA"]] = self.patch.buffer_address()
         for i, a in enumerate(self.blocks):
-            c[G.C_BARENA0 + i] = a.buffer_address()
+            c[d["C_BARENA0"] + i] = a.buffer_address()
         for i, a in enumerate(self.mergers):
-            c[G.C_MARENA0 + i] = a.buffer_address()
-        c[G.C_LN] = self.ln_tbl.buffer_address()
+            c[d["C_MARENA0"] + i] = a.buffer_address()
+        c[d["C_LN"]] = self.ln_tbl.buffer_address()
+        if "C_NBAND" in d:
+            c[d["C_NBAND"]] = g.gx * d["NB"]
         return c
 
     def program(self, pix, img, deep, n_blocks: int = G.N_BLOCKS, dump: bool = False):
         import ttnn
 
+        d = self._D
         common = self.common_args(pix, img, deep, n_blocks, dump)
         key = tuple(common)
         if key in self._desc:
@@ -162,7 +176,8 @@ class VisionMK:
         fmt = {"bfp8": ttnn.bfloat8_b, "bf16": ttnn.bfloat16, "fp32": ttnn.float32, "raw": ttnn.bfloat16}
         cbs = []
         modes = [ttnn.UnpackToDestMode.Default] * 64
-        for cb in G.cb_table(self.slots):
+        tbl = G.cb_table_libero(self.slots) if self.is_libero else G.cb_table(self.slots)
+        for cb in tbl:
             fds = []
             for cb_id, f, page, unpack32 in cb.cb_ids:
                 fds.append(
@@ -175,9 +190,9 @@ class VisionMK:
             cbs.append(ttnn.CBDescriptor(total_size=cb.total_bytes, core_ranges=cores, format_descriptors=fds))
 
         ct = [gx, self.slots]
-        assert len(ct) == G.CT_ACC0
+        assert len(ct) == d["CT_ACC0"]
         ct += list(ttnn.TensorAccessorArgs(self.stage).get_compile_time_args())
-        args = G.core_args(g, self.noc)
+        args = G.core_args_libero(g, self.noc) if self.is_libero else G.core_args(g, self.noc)
         rt = ttnn.RuntimeArgs()
         for x in range(gx):
             for y in range(gy):
@@ -190,14 +205,14 @@ class VisionMK:
         )
         cc.unpack_to_dest_mode = modes
         kver = kernel_source_digest(
-            [os.path.join(G.KDIR, "gv_defs.hpp"), os.path.join(G.KDIR, "gv_dm.hpp"), *KERNELS.values()]
+            [os.path.join(self._kdir, "gv_defs.hpp"), os.path.join(self._kdir, "gv_dm.hpp"), *self._kernels.values()]
         )
-        defines = [("GV_N_RT_ARGS", str(G.N_RT_ARGS)), ("GV_KVER", f"0x{kver[:8]}")] + self.defines
+        defines = [("GV_N_RT_ARGS", str(d["N_RT_ARGS"])), ("GV_KVER", f"0x{kver[:8]}")] + self.defines
         fp = ttnn.KernelDescriptor.SourceType.FILE_PATH
         dm = ttnn.DataMovementConfigDescriptor
         kernels = [
             ttnn.KernelDescriptor(
-                kernel_source=KERNELS["ncrisc"],
+                kernel_source=self._kernels["ncrisc"],
                 source_type=fp,
                 core_ranges=cores,
                 compile_time_args=ct,
@@ -207,7 +222,7 @@ class VisionMK:
                 config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
             ),
             ttnn.KernelDescriptor(
-                kernel_source=KERNELS["brisc"],
+                kernel_source=self._kernels["brisc"],
                 source_type=fp,
                 core_ranges=cores,
                 compile_time_args=ct,
@@ -217,7 +232,7 @@ class VisionMK:
                 config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
             ),
             ttnn.KernelDescriptor(
-                kernel_source=KERNELS["trisc"],
+                kernel_source=self._kernels["trisc"],
                 source_type=fp,
                 core_ranges=cores,
                 compile_time_args=ct,

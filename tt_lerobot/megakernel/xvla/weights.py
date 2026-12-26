@@ -213,7 +213,10 @@ def resolve_snapshot(repo_or_dir: str) -> str:
         return str(p)
     from huggingface_hub import snapshot_download
 
-    return snapshot_download(repo_or_dir)
+    try:
+        return snapshot_download(repo_or_dir, local_files_only=True)
+    except Exception:
+        return snapshot_download(repo_or_dir)
 
 
 def load_xvla_weights(repo_or_dir: str = "lerobot/xvla-libero") -> XVLAFoldedWeights:

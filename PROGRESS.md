@@ -2,6 +2,26 @@
 
 ---
 
+## 2026-12-26 — All 7 Remaining HF Benchmark Video Demos + All 5 Existing OCI Container Rebuilds Live-Verified & Published
+
+### 7 Live Blackhole Video Demos Added to Hugging Face (All H.264 `yuv420p` `.mp4` + 2×2 Posters + `manifest.json`)
+1. **`GR00T-N1.7-3B`** (`changh95/GR00T-N1.7-3B-p150`, `nvidia/gr00t17-lerobot-libero_spatial-640`): Added `libero_sim` layout (`kernels_libero/`) and verified **19/20 (`95.0%`) Closed-Loop LIBERO-Spatial** at **`23.97 ms`** device / **`25.17 ms` E2E (`39.7 Hz`)** (`PCC(all132) = 0.999976`, DROID `27.01 ms` / `PCC = 0.999641` preserved).
+2. **`LingBot-VLA v2`** (`changh95/lingbot-vla-v2-base-p150`, `openroboto-ai/lingbot-vla-v2-6b-libero`): Added sharded LIBERO loader and verified **20/20 (`100.0%`) Closed-Loop LIBERO-Spatial** at **`141.48 ms`** device / **`142.57 ms` E2E (`58.7×` vs CPU FP32)** (`PCC(7D) = 0.999948`, `PCC(55D) = 0.999963`).
+3. **`FineART-VLA`** (`changh95/fineart-vla-base-p150`, `lerobot/FineART`, `arXiv:2609.36416`): Live Blackhole Sys2 + Sys1 across 4 real ALOHA 3-cam episodes (`384` Sys1 + `24` Sys2 calls) — Sys2 **`6.10 ms/tok @ 437.3 GB/s` (`113×`)** with **`24/24` exact text / `255/255 (100%)` exact tokens** vs FP32; Sys1 **`44.82 ms` (`196.6×`)**, `PCC_14 = 0.999654`, GT `MAE = 0.0523 rad`.
+4. **`EO-1`** (`changh95/eo1-base-p150`, `IPEC-COMMUNITY/bridge_orig_lerobot`): Live Blackhole across 4 real BridgeDataV2 WidowX tasks (`148/148` frames) — **`118.61 ms` (`68.8×` vs CPU FP32)**, `PCC_unnorm = 0.999988` (`0.323 mm` diff vs FP32), zero-shot GT XYZ `MAE = 8.18 mm`.
+5. **`NAT-VLA`** (`changh95/nat-vla-base-p150`, `HuggingFaceVLA/libero`): Live Blackhole across 4 real LIBERO-Spatial trajectories (`470` frames) — **`28.21 ms` (`28.9×` vs CPU)**, median `PCC = 0.999993`, `1,849/2,212` exact 14-token NAT discrete matches.
+6. **`Wall-OSS-0.5`** (`changh95/wall-oss-0.5-base-p150`, `x-square-robot/X2Real-Dataset`): Live Blackhole across 4 real dual-arm X2Real tasks (`730` frames) — **`55.01 ms` (`63.7×` vs CPU FP32)**, mean `PCC = 0.999362`.
+7. **`RDT2-FM`** (`changh95/rdt2-base-p150`, `robotics-diffusion-transformer/BimanualUR5eExample`, `arXiv:2602.03310`): Live Blackhole across 4 real UR5e stereo bimanual episodes (`600` frames) — **`30.19 ms` (`b416`, `2.37×`) / `30.75 ms` (`b512`, `2.61×`)**, mean `PCC = 0.999989`, live `b512` **30/30 hang-free**.
+
+### All 5 Existing `tt-model-manager` OCI Containers Rebuilt, Live-Silicon Smoke-Tested & Published (`image/` Replaced)
+1. **`changh95/pi05-base-p150`** (`tt-model/pi05-base-p150:e2879c072a3e`, `2.9 GB`): Preserves `tt-metal-eth16` dual `eth`/`tensix` profiles, ships `pi05-megakernel-opt-v2` (`f92adcc094d034c6`), **32/32** `verify:` PASS, live Chip 0 container smoke **`31.45 ms`** inference (`det = 0.0`).
+2. **`changh95/GR00T-N1.7-3B-p150`** (`tt-model/gr00t-n1.7-3b-p150:24d61617e780`, `929 MB`): Ships 4-stage `groot_n17` (`ade40533df8aedb1`), **8/8** `verify:` PASS, live Chip 0 container smoke **`27.39 ms`** device / `33.25 ms` server (`PCC = 0.999580`).
+3. **`changh95/rdt2-base-p150`** (`tt-model/rdt2-base-p150:ba6372e6a82f`, `929 MB`): Ships 3-stage `rdt2` (`bfcaea64e9168fe9`), **15/15** RISC-V offline verified, live Chip 3 container smoke `b416` **`32.40 ms`** / `b512` **`32.85 ms`**.
+4. **`changh95/vla-jepa-base-p150`** (`tt-model/vla-jepa-base-p150:845ad55cdf1d`, `976 MB`): Ships `11×10` 8-bank `bfp8` `vla_jepa` (`473984a637acb8ae`), live Chip 1 container smoke `N=4` **`13.82 ms`** / `N=1` **`11.74 ms`**.
+5. **`changh95/xvla-base-p150`** (`tt-model/xvla-base-p150:aeefd575a2cb`, `975 MB`): Ships `11×10` `xvla` (`aefe824828e8982c`) + clean header-only `XIPify()` HI20/LO12 SFPU relocation fix for `tt-metal 668c290`, live Chip 1 container smoke `N=10` **`75.93 ms`** / `N=1` **`34.24 ms`**.
+
+---
+
 ## 2026-12-25 — Full Policy Coverage & Multi-Chip Fabric TP Sprint (Tracks 1, 2 [TP=2 & TP=4], 3, & 5: 28/31 LeRobot Policies + 22 In-Tree Persistent Megakernels)
 
 ### Track 1A — `pi05` Megakernel Backport (`changh95/tt-pi-0.5`, digest `f92adcc094d034c6`)

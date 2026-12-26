@@ -6,6 +6,7 @@ the file mmap into anonymous RAM so ``ttnn.from_torch`` never pins a >32 MiB ``M
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import json
 import os
 from dataclasses import dataclass
@@ -211,7 +212,7 @@ class LingBotVLAv2FoldedWeights:
 
 def resolve_snapshot(repo_or_dir: str) -> str:
     p = Path(repo_or_dir)
-    if p.is_dir() and (p / "model.safetensors").exists():
+    if p.is_dir() and ((p / "model.safetensors").exists() or (p / "model.safetensors.index.json").exists()):
         return str(p)
     from huggingface_hub import snapshot_download
 
@@ -219,6 +220,46 @@ def resolve_snapshot(repo_or_dir: str) -> str:
         return snapshot_download(repo_or_dir, local_files_only=True)
     except Exception:
         return snapshot_download(repo_or_dir)
+
+
+class _SafeTensorReader:
+    """Unified context-managed reader over either single ``model.safetensors`` or sharded ``model.safetensors.index.json``."""
+
+    def __init__(self, snap: Path) -> None:
+        self._snap = snap
+        self._stack = ExitStack()
+        self._single = None
+        self._weight_map: Dict[str, str] = {}
+        self._shards: Dict[str, Any] = {}
+
+    def __enter__(self) -> "_SafeTensorReader":
+        single_p = self._snap / "model.safetensors"
+        index_p = self._snap / "model.safetensors.index.json"
+        if single_p.exists():
+            self._single = self._stack.enter_context(safe_open(str(single_p), framework="pt"))
+        elif index_p.exists():
+            idx = json.loads(index_p.read_text())
+            self._weight_map = dict(idx["weight_map"])
+            for shard_name in sorted(set(self._weight_map.values())):
+                self._shards[shard_name] = self._stack.enter_context(
+                    safe_open(str(self._snap / shard_name), framework="pt")
+                )
+        else:
+            raise FileNotFoundError(f"Neither model.safetensors nor model.safetensors.index.json found in {self._snap}")
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._stack.close()
+
+    def keys(self) -> List[str]:
+        if self._single is not None:
+            return list(self._single.keys())
+        return list(self._weight_map.keys())
+
+    def get_tensor(self, key: str) -> torch.Tensor:
+        if self._single is not None:
+            return self._single.get_tensor(key)
+        return self._shards[self._weight_map[key]].get_tensor(key)
 
 
 def _load_norm_stats(snap: Path) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
@@ -238,6 +279,105 @@ def _load_norm_stats(snap: Path) -> Tuple[Dict[str, torch.Tensor], Dict[str, tor
                 elif k.startswith("action."):
                     action_stats[k[len("action.") :]] = sf.get_tensor(k).float().clone()
     return state_stats, action_stats
+
+
+def _maybe_augment_upstream_yaml_config(
+    snap: Path,
+    cfg: Dict[str, Any],
+    state_stats: Dict[str, torch.Tensor],
+    action_stats: Dict[str, torch.Tensor],
+) -> Tuple[Dict[str, Any], Dict[str, torch.Tensor], Dict[str, torch.Tensor], int, int, int]:
+    """Support upstream sharded checkpoints (e.g. ``openroboto-ai/lingbot-vla-v2-6b-libero``) with YAML + JSON stats.
+
+    Preserves 100% of existing LeRobot checkpoints (e.g. ``lerobot/lingbot_vla_v2_robotwin``) unchanged.
+    """
+    in_feats = cfg.get("input_features") or {}
+    out_feats = cfg.get("output_features") or {}
+    if in_feats and ("state_slots" in cfg or "canonical_joints" in cfg):
+        num_cams = sum(1 for v in in_feats.values() if v.get("type") == "VISUAL") or C.DEFAULT_NUM_CAMERAS
+        st_dim = int(in_feats.get("observation.state", {}).get("shape", [C.DEFAULT_RAW_DIM])[0])
+        act_dim = int(out_feats.get("action", {}).get("shape", [C.DEFAULT_RAW_DIM])[0])
+        return cfg, state_stats, action_stats, num_cams, st_dim, act_dim
+
+    train_dir = snap / "training"
+    robot_yaml = train_dir / "libero.yaml"
+    full_yaml = train_dir / "libero_full.yaml"
+    norm_json = train_dir / "norm_stats.json"
+    if not robot_yaml.exists():
+        return cfg, state_stats, action_stats, C.DEFAULT_NUM_CAMERAS, C.DEFAULT_RAW_DIM, C.DEFAULT_RAW_DIM
+
+    import yaml
+
+    cfg = dict(cfg)
+    ry = yaml.safe_load(robot_yaml.read_text()) or {}
+    fy = yaml.safe_load(full_yaml.read_text()) if full_yaml.exists() else {}
+
+    # Ordered canonical joints from training YAML (e.g. [{"end.position": 14}, {"effector.position": 2}])
+    joints_list = (fy.get("data") or {}).get("joints") or []
+    if joints_list:
+        canon_joints: Dict[str, int] = {}
+        for item in joints_list:
+            if isinstance(item, dict):
+                for jname, jdim in item.items():
+                    canon_joints[str(jname)] = int(jdim)
+        if canon_joints:
+            cfg["canonical_joints"] = canon_joints
+
+    def _parse_yaml_slots(entries: List[Dict[str, Any]]) -> Tuple[Dict[str, Any], int]:
+        slots: Dict[str, Any] = {}
+        max_end = 0
+        for item in entries or []:
+            for name, spec in item.items():
+                origin_keys = spec.get("origin_keys") or []
+                slots[str(name)] = {"origin_keys": origin_keys}
+                for origin in origin_keys:
+                    for sp in origin.values():
+                        max_end = max(max_end, int(sp["end"]))
+        return slots, max_end
+
+    state_slots, st_dim = _parse_yaml_slots(ry.get("states") or [])
+    action_slots, act_dim = _parse_yaml_slots(ry.get("actions") or [])
+    if state_slots:
+        cfg["state_slots"] = state_slots
+    if action_slots:
+        cfg["action_slots"] = action_slots
+
+    cams = ry.get("images") or (fy.get("data") or {}).get("cameras") or []
+    num_cams = len(cams) or 2
+
+    # Map upstream norm_type (e.g. bounds_99_woclip -> QUANTILES) and assemble flat raw stats from norm_stats.json
+    cfg.setdefault("normalization_mapping", {"VISUAL": "IDENTITY", "STATE": "QUANTILES", "ACTION": "QUANTILES"})
+    if norm_json.exists() and not state_stats and not action_stats:
+        ns = (json.loads(norm_json.read_text())).get("norm_stats") or {}
+
+        def _assemble_flat(slots: Dict[str, Any], total_dim: int) -> Dict[str, torch.Tensor]:
+            flat: Dict[str, torch.Tensor] = {}
+            for stat_k in ("q01", "q99", "mean", "std", "min", "max"):
+                buf = torch.zeros(total_dim, dtype=torch.float32)
+                found_any = False
+                for slot_name, spec in slots.items():
+                    jstats = ns.get(slot_name) or {}
+                    if stat_k not in jstats:
+                        continue
+                    vals = torch.tensor(jstats[stat_k], dtype=torch.float32).reshape(-1)
+                    off = 0
+                    for origin in spec.get("origin_keys") or []:
+                        for sp in origin.values():
+                            s0, s1 = int(sp["start"]), int(sp["end"])
+                            w = s1 - s0
+                            buf[s0:s1] = vals[off : off + w]
+                            off += w
+                            found_any = True
+                if found_any:
+                    flat[stat_k] = buf
+            return flat
+
+        if state_slots and st_dim > 0:
+            state_stats = _assemble_flat(state_slots, st_dim)
+        if action_slots and act_dim > 0:
+            action_stats = _assemble_flat(action_slots, act_dim)
+
+    return cfg, state_stats, action_stats, int(num_cams), int(st_dim or C.DEFAULT_RAW_DIM), int(act_dim or C.DEFAULT_RAW_DIM)
 
 
 def _compute_align_query_tokens(
@@ -294,21 +434,25 @@ def load_lingbot_vla_v2_weights(
     snap = Path(resolve_snapshot(repo_or_dir))
     cfg = json.loads((snap / "config.json").read_text())
 
-    tok_json = snap / "tokenizer" / "tokenizer.json"
+    tok_json = snap / "tokenizer.json"
+    if not tok_json.exists():
+        tok_json = snap / "tokenizer" / "tokenizer.json"
     if not tok_json.exists():
         tok_json = snap / "chat_template_tokenizer" / "tokenizer.json"
     if not tok_json.exists():
         from huggingface_hub import hf_hub_download
 
-        tok_json = Path(hf_hub_download(str(cfg.get("tokenizer_path", "Qwen/Qwen3-VL-4B-Instruct")), "tokenizer.json"))
+        tok_repo = str(cfg.get("tokenizer_path", "Qwen/Qwen3-VL-4B-Instruct"))
+        if tok_repo.startswith("/"):
+            tok_repo = "Qwen/Qwen3-VL-4B-Instruct"
+        tok_json = Path(hf_hub_download(tok_repo, "tokenizer.json"))
 
-    in_feats = cfg.get("input_features", {})
-    num_cams = sum(1 for v in in_feats.values() if v.get("type") == "VISUAL") or C.DEFAULT_NUM_CAMERAS
-    st_shape = in_feats.get("observation.state", {}).get("shape", [C.DEFAULT_RAW_DIM])
-    act_shape = cfg.get("output_features", {}).get("action", {}).get("shape", [C.DEFAULT_RAW_DIM])
     state_stats, action_stats = _load_norm_stats(snap)
+    cfg, state_stats, action_stats, num_cams, raw_st_dim, raw_act_dim = _maybe_augment_upstream_yaml_config(
+        snap, cfg, state_stats, action_stats
+    )
 
-    with safe_open(os.path.join(str(snap), "model.safetensors"), framework="pt") as f:
+    with _SafeTensorReader(snap) as f:
         available_keys = set(f.keys())
 
         def get_f32(k: str) -> torch.Tensor:
@@ -500,8 +644,8 @@ def load_lingbot_vla_v2_weights(
         n_action_steps=int(cfg.get("n_action_steps", C.CHUNK_SIZE)),
         num_cameras=int(num_cams),
         default_num_steps=int(cfg.get("num_steps", C.DEFAULT_NUM_STEPS)),
-        raw_action_dim=int(act_shape[0]),
-        raw_state_dim=int(st_shape[0]),
+        raw_action_dim=int(raw_act_dim),
+        raw_state_dim=int(raw_st_dim),
         vision=vision,
         embed_tokens=embed_tokens,
         align_query_embs=align_query_embs,

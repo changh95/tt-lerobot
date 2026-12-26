@@ -12,6 +12,7 @@ import torch
 
 from tt_lerobot.megakernel.common import kernel_source_digest, upload_bank_striped_arena
 
+from ..config import GR00TN17LayoutSpec, LAYOUT_DROID
 from ..preprocess import build_image_local_placement
 from . import arena as A
 from . import geometry as G
@@ -30,6 +31,7 @@ class PrefixMK:
         device,
         layers: Sequence[Dict[str, torch.Tensor]],
         *,
+        layout_spec: GR00TN17LayoutSpec = LAYOUT_DROID,
         slots: int = SLOTS_DEFAULT,
         eps: float = 1e-6,
         fidelity: str = "HiFi2",
@@ -79,7 +81,7 @@ class PrefixMK:
         )
         self.consts = up_tiles(A.const_tiles().float(), ttnn.bfloat16)
 
-        self.t0_list, p_local = build_image_local_placement()
+        self.t0_list, p_local = build_image_local_placement(layout_spec)
         self.place = ttnn.from_torch(
             p_local.reshape(1, 1, G.MT * 32, 64).to(torch.bfloat16),
             dtype=ttnn.bfloat16,

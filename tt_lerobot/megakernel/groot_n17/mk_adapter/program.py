@@ -12,11 +12,14 @@ import torch
 
 from tt_lerobot.megakernel.common import kernel_source_digest, upload_bank_striped_arena
 
+from ..config import GR00TN17LayoutSpec, LAYOUT_DROID
 from ..preprocess import build_adapter_gather_local
 from . import arena as A
 from . import geometry as G
 
+KDIR_LIBERO = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kernels_libero")
 KERNELS = {r: os.path.join(G.KDIR, f"ga_{r}.cpp") for r in ("ncrisc", "brisc", "trisc")}
+KERNELS_LIBERO = {r: os.path.join(KDIR_LIBERO, f"ga_{r}.cpp") for r in ("ncrisc", "brisc", "trisc")}
 SLOTS_DEFAULT = 48
 
 
@@ -30,6 +33,7 @@ class AdapterMK:
         device,
         w: Dict,
         *,
+        layout_spec: GR00TN17LayoutSpec = LAYOUT_DROID,
         slots: int = SLOTS_DEFAULT,
         eps: float = 1e-5,
         fidelity: str = "HiFi2",
@@ -41,6 +45,10 @@ class AdapterMK:
 
         t0 = time.perf_counter()
         self.device = device
+        self.layout_spec = layout_spec
+        self.is_libero = layout_spec.layout == "libero_sim"
+        self._kdir = KDIR_LIBERO if self.is_libero else G.KDIR
+        self._kernels = KERNELS_LIBERO if self.is_libero else KERNELS
         g = device.compute_with_storage_grid_size()
         self.grid = (int(g.x), int(g.y))
         self.geo = G.build(*self.grid)
@@ -74,10 +82,10 @@ class AdapterMK:
         self.vlln = up_tiles(A.vlln_table(w["vlln"]), ttnn.float32)
         self.consts = up_tiles(A.const_tiles().float(), ttnn.bfloat16)
 
-        self.img_v0, img_p, self.txt_src, txt_p = build_adapter_gather_local()
+        self.img_v0, img_p, self.txt_src, txt_p = build_adapter_gather_local(self.layout_spec, txt_src_n=G.TXT_SRC_N)
         assert len(self.txt_src) == G.TXT_SRC_N
         self.img_p = ttnn.from_torch(
-            img_p.reshape(1, 1, G.IMG_M * 32, 64).to(torch.bfloat16),
+            img_p.reshape(1, 1, self.layout_spec.img_m_tiles * 32, 64).to(torch.bfloat16),
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             device=device,
@@ -202,14 +210,14 @@ class AdapterMK:
         )
         cc.unpack_to_dest_mode = modes
         kver = kernel_source_digest(
-            [os.path.join(G.KDIR, "ga_defs.hpp"), os.path.join(G.KDIR, "ga_dm.hpp"), *KERNELS.values()]
+            [os.path.join(self._kdir, "ga_defs.hpp"), os.path.join(self._kdir, "ga_dm.hpp"), *self._kernels.values()]
         )
         defines = [("GA_N_RT_ARGS", str(G.N_RT_ARGS)), ("GA_KVER", f"0x{kver[:8]}")] + self.defines
         fp = ttnn.KernelDescriptor.SourceType.FILE_PATH
         dm = ttnn.DataMovementConfigDescriptor
         kernels = [
             ttnn.KernelDescriptor(
-                kernel_source=KERNELS["ncrisc"],
+                kernel_source=self._kernels["ncrisc"],
                 source_type=fp,
                 core_ranges=cores,
                 compile_time_args=ct,
@@ -219,7 +227,7 @@ class AdapterMK:
                 config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
             ),
             ttnn.KernelDescriptor(
-                kernel_source=KERNELS["brisc"],
+                kernel_source=self._kernels["brisc"],
                 source_type=fp,
                 core_ranges=cores,
                 compile_time_args=ct,
@@ -229,7 +237,7 @@ class AdapterMK:
                 config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
             ),
             ttnn.KernelDescriptor(
-                kernel_source=KERNELS["trisc"],
+                kernel_source=self._kernels["trisc"],
                 source_type=fp,
                 core_ranges=cores,
                 compile_time_args=ct,

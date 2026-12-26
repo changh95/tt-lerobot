@@ -10,6 +10,8 @@ from typing import Callable, Dict, List, Tuple
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 DEFS_PATH = os.path.join(KDIR, "gv_defs.hpp")
+KDIR_LIBERO = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kernels_libero")
+DEFS_PATH_LIBERO = os.path.join(KDIR_LIBERO, "gv_defs.hpp")
 
 
 def _parse_defs(path: str = DEFS_PATH) -> Dict[str, int]:
@@ -24,6 +26,7 @@ def _parse_defs(path: str = DEFS_PATH) -> Dict[str, int]:
 
 
 D = _parse_defs()
+D_LIB = _parse_defs(DEFS_PATH_LIBERO) if os.path.isfile(DEFS_PATH_LIBERO) else {}
 globals().update(D)
 
 Core = Tuple[int, int]
@@ -328,3 +331,145 @@ def rect_of(g: Geometry, noc: Callable[[Core], Core]) -> List[int]:
     x0, y0 = noc((0, 0))
     x1, y1 = noc((g.gx - 1, g.gy - 1))
     return [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]
+
+
+# ----------------------------------------------------------------------------------------------------
+# LIBERO-Sim Vision Geometry (N_IMG=2, IMG_T=8, MT=16, NB=8, RB=2, MM_T=4, 32 pairs across 110 cores)
+# ----------------------------------------------------------------------------------------------------
+
+
+@dataclass
+class AttAssignLibero:
+    is_kvr: bool
+    p0: int
+    t0: int
+    n0i: int
+    peers: Tuple[int, ...] = ()
+
+
+def build_att_schedule_libero(n_cores: int) -> Dict[int, AttAssignLibero]:
+    dl = D_LIB
+    n_pairs = dl["N_IMG"] * dl["NHEAD"]  # 32
+    img_t = dl["IMG_T"]  # 8
+    counts = split(n_cores, n_pairs)
+    assert max(counts) - 1 <= dl["MAX_KV_PEERS"]
+    out: Dict[int, AttAssignLibero] = {}
+    cursor = 0
+    for p in range(n_pairs):
+        k = counts[p]
+        group = list(range(cursor, cursor + k))
+        cursor += k
+        q_splits = split(img_t, k)
+        t0 = 0
+        reader = group[0]
+        peers = tuple(group[1:])
+        for ci, cidx in enumerate(group):
+            out[cidx] = AttAssignLibero(
+                is_kvr=(cidx == reader),
+                p0=p,
+                t0=t0,
+                n0i=q_splits[ci],
+                peers=peers if cidx == reader else (),
+            )
+            t0 += q_splits[ci]
+        assert t0 == img_t
+    assert cursor == n_cores
+    return out
+
+
+def build_libero(gx: int, gy: int) -> Geometry:
+    if gx < 11 or gx > C_MAX or gy != 10:
+        raise ValueError(f"GR00T_VISION (libero_sim) requires (11..12) x 10 grid, got {gx}x{gy}")
+    g = Geometry(gx, gy, balance_columns(gx))
+    g.att = build_att_schedule_libero(gx * gy)  # type: ignore[assignment]
+    return g
+
+
+def cb_table_libero(slots: int = 23) -> List[CB]:
+    dl = D_LIB
+    t = lambda i, f, n, u=False: CB(((i, f, T16 if f == "bf16" else T32, u),), n * (T16 if f == "bf16" else T32))
+    return [
+        CB(((dl["CB_W"], "bfp8", T8, False),), slots * dl["PAGE_TILES"] * T8),
+        CB(((dl["CB_INX"], "bfp8", T8, False), (dl["CB_INA"], "bfp8", T8, False), (dl["CB_PIX"], "bf16", T16, False)), dl["INX_CAP"] * T8),
+        CB(
+            (
+                (dl["CB_INF"], "bfp8", T8, False),
+                (dl["CB_AKV"], "bf16", T16, False),
+                (dl["CB_S16"], "bf16", T16, False),
+                (dl["CB_A32"], "fp32", T32, True),
+                (dl["CB_AP"], "bf16", T16, False),
+                (dl["CB_O32"], "fp32", T32, True),
+                (dl["CB_O32F"], "fp32", T32, False),
+                (dl["CB_PB"], "fp32", T32, True),
+                (dl["CB_XDUMP"], "fp32", T32, False),
+            ),
+            dl["INF_CAP"] * T8,
+        ),
+        t(dl["CB_X"], "fp32", 2 * dl["RB"] * dl["NX_MAX"], True),
+        t(dl["CB_TAB"], "bf16", dl["RB"] * 4),
+        t(dl["CB_STAT"], "fp32", dl["C_MAX"]),
+        t(dl["CB_TOT"], "fp32", 1),
+        t(dl["CB_BAR"], "bf16", 1),
+        t(dl["CB_STO"], "fp32", 1),
+        CB(((dl["CB_MU"], "fp32", T32, False), (dl["CB_MU32"], "fp32", T32, True)), 4 * T32),
+        t(dl["CB_LN"], "bf16", dl["LN_TILES"]),
+        CB(((dl["CB_OUT8"], "bfp8", T8, False), (dl["CB_OUT"], "bf16", T16, False)), dl["OUT_CAP"] * T16),
+        CB(((dl["CB_FO"], "bfp8", T8, False),), 2 * dl["FO_CAP"] * T8),
+        t(dl["CB_CONST"], "bf16", dl["N_CONST"]),
+        t(dl["CB_M"], "bf16", 2),
+        CB(((dl["CB_SYNC"], "raw", dl["SYNC_BYTES"], False),), dl["SYNC_BYTES"]),
+    ]
+
+
+def cb_bytes_libero(slots: int = 23) -> int:
+    return sum(c.total_bytes for c in cb_table_libero(slots))
+
+
+def core_args_libero(g: Geometry, noc: Callable[[Core], Core]) -> Dict[Core, List[int]]:
+    dl = D_LIB
+    nb = dl["NB"]
+    out: Dict[Core, List[int]] = {}
+    for idx in range(g.n):
+        x, y = g.core(idx)
+        col = g.cols[x]
+        asg: AttAssignLibero = g.att[idx]  # type: ignore[assignment]
+        a = [0] * dl["N_RT_ARGS"]
+        role = 0
+        if y < nb:
+            role |= dl["R_BAND"]
+        if y == 0:
+            role |= dl["R_FEED"]
+        if idx == g.hub_idx:
+            role |= dl["R_HUB"]
+        if asg.is_kvr:
+            role |= dl["R_KVR"]
+        row0 = 2 * y if y < nb else 0
+        nr = 2 if y < nb else 0
+        mr0 = y if y < dl["MM_T"] else 0
+        nmr = 1 if y < nb else 0
+
+        a[dl["A_IDX"]], a[dl["A_ROLE"]], a[dl["A_X"]], a[dl["A_Y"]] = idx, role, x, y
+        a[dl["A_ROW0"]], a[dl["A_NR"]], a[dl["A_MR0"]], a[dl["A_NMR"]] = row0, nr, mr0, nmr
+        a[dl["A_H0"]], a[dl["A_NH"]], a[dl["A_N0"]], a[dl["A_NX"]] = col.h0, col.nh, col.n0, col.nx
+        a[dl["A_FC0"]], a[dl["A_NFC"]] = col.fc0, col.nfc
+        a[dl["A_MF0"]], a[dl["A_MNF"]], a[dl["A_M0"]], a[dl["A_NM"]] = col.mf0, col.mnf, col.m0, col.nm
+        a[dl["A_PPAD"]], a[dl["A_BPAD"]], a[dl["A_MPAD"]] = col.ppad, col.bpad, col.mpad
+        a[dl["A_P0"]], a[dl["A_T0"]], a[dl["A_N0I"]] = asg.p0, asg.t0, asg.n0i
+        a[dl["A_NKVP"]] = len(asg.peers)
+        for pi, pidx in enumerate(asg.peers):
+            px, py = noc(g.core(pidx))
+            a[dl["A_KVPX0"] + pi] = px
+            a[dl["A_KVPY0"] + pi] = py
+        a[dl["A_FX"]], a[dl["A_FY"]] = noc((x, 0))
+        a[dl["A_COLY0"]] = noc((x, 1))[1]
+        a[dl["A_COLY1"]] = noc((x, nb - 1))[1]
+        a[dl["A_ROWX0"]] = noc((0, y))[0]
+        a[dl["A_ROWX1"]] = noc((g.gx - 1, y))[0]
+        for yy in range(nb):
+            a[dl["A_NOCY0"] + yy] = noc((x, yy))[1]
+        a[dl["A_P0E"]], a[dl["A_NPE"]] = g.page0(x, "patch"), col.patch_pages
+        a[dl["A_P0B"]], a[dl["A_NPB"]] = g.page0(x, "block"), col.block_pages
+        a[dl["A_P0M"]], a[dl["A_NPM"]] = g.page0(x, "mrg"), col.mrg_pages
+        a[dl["A_V0"]], a[dl["A_NV"]] = col.v0, col.nv
+        out[(x, y)] = a
+    return out

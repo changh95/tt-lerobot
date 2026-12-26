@@ -18,12 +18,20 @@ from tt_lerobot.megakernel.common import CompiledPreset, RuntimeRequest, kernel_
 
 DEFAULT_WEIGHTS_REPO = "nvidia/GR00T-N1.7-3B"
 DEFAULT_WEIGHTS_REVISION = "2fc962b973bccdd5d8ce4f67cc63b264d6886495"
+LIBERO_WEIGHTS_REPO = "nvidia/gr00t17-lerobot-libero_spatial-640"
 QWEN3_VL_REPO = "Qwen/Qwen3-VL-2B-Instruct"
 QWEN3_VL_REVISION = "89644892e4d85e24eaac8bacfd4f463576704203"
 
 DEFAULT_EMBODIMENT = "oxe_droid_relative_eef_relative_joint"
 DEFAULT_EMBODIMENT_ID = 24
 DEFAULT_LAYOUT = "droid"
+LIBERO_EMBODIMENT = "libero_sim"
+LIBERO_EMBODIMENT_ID = 2
+LIBERO_LAYOUT = "libero_sim"
+LIBERO_CAMERAS: Tuple[str, ...] = ("image", "wrist_image")
+LIBERO_CHUNK_SIZE = 16
+LIBERO_VALID_ACTION_DIM = 7
+LIBERO_STATE_DIM = 8
 DEFAULT_SEED = 42
 DEFAULT_NUM_STEPS = 4
 STEP_RANGE = (1, 16)
@@ -134,6 +142,86 @@ PREFIX_DIT = "action_head.model."
 
 
 @dataclass(frozen=True)
+class GR00TN17LayoutSpec:
+    """Static vision/prompt/cross-attention layout contract for a GR00T-N1.7 embodiment family."""
+
+    layout: str
+    cameras: Tuple[str, ...]
+    frames_per_camera: int
+    n_images: int
+    vit_grid_thw: Tuple[int, int, int]
+    image_hw_resized: Tuple[int, int]
+    patches_per_image: int
+    total_patches: int
+    tokens_per_image: int
+    total_image_tokens: int
+    image_slots: Tuple[Tuple[int, int], ...]
+    l_max: int
+    cross_img_pad: int
+    chunk_size: int
+    valid_action_dim: int
+
+    @property
+    def img_m_tiles(self) -> int:
+        return self.cross_img_pad // TILE
+
+    @property
+    def kv_img_blk_tiles(self) -> int:
+        # 32 heads * 2 (K,V) * img_m_tiles * 2 (HD_T)
+        return VLSA_HEADS * 2 * self.img_m_tiles * (VLSA_HEAD_DIM // TILE)
+
+
+LAYOUT_DROID = GR00TN17LayoutSpec(
+    layout="droid",
+    cameras=DROID_CAMERAS,
+    frames_per_camera=FRAMES_PER_CAMERA,
+    n_images=N_IMAGES,
+    vit_grid_thw=VIT_GRID_THW,
+    image_hw_resized=IMAGE_HW_RESIZED,
+    patches_per_image=PATCHES_PER_IMAGE,
+    total_patches=TOTAL_PATCHES,
+    tokens_per_image=TOKENS_PER_IMAGE,
+    total_image_tokens=TOTAL_IMAGE_TOKENS,
+    image_slots=IMAGE_SLOTS,
+    l_max=L_MAX,
+    cross_img_pad=CROSS_IMG_PAD,
+    chunk_size=ACTION_HORIZON,
+    valid_action_dim=DROID_VALID_ACTION_DIM,
+)
+
+LAYOUT_LIBERO = GR00TN17LayoutSpec(
+    layout="libero_sim",
+    cameras=LIBERO_CAMERAS,
+    frames_per_camera=1,
+    n_images=2,
+    vit_grid_thw=(1, 16, 16),
+    image_hw_resized=(256, 256),
+    patches_per_image=256,
+    total_patches=512,
+    tokens_per_image=64,
+    total_image_tokens=128,
+    image_slots=((4, 68), (70, 134)),
+    l_max=55,
+    cross_img_pad=128,
+    chunk_size=LIBERO_CHUNK_SIZE,
+    valid_action_dim=LIBERO_VALID_ACTION_DIM,
+)
+
+LAYOUT_SPECS: Dict[str, GR00TN17LayoutSpec] = {
+    "droid": LAYOUT_DROID,
+    "libero_sim": LAYOUT_LIBERO,
+    "libero": LAYOUT_LIBERO,
+}
+
+
+def get_layout_spec(layout: str = DEFAULT_LAYOUT) -> GR00TN17LayoutSpec:
+    key = str(layout).strip().lower()
+    if key not in LAYOUT_SPECS:
+        raise ValueError(f"Unsupported GR00T-N1.7 layout {layout!r}; supported: {sorted(LAYOUT_SPECS)}")
+    return LAYOUT_SPECS[key]
+
+
+@dataclass(frozen=True)
 class GR00TN17CompiledPreset:
     """Compile-time parameters baked into the 4 persistent ``ttnn.generic_op`` binaries."""
 
@@ -214,21 +302,42 @@ def groot_n17_kernel_digest() -> str:
     return kernel_source_digest(files)
 
 
+def groot_n17_libero_kernel_files() -> Tuple[Path, ...]:
+    root = Path(__file__).resolve().parent
+    files: List[Path] = []
+    kdir = root / "kernels_libero"
+    if kdir.is_dir():
+        files.extend(sorted(p for p in kdir.iterdir() if p.suffix in (".cpp", ".hpp")))
+    pdir = root / "mk_prefix" / "kernels"
+    if pdir.is_dir():
+        files.extend(sorted(p for p in pdir.iterdir() if p.suffix in (".cpp", ".hpp")))
+    return tuple(files)
+
+
+def groot_n17_libero_kernel_digest() -> str:
+    files = groot_n17_libero_kernel_files()
+    if not files:
+        return "0000000000000000"
+    return kernel_source_digest(files)
+
+
 def preset_metadata_dict(preset: GR00TN17CompiledPreset, runtime: GR00TN17RuntimeRequest) -> Dict[str, Any]:
+    lspec = get_layout_spec(preset.layout)
     return {
         "compiled": {
             "grid": f"{preset.grid_x}x{preset.grid_y}",
-            "layout": preset.layout,
+            "layout": lspec.layout,
             "embodiment": preset.embodiment,
             "embodiment_id": preset.embodiment_id,
-            "n_images": N_IMAGES,
-            "vit_grid_thw": list(VIT_GRID_THW),
+            "n_images": lspec.n_images,
+            "vit_grid_thw": list(lspec.vit_grid_thw),
             "s_pad": S_PAD,
             "vision_layers": VIS_LAYERS,
             "llm_layers": LLM_LAYERS,
             "vlsa_layers": VLSA_LAYERS,
             "dit_layers": DIT_LAYERS,
             "action_horizon": ACTION_HORIZON,
+            "chunk_size": lspec.chunk_size,
             "mm_fidelity": f"HiFi{preset.mm_fidelity}" if preset.mm_fidelity else "LoFi",
             "mlp_fidelity": f"HiFi{preset.mlp_fidelity}" if preset.mlp_fidelity else "LoFi",
             "att_fidelity": f"HiFi{preset.att_fidelity}" if preset.att_fidelity else "LoFi",
@@ -239,5 +348,5 @@ def preset_metadata_dict(preset: GR00TN17CompiledPreset, runtime: GR00TN17Runtim
             "step_range": list(STEP_RANGE),
             "zero_recapture_ctrl_buf": True,
         },
-        "kernel_digest": groot_n17_kernel_digest(),
+        "kernel_digest": groot_n17_kernel_digest() if lspec.layout == "droid" else groot_n17_libero_kernel_digest(),
     }

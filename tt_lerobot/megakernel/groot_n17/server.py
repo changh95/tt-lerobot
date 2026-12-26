@@ -46,7 +46,20 @@ Frames = Union[str, List[str]]
 StateArray = Union[List[float], List[List[float]]]
 NoiseArray = Union[List[List[float]], List[List[List[float]]]]
 
-DEFAULT_DEMO_DIR = Path("/home/ttuser/experiments/gr00t/GR00T-N1.7-3B-p150/code/gr00t_p150/demo/n17")
+def _resolve_demo_dir() -> Path:
+    env_dir = os.environ.get("GR00T_DEMO_DIR")
+    if env_dir:
+        return Path(env_dir)
+    for cand in (
+        Path("/opt/tt-metal/gr00t_p150/demo/n17"),
+        Path("/home/ttuser/experiments/gr00t/GR00T-N1.7-3B-p150/code/gr00t_p150/demo/n17"),
+    ):
+        if cand.is_dir():
+            return cand
+    return Path("/opt/tt-metal/gr00t_p150/demo/n17")
+
+
+DEFAULT_DEMO_DIR = _resolve_demo_dir()
 
 
 class PredictRequest(BaseModel):
@@ -116,11 +129,20 @@ def load_demo_request(demo_dir: Path = DEFAULT_DEMO_DIR) -> Dict[str, Any]:
 def _build_model_from_env():
     from .model import GR00TN17Megakernel
 
-    weights = os.environ.get("GR00T_WEIGHTS_DIR") or os.environ.get("HF_MODEL") or DEFAULT_WEIGHTS_REPO
-    revision = os.environ.get("TT_WEIGHTS_REVISION") or DEFAULT_WEIGHTS_REVISION
+    weights = (
+        os.environ.get("GR00T_WEIGHTS_DIR")
+        or os.environ.get("GR00T_WEIGHTS")
+        or os.environ.get("HF_MODEL")
+        or DEFAULT_WEIGHTS_REPO
+    )
+    revision = (
+        os.environ.get("TT_WEIGHTS_REVISION")
+        or os.environ.get("TT_MODEL_WEIGHTS_REVISION")
+        or DEFAULT_WEIGHTS_REVISION
+    )
     embodiment = os.environ.get("GR00T_EMBODIMENT") or DEFAULT_EMBODIMENT
     tok_dir = os.environ.get("GR00T_TOKENIZER_DIR_N17") or os.environ.get("GR00T_TOKENIZER_DIR")
-    dispatch = os.environ.get("TT_MK_DISPATCH") or "tensix"
+    dispatch = os.environ.get("TT_MK_DISPATCH") or os.environ.get("PI05_DISPATCH") or "tensix"
     device_id = int(os.environ.get("TT_DEVICE_ID", "0"))
     num_steps = int(os.environ.get("GR00T_NUM_STEPS", str(DEFAULT_NUM_STEPS)))
     return GR00TN17Megakernel.from_pretrained(
@@ -184,15 +206,35 @@ def create_app(model: Any = None) -> FastAPI:
         d = st.model.info()
         d["status"] = "ok" if st.ready else "starting"
         d["requests"] = st.requests
+        d["name"] = "GR00T-N1.7-3B-p150"
+        d["version"] = "n17"
+        d["inputs"] = {
+            "embodiment": st.model.preset.embodiment,
+            "embodiment_id": st.model.preset.embodiment_id,
+            "layout": st.model.preset.layout,
+            "cameras": list(DROID_CAMERAS),
+            "frames_per_camera": FRAMES_PER_CAMERA,
+        }
+        d["weights"] = {
+            "repo": os.environ.get("HF_MODEL") or DEFAULT_WEIGHTS_REPO,
+            "revision": os.environ.get("TT_WEIGHTS_REVISION") or DEFAULT_WEIGHTS_REVISION,
+        }
+        d["stage"] = {
+            "served": "4stage-persistent-megakernel",
+            "dit_backend": "megakernel",
+            "mk_arena_dtype": "bfp8_b",
+            "num_command_queues": 1,
+        }
         return d
 
     @application.get("/demo")
     def demo() -> Dict[str, Any]:
-        if not DEFAULT_DEMO_DIR.is_dir():
-            raise HTTPException(status_code=404, detail=f"Demo dir {DEFAULT_DEMO_DIR} not present")
+        demo_dir = _resolve_demo_dir()
+        if not demo_dir.is_dir():
+            raise HTTPException(status_code=404, detail=f"Demo dir {demo_dir} not present")
         return {
-            "request": load_demo_request(DEFAULT_DEMO_DIR),
-            "expected": json.loads((DEFAULT_DEMO_DIR / "expected.json").read_text()),
+            "request": load_demo_request(demo_dir),
+            "expected": json.loads((demo_dir / "expected.json").read_text()),
         }
 
     @application.post("/predict")
@@ -252,12 +294,17 @@ def create_app(model: Any = None) -> FastAPI:
             "actions": {g: out.actions[g][0].tolist() for g in DROID_ACTION_GROUPS},
             "action_horizon": ACTION_HORIZON,
             "action_keys": list(DROID_ACTION_GROUPS),
+            "action_dims": {g: int(out.actions[g].shape[-1]) for g in DROID_ACTION_GROUPS},
             "normalized": False,
             "embodiment": st.model.preset.embodiment,
             "embodiment_id": st.model.preset.embodiment_id,
+            "version": "n17",
+            "model": "GR00T-N1.7-3B-p150",
+            "layout": st.model.preset.layout,
             "seq_len": out.seq_len,
             "prompt_tokens": out.prompt_tokens,
             "num_steps": out.num_steps,
+            "noise_source": "client" if req.noise is not None else "seed",
             "seed": out.seed,
             "timing_ms": {
                 "decode": round((t_dec - t0) * 1000.0, 3),

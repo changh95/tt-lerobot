@@ -20,6 +20,7 @@ import os
 import sys
 import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -47,6 +48,15 @@ class PredictRequest(BaseModel):
 PredictRequest.model_rebuild()
 
 
+class _ServerState:
+    def __init__(self) -> None:
+        self.model: Optional[RDT2Megakernel] = None
+        self.ready: bool = False
+        self.error: Optional[str] = None
+        self.lock = threading.Lock()
+        self.requests: int = 0
+
+
 def _decode_image_b64(b64_str: str) -> np.ndarray:
     raw = base64.b64decode(b64_str, validate=False)
     with Image.open(io.BytesIO(raw)) as im:
@@ -55,20 +65,93 @@ def _decode_image_b64(b64_str: str) -> np.ndarray:
         return np.asarray(im, dtype=np.uint8)
 
 
-def create_app(model: RDT2Megakernel) -> FastAPI:
-    app = FastAPI(title="rdt2-base-p150 Blackhole 8-Bank bfp8 Megakernel Server", version="2.0.0")
-    lock = threading.Lock()
+def _build_model_from_env() -> RDT2Megakernel:
+    device_id = int(os.environ.get("TT_DEVICE_ID", "0"))
+    dispatch = (
+        os.environ.get("RDT2_DISPATCH")
+        or os.environ.get("TT_MK_DISPATCH")
+        or os.environ.get("PI05_DISPATCH")
+        or "tensix"
+    )
+    if dispatch.strip().lower() == "worker":
+        dispatch = "tensix"
+    num_steps = int(os.environ.get("RDT2_NUM_STEPS", str(C.DEFAULT_NUM_STEPS)))
+    local_only = os.environ.get("RDT2_LOCAL_FILES_ONLY", "0") == "1"
+    buckets_env = os.environ.get("RDT2_PROMPT_BUCKETS")
+    if buckets_env:
+        buckets = tuple(int(x.strip()) for x in buckets_env.split(",") if x.strip())
+    else:
+        buckets = C.SUPPORTED_PROMPT_BUCKETS
+    model = RDT2Megakernel(
+        device_id=device_id,
+        dispatch=dispatch,
+        num_steps=num_steps,
+        prompt_buckets=buckets,
+        local_files_only=local_only,
+    )
+    model.warmup()
+    return model
 
-    @app.get("/health")
-    def health() -> Dict[str, str]:
-        return {"status": "ok"}
 
-    @app.get("/info")
+def create_app(model: Optional[RDT2Megakernel] = None) -> FastAPI:
+    st = _ServerState()
+    if model is not None:
+        st.model = model
+        st.ready = True
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        owns = st.model is None
+        if owns:
+            try:
+                st.model = _build_model_from_env()
+                st.ready = True
+            except BaseException as exc:
+                st.error = f"{type(exc).__name__}: {exc}"
+                raise
+        try:
+            yield
+        finally:
+            if owns:
+                st.ready = False
+                with st.lock:
+                    if st.model is not None:
+                        st.model.close()
+                        st.model = None
+
+    application = FastAPI(
+        title="rdt2-base-p150 Blackhole 8-Bank bfp8 Megakernel Server",
+        version="2.0.0",
+        lifespan=lifespan,
+    )
+    application.state.rdt2 = st
+
+    @application.get("/health")
+    @application.get("/v1/health")
+    def health() -> Dict[str, Any]:
+        return {
+            "status": "ok" if st.ready else ("error" if st.error else "starting"),
+            "model": "rdt2-base-p150",
+            "error": st.error,
+        }
+
+    @application.get("/info")
     def info() -> Dict[str, Any]:
-        return model.info()
+        if st.model is None:
+            return {"status": "starting" if not st.error else "error", "error": st.error}
+        d = st.model.info()
+        d["status"] = "ok" if st.ready else "starting"
+        d["requests"] = st.requests
+        return d
 
-    @app.post("/predict")
+    @application.get("/v1/models")
+    def v1_models() -> Dict[str, Any]:
+        return {"object": "list", "data": [{"id": "rdt2-base-p150", "object": "model"}]}
+
+    @application.post("/predict")
     def predict(req: PredictRequest) -> Dict[str, Any]:
+        if not st.ready or st.model is None:
+            raise HTTPException(status_code=503, detail=st.error or "model is not ready")
         t0 = time.perf_counter()
         if len(req.images) != 2:
             raise HTTPException(status_code=400, detail=f"Expected exactly 2 wrist-camera images, got {len(req.images)}")
@@ -82,8 +165,8 @@ def create_app(model: RDT2Megakernel) -> FastAPI:
         decode_ms = (time.perf_counter() - t0) * 1000.0
 
         try:
-            with lock:
-                actions, timing, bkt, n_tok = model.predict(
+            with st.lock:
+                actions, timing, bkt, n_tok = st.model.predict(
                     imgs,
                     text,
                     req.state,
@@ -91,12 +174,13 @@ def create_app(model: RDT2Megakernel) -> FastAPI:
                     num_steps=req.num_steps,
                     prompt_bucket=req.prompt_bucket,
                 )
+                st.requests += 1
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e)) from e
 
-        n_steps = model.default_num_steps if req.num_steps is None else int(req.num_steps)
+        n_steps = st.model.default_num_steps if req.num_steps is None else int(req.num_steps)
         return {
             "actions": actions.tolist(),
             "shape": [C.E_HORIZON, C.E_ACTION_DIM],
@@ -117,7 +201,10 @@ def create_app(model: RDT2Megakernel) -> FastAPI:
             },
         }
 
-    return app
+    return application
+
+
+app = create_app()
 
 
 def main() -> None:

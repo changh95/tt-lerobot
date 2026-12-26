@@ -65,11 +65,19 @@ def resolve_checkpoint_dir(
     from huggingface_hub import snapshot_download
 
     rev = revision if revision is not None else REPO_REVISIONS.get(repo_or_path)
-    snap = snapshot_download(
-        repo_id=repo_or_path,
-        revision=rev,
-        allow_patterns=ALLOW_PATTERNS,
-    )
+    try:
+        snap = snapshot_download(
+            repo_id=repo_or_path,
+            revision=rev,
+            allow_patterns=ALLOW_PATTERNS,
+            local_files_only=True,
+        )
+    except Exception:
+        snap = snapshot_download(
+            repo_id=repo_or_path,
+            revision=rev,
+            allow_patterns=ALLOW_PATTERNS,
+        )
     return Path(snap).resolve()
 
 

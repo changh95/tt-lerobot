@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+import os
+from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-from scipy.spatial.transform import Rotation
 import torch
 import torch.nn.functional as F
 
@@ -229,6 +230,18 @@ def image_to_conv0_im2col_row_aligned(img_1_3_224_224: torch.Tensor) -> torch.Te
     return out.reshape(56 * 64, 160).contiguous()
 
 
+def _rotvec_to_matrix(rotvec: np.ndarray) -> np.ndarray:
+    """Exact Rodrigues' rotation formula (matches scipy.spatial.transform.Rotation.from_rotvec to ~1e-15)."""
+    v = np.asarray(rotvec, dtype=np.float64).reshape(3)
+    theta = float(np.linalg.norm(v))
+    if theta < 1e-12:
+        k = np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]], dtype=np.float64)
+        return np.eye(3, dtype=np.float64) + k + 0.5 * (k @ k)
+    u = v / theta
+    k = np.array([[0.0, -u[2], u[1]], [u[2], 0.0, -u[0]], [-u[1], u[0], 0.0]], dtype=np.float64)
+    return np.eye(3, dtype=np.float64) + math.sin(theta) * k + (1.0 - math.cos(theta)) * (k @ k)
+
+
 def libero_state8_to_xvla_proprio20(state8: np.ndarray | torch.Tensor) -> torch.Tensor:
     """Convert canonical 8-D LIBERO state ``[eef_pos(3), rotvec(3), grip(2)]`` -> 20-D XVLA proprio."""
     s = np.asarray(state8, dtype=np.float64).reshape(-1)
@@ -248,7 +261,7 @@ def libero_state8_to_xvla_proprio20(state8: np.ndarray | torch.Tensor) -> torch.
         out[list(EE6D_GRIPPER_IDX)] = 0.0
         return out
 
-    rot_mat = Rotation.from_rotvec(s[3:6]).as_matrix() @ EEF_TO_CONTROLLER
+    rot_mat = _rotvec_to_matrix(s[3:6]) @ EEF_TO_CONTROLLER
     rot6d = np.concatenate([rot_mat[:3, 0], rot_mat[:3, 1]], axis=-1).astype(np.float32)
     out = torch.zeros(DIM_PROPRIO, dtype=torch.float32)
     out[:3] = torch.from_numpy(s[:3].astype(np.float32))
@@ -257,13 +270,63 @@ def libero_state8_to_xvla_proprio20(state8: np.ndarray | torch.Tensor) -> torch.
     return out
 
 
+def _mat2quat(rmat: np.ndarray) -> np.ndarray:
+    """Convert 3x3 rotation matrix to (x, y, z, w) float quaternion (exact match to lerobot.policies.xvla.utils)."""
+    mat = np.asarray(rmat).astype(np.float32)[:3, :3]
+    m00, m01, m02 = mat[0, 0], mat[0, 1], mat[0, 2]
+    m10, m11, m12 = mat[1, 0], mat[1, 1], mat[1, 2]
+    m20, m21, m22 = mat[2, 0], mat[2, 1], mat[2, 2]
+    k = np.array(
+        [
+            [m00 - m11 - m22, np.float32(0.0), np.float32(0.0), np.float32(0.0)],
+            [m01 + m10, m11 - m00 - m22, np.float32(0.0), np.float32(0.0)],
+            [m02 + m20, m12 + m21, m22 - m00 - m11, np.float32(0.0)],
+            [m21 - m12, m02 - m20, m10 - m01, m00 + m11 + m22],
+        ]
+    )
+    k /= 3.0
+    w, v = np.linalg.eigh(k)
+    q1 = v[[3, 0, 1, 2], np.argmax(w)]
+    if q1[0] < 0.0:
+        np.negative(q1, q1)
+    return q1[[1, 2, 3, 0]]
+
+
+def _quat2axisangle(quat: np.ndarray) -> np.ndarray:
+    """Convert (x, y, z, w) quaternion to (ax, ay, az) axis-angle (exact match to lerobot.policies.xvla.utils)."""
+    q = np.array(quat, dtype=np.float64, copy=True)
+    if q[3] > 1.0:
+        q[3] = 1.0
+    elif q[3] < -1.0:
+        q[3] = -1.0
+    den = math.sqrt(max(0.0, 1.0 - float(q[3]) * float(q[3])))
+    if math.isclose(den, 0.0):
+        return np.zeros(3, dtype=np.float64)
+    return (q[:3] * 2.0 * math.acos(float(q[3]))) / den
+
+
+def _rotate6d_to_axis_angle(r6d: np.ndarray) -> np.ndarray:
+    """Self-contained 6D rotation -> axis-angle (exact match to lerobot.policies.xvla.utils.rotate6d_to_axis_angle)."""
+    r6d = np.asarray(r6d, dtype=np.float64)
+    squeeze = r6d.ndim == 1
+    if squeeze:
+        r6d = r6d[None, ...]
+    a1 = r6d[:, 0:3]
+    a2 = r6d[:, 3:6]
+    b1 = a1 / (np.linalg.norm(a1, axis=-1, keepdims=True) + 1e-6)
+    b2_orth = a2 - np.sum(b1 * a2, axis=-1, keepdims=True) * b1
+    b2 = b2_orth / (np.linalg.norm(b2_orth, axis=-1, keepdims=True) + 1e-6)
+    b3 = np.cross(b1, b2, axis=-1)
+    rmats = np.stack([b1, b2, b3], axis=-1)
+    out = np.stack([_quat2axisangle(_mat2quat(rmats[i])) for i in range(rmats.shape[0])], axis=0)
+    return out[0] if squeeze else out
+
+
 def ee6d_to_libero_action7(actions_20d: np.ndarray | torch.Tensor) -> np.ndarray:
     """Convert postprocessed 20-D EE6D actions (sigmoid already applied to grip) -> 7-D LIBERO absolute actions."""
-    from lerobot.policies.xvla.utils import rotate6d_to_axis_angle
-
     arr = actions_20d.detach().cpu().float().numpy() if isinstance(actions_20d, torch.Tensor) else np.asarray(actions_20d, dtype=np.float32)
     target_eef = arr[:, :3]
-    target_axis = rotate6d_to_axis_angle(arr[:, 3:9])
+    target_axis = _rotate6d_to_axis_angle(arr[:, 3:9])
     grip = np.where(arr[:, 9:10] > 0.5, 1.0, -1.0)
     return np.concatenate([target_eef, target_axis, grip], axis=-1).astype(np.float32)
 
@@ -316,7 +379,21 @@ class XVLATokenizerHelper:
         if self._tok is None:
             from transformers import AutoTokenizer
 
-            self._tok = AutoTokenizer.from_pretrained(self.tokenizer_name)
+            candidates = []
+            env_dir = os.environ.get("XVLA_TOKENIZER_DIR")
+            if env_dir:
+                candidates.append(env_dir)
+            local_dir = Path(__file__).resolve().parent / "assets" / "bart-large-tokenizer"
+            if local_dir.is_dir() and (local_dir / "tokenizer.json").is_file():
+                candidates.append(str(local_dir))
+            for cand in candidates:
+                if Path(cand).is_dir():
+                    self._tok = AutoTokenizer.from_pretrained(cand, local_files_only=True)
+                    return self._tok
+            try:
+                self._tok = AutoTokenizer.from_pretrained(self.tokenizer_name, local_files_only=True)
+            except Exception:
+                self._tok = AutoTokenizer.from_pretrained(self.tokenizer_name)
         return self._tok
 
     def tokenize(self, instruction: str, max_length: int) -> List[int]:

@@ -8,6 +8,8 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 import torch
 
 from ..config import (
+    GR00TN17LayoutSpec,
+    LAYOUT_DROID,
     N_IMAGES,
     PREFIX_VISION,
     VIS_HEAD_DIM,
@@ -78,14 +80,21 @@ def _ln_fold(
     return wf.to(torch.bfloat16), _ext(wq.sum(0), bias)
 
 
-def fold_vision(rd: Callable[[str], torch.Tensor], prefix: str = PREFIX_VISION) -> Dict:
+def fold_vision(
+    rd: Callable[[str], torch.Tensor],
+    prefix: str = PREFIX_VISION,
+    *,
+    layout_spec: GR00TN17LayoutSpec = LAYOUT_DROID,
+) -> Dict:
     f = lambda n: rd(prefix + n).float()
     out: Dict = {}
     pw = f("patch_embed.proj.weight")
     out["patch"] = fold_temporal_patch_weight(pw, VIS_TEMPORAL_PATCH).t().contiguous().to(torch.bfloat16)
-    pos = vision_pos_embeds(f("pos_embed.weight"), (VIT_GRID_THW,) * N_IMAGES, VIS_POS_GRID, VIS_MERGE)
+    pos = vision_pos_embeds(
+        f("pos_embed.weight"), (layout_spec.vit_grid_thw,) * layout_spec.n_images, VIS_POS_GRID, VIS_MERGE
+    )
     out["posb"] = (pos + f("patch_embed.proj.bias")[None]).float().contiguous()
-    cos, sin = vision_rope_tables((VIT_GRID_THW,), VIS_HEAD_DIM, VIS_MERGE, VIS_ROPE_THETA)
+    cos, sin = vision_rope_tables((layout_spec.vit_grid_thw,), VIS_HEAD_DIM, VIS_MERGE, VIS_ROPE_THETA)
     out["rope"] = signed_rope_table(cos, sin).contiguous()
 
     qscale = torch.ones(3 * VIS_HIDDEN, dtype=torch.float32)
@@ -260,19 +269,20 @@ def block_ln_table(block_lns: Sequence[Tuple[torch.Tensor, ...]], g: G.Geometry)
     return out.reshape(len(g.cols) * rows_per_col, TILE).contiguous()
 
 
-def const_tiles() -> torch.Tensor:
-    t = torch.zeros(G.N_CONST, TILE, TILE, dtype=torch.float32)
-    t[G.C_ONES] = 1.0
-    t[G.C_IDENT] = torch.eye(TILE)
-    t[G.C_E0][:, 0] = 1.0
-    t[G.C_DM][0, 0] = -1.0
-    t[G.C_DS][0, 1] = 1.0
-    t[G.C_G4] = torch.block_diag(*[torch.full((4, 4), 0.25)] * 8)
-    for q in range(2 * G.RB):  # 0..11: col q for S_r / Q_r
-        t[G.C_L0 + q][:, q] = 1.0
-        t[G.C_B0 + q][q, :] = 1.0 / float(VIS_HIDDEN)
+def const_tiles(defs: Optional[Dict[str, int]] = None) -> torch.Tensor:
+    d = G.D if defs is None else defs
+    t = torch.zeros(d["N_CONST"], TILE, TILE, dtype=torch.float32)
+    t[d["C_ONES"]] = 1.0
+    t[d["C_IDENT"]] = torch.eye(TILE)
+    t[d["C_E0"]][:, 0] = 1.0
+    t[d["C_DM"]][0, 0] = -1.0
+    t[d["C_DS"]][0, 1] = 1.0
+    t[d["C_G4"]] = torch.block_diag(*[torch.full((4, 4), 0.25)] * 8)
+    for q in range(2 * d["RB"]):
+        t[d["C_L0"] + q][:, q] = 1.0
+        t[d["C_B0"] + q][q, :] = 1.0 / float(VIS_HIDDEN)
     for p in range(4):
         for m in range(8):
-            t[G.C_SEL + p][m, 4 * m + p] = 1.0
-    t[G.C_ZERO] = 0.0
+            t[d["C_SEL"] + p][m, 4 * m + p] = 1.0
+    t[d["C_ZERO"]] = 0.0
     return tilize(t.to(torch.bfloat16))

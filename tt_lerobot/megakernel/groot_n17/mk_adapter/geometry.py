@@ -245,7 +245,9 @@ def cb_bytes(slots: int) -> int:
 
 
 def core_args(g: Geometry, noc: Callable[[Core], Core], img_v0: Sequence[int]) -> Dict[Core, List[int]]:
-    assert len(img_v0) == IMG_M
+    img_m = len(img_v0)
+    assert img_m % 2 == 0 and img_m >= 2
+    img_bands = img_m // 2
     out: Dict[Core, List[int]] = {}
     for idx in range(g.n):
         x, y = g.core(idx)
@@ -273,7 +275,7 @@ def core_args(g: Geometry, noc: Callable[[Core], Core], img_v0: Sequence[int]) -
             px, py = noc(g.core(pidx))
             a[A_KVPX0 + pi] = px
             a[A_KVPY0 + pi] = py
-        if y < 7:
+        if y < img_bands:
             a[A_IV0_R0] = int(img_v0[2 * y])
             a[A_IV0_R1] = int(img_v0[2 * y + 1])
         else:

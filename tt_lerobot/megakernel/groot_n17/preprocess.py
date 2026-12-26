@@ -36,6 +36,7 @@ from .config import (
     DIT_M_PAD,
     DROID_CAMERAS,
     FRAMES_PER_CAMERA,
+    GR00TN17LayoutSpec,
     HEADER_IDS,
     IMAGE_HW_RESIZED,
     IMAGE_PAD_ID,
@@ -43,6 +44,11 @@ from .config import (
     IM_END_ID,
     IM_START_ID,
     L_MAX,
+    LAYOUT_DROID,
+    LAYOUT_LIBERO,
+    LIBERO_CAMERAS,
+    LIBERO_CHUNK_SIZE,
+    LIBERO_VALID_ACTION_DIM,
     LLM_HEAD_DIM,
     LLM_MROPE_SECTION,
     LLM_ROPE_THETA,
@@ -234,19 +240,23 @@ class GR00TTokenizer:
         return list(self._hf(text, add_special_tokens=False)["input_ids"])
 
 
-def build_n17_prompt(instruction: str) -> str:
+def build_n17_prompt(instruction: str, *, layout_spec: GR00TN17LayoutSpec = LAYOUT_DROID) -> str:
     lang = formalize_language(instruction)
-    blk = "<|vision_start|>" + "<|image_pad|>" * TOKENS_PER_IMAGE + "<|vision_end|>"
-    return "<|im_start|>user\n" + blk * N_IMAGES + lang + "<|im_end|>\n"
+    blk = "<|vision_start|>" + "<|image_pad|>" * layout_spec.tokens_per_image + "<|vision_end|>"
+    return "<|im_start|>user\n" + blk * layout_spec.n_images + lang + "<|im_end|>\n"
 
 
-def mrope_position_ids(input_ids: torch.Tensor) -> torch.Tensor:
-    """Exact Qwen3-VL ``get_rope_index`` for DROID right-padded ``[S_PAD]`` sequence -> ``[3, S_PAD]`` int64."""
+def mrope_position_ids(
+    input_ids: torch.Tensor,
+    *,
+    layout_spec: GR00TN17LayoutSpec = LAYOUT_DROID,
+) -> torch.Tensor:
+    """Exact Qwen3-VL ``get_rope_index`` for right-padded ``[S_PAD]`` sequence -> ``[3, S_PAD]`` int64."""
     ids = input_ids.reshape(-1).tolist()
     s = len(ids)
     segs: List[torch.Tensor] = []
     i = cur = img = 0
-    _, h, w = VIT_GRID_THW
+    _, h, w = layout_spec.vit_grid_thw
     lh, lw = h // VIS_MERGE, w // VIS_MERGE
     n_tok = lh * lw
     while i < s:
@@ -265,7 +275,7 @@ def mrope_position_ids(input_ids: torch.Tensor) -> torch.Tensor:
             segs.append(torch.arange(j - i, dtype=torch.int64).view(1, -1).expand(3, -1) + cur)
             cur += j - i
             i = j
-    assert img == N_IMAGES, f"Expected {N_IMAGES} image runs, got {img}"
+    assert img == layout_spec.n_images, f"Expected {layout_spec.n_images} image runs, got {img}"
     return torch.cat(segs, dim=1)
 
 
@@ -281,21 +291,23 @@ def mrope_table_fp32(position_ids: torch.Tensor) -> torch.Tensor:
     return signed_rope_table(emb.cos(), emb.sin())
 
 
-def build_image_local_placement() -> Tuple[List[int], torch.Tensor]:
+def build_image_local_placement(
+    layout_spec: GR00TN17LayoutSpec = LAYOUT_DROID,
+) -> Tuple[List[int], torch.Tensor]:
     """For each LLM row tile ``t in 0..15``, return ``(img_tile0[t], P_local[t] [32, 64])``.
 
     Each LLM row tile ``[32t, 32t+32)`` overlaps at most 2 consecutive merged image tiles ``[t0, t0+1]``
-    (in ``[0..13]``), so exact image splice and DeepStack residual addition require ONLY 2 tiny ``32x32``
-    HiFi4 FPU matmuls per column tile!
+    so exact image splice and DeepStack residual addition require ONLY 2 tiny ``32x32`` HiFi4 FPU matmuls!
     """
     slot_to_img: Dict[int, int] = {}
     cursor = 0
-    for a, b in IMAGE_SLOTS:
+    for a, b in layout_spec.image_slots:
         for slot in range(a, b):
             slot_to_img[slot] = cursor
             cursor += 1
-    assert cursor == TOTAL_IMAGE_TOKENS
+    assert cursor == layout_spec.total_image_tokens
 
+    n_img_tiles = layout_spec.total_image_tokens // TILE
     t0_list: List[int] = []
     mats = torch.zeros(S_PAD // TILE, TILE, 2 * TILE, dtype=torch.float32)
     for t in range(S_PAD // TILE):
@@ -306,8 +318,8 @@ def build_image_local_placement() -> Tuple[List[int], torch.Tensor]:
         t0 = min(imgs) // TILE
         t1 = max(imgs) // TILE
         assert t1 - t0 <= 1, f"Row tile {t} spans > 2 image tiles: {t0}..{t1}"
-        if t0 == (TOTAL_IMAGE_TOKENS // TILE) - 1:
-            t0 -= 1  # clamp so t0 + 1 < 14
+        if t0 == n_img_tiles - 1 and n_img_tiles >= 2:
+            t0 -= 1  # clamp so t0 + 1 < n_img_tiles
         t0_list.append(t0)
         for r in range(t * TILE, (t + 1) * TILE):
             if r in slot_to_img:
@@ -316,31 +328,30 @@ def build_image_local_placement() -> Tuple[List[int], torch.Tensor]:
     return t0_list, mats
 
 
-def build_adapter_gather_indices() -> Tuple[torch.Tensor, torch.Tensor]:
-    """Static slot permutation for DROID ``S_PAD=512``: ``(text_idx [64], image_idx [448])``."""
+def build_adapter_gather_indices(
+    layout_spec: GR00TN17LayoutSpec = LAYOUT_DROID,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Static slot permutation for ``S_PAD=512``: ``(text_idx [64], image_idx [total_image_tokens])``."""
     img_mask = torch.zeros(S_PAD, dtype=torch.bool)
-    for a, b in IMAGE_SLOTS:
+    for a, b in layout_spec.image_slots:
         img_mask[a:b] = True
-    txt_idx = (~img_mask).nonzero(as_tuple=False).flatten()
+    txt_idx = (~img_mask).nonzero(as_tuple=False).flatten()[:CROSS_TXT_PAD]
     img_idx = img_mask.nonzero(as_tuple=False).flatten()
-    assert int(txt_idx.numel()) == NON_IMAGE_SLOTS == CROSS_TXT_PAD
-    assert int(img_idx.numel()) == TOTAL_IMAGE_TOKENS == CROSS_IMG_PAD
+    assert int(txt_idx.numel()) == CROSS_TXT_PAD
+    assert int(img_idx.numel()) == layout_spec.total_image_tokens == layout_spec.cross_img_pad
     return txt_idx, img_idx
 
 
-def build_adapter_gather_local() -> Tuple[List[int], torch.Tensor, List[int], torch.Tensor]:
-    """Compact local 0/1 permutation tables mapping 16 VL row tiles -> 2 text tiles + 14 image tiles.
-
-    - Text (2 row tiles = 64 rows): slots 0..3 (tile 0), 116..117 (tile 3), 230..231 (tile 7),
-      344..345 (tile 10), 458..511 (tiles 14, 15). Row tile 0 of text touches tiles {0, 3, 7, 10, 14};
-      row tile 1 touches tiles {14, 15}.
-    - Image (14 row tiles = 448 rows): each image row tile overlaps at most 2 consecutive VL row tiles!
-    """
-    txt_idx, img_idx = build_adapter_gather_indices()
-    # Image local gather: 14 tiles, each touches at most 2 consecutive VL tiles [v0, v0+1]
+def build_adapter_gather_local(
+    layout_spec: GR00TN17LayoutSpec = LAYOUT_DROID,
+    txt_src_n: int = 6,
+) -> Tuple[List[int], torch.Tensor, List[int], torch.Tensor]:
+    """Compact local 0/1 permutation tables mapping 16 VL row tiles -> 2 text tiles + IMG_M image tiles."""
+    txt_idx, img_idx = build_adapter_gather_indices(layout_spec)
+    img_m = layout_spec.img_m_tiles
     img_v0: List[int] = []
-    img_p = torch.zeros(CROSS_IMG_PAD // TILE, TILE, 2 * TILE, dtype=torch.float32)
-    for t in range(CROSS_IMG_PAD // TILE):
+    img_p = torch.zeros(img_m, TILE, 2 * TILE, dtype=torch.float32)
+    for t in range(img_m):
         slots = img_idx[t * TILE : (t + 1) * TILE].tolist()
         v0 = min(slots) // TILE
         v1 = max(slots) // TILE
@@ -351,15 +362,16 @@ def build_adapter_gather_local() -> Tuple[List[int], torch.Tensor, List[int], to
         for r, sl in enumerate(slots):
             img_p[t, r, sl - v0 * TILE] = 1.0
 
-    # Text full gather matrix [64, 512] -> only 6 distinct VL tiles touched: (0, 3, 7, 10, 14, 15)
     txt_src_tiles = sorted({int(sl) // TILE for sl in txt_idx.tolist()})
-    txt_p = torch.zeros(CROSS_TXT_PAD // TILE, TILE, len(txt_src_tiles) * TILE, dtype=torch.float32)
+    assert len(txt_src_tiles) <= txt_src_n, f"Need {len(txt_src_tiles)} text source tiles > {txt_src_n}"
     tile_pos = {vt: i for i, vt in enumerate(txt_src_tiles)}
+    padded_src = list(txt_src_tiles) + [0] * (txt_src_n - len(txt_src_tiles))
+    txt_p = torch.zeros(CROSS_TXT_PAD // TILE, TILE, txt_src_n * TILE, dtype=torch.float32)
     for t in range(CROSS_TXT_PAD // TILE):
         slots = txt_idx[t * TILE : (t + 1) * TILE].tolist()
         for r, sl in enumerate(slots):
             txt_p[t, r, tile_pos[sl // TILE] * TILE + (sl % TILE)] = 1.0
-    return img_v0, img_p, txt_src_tiles, txt_p
+    return img_v0, img_p, padded_src, txt_p
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -533,6 +545,121 @@ def decode_actions_droid(
 
 
 # ----------------------------------------------------------------------------------------------------
+# LIBERO-Sim LeRobot flat min-max state normalization & gripper-binarized action decoding
+# ----------------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class LiberoNormSpec:
+    embodiment: str
+    embodiment_id: int
+    state_min: np.ndarray  # (8,) float32
+    state_max: np.ndarray  # (8,) float32
+    action_min: np.ndarray  # (7,) float32
+    action_max: np.ndarray  # (7,) float32
+    clip_outliers: bool
+    clip_normalized_action: bool
+    libero_gripper_action: bool
+    libero_gripper_binarize: bool
+    shortest_edge: int
+    crop_fraction: float
+    letterbox: bool
+    chunk_size: int = LIBERO_CHUNK_SIZE
+    action_dim: int = LIBERO_VALID_ACTION_DIM
+
+
+def build_libero_norm_spec(weights: Any) -> LiberoNormSpec:
+    pre_cfg: Dict[str, Any] = {}
+    vlm_cfg: Dict[str, Any] = {}
+    post_cfg: Dict[str, Any] = {}
+    for step in (weights.lerobot_preprocessor or {}).get("steps", []):
+        rn = step.get("registry_name", "")
+        if rn == "groot_n1_7_pack_inputs_v1":
+            pre_cfg = step.get("config", {})
+        elif rn == "groot_n1_7_vlm_encode_v1":
+            vlm_cfg = step.get("config", {})
+    for step in (weights.lerobot_postprocessor or {}).get("steps", []):
+        if step.get("registry_name") == "groot_action_unpack_unnormalize_v2":
+            post_cfg = step.get("config", {})
+
+    pre_st = weights.lerobot_pre_stats
+    post_st = weights.lerobot_post_stats or pre_st
+    state_min = pre_st["observation.state.min"].float().cpu().numpy().reshape(-1)
+    state_max = pre_st["observation.state.max"].float().cpu().numpy().reshape(-1)
+    action_min = post_st["action.min"].float().cpu().numpy().reshape(-1)
+    action_max = post_st["action.max"].float().cpu().numpy().reshape(-1)
+    return LiberoNormSpec(
+        embodiment=str(weights.embodiment),
+        embodiment_id=int(weights.embodiment_id),
+        state_min=state_min,
+        state_max=state_max,
+        action_min=action_min,
+        action_max=action_max,
+        clip_outliers=bool(pre_cfg.get("clip_outliers", True)),
+        clip_normalized_action=bool(post_cfg.get("clip_normalized_action", True)),
+        libero_gripper_action=bool(post_cfg.get("libero_gripper_action", True)),
+        libero_gripper_binarize=bool(post_cfg.get("libero_gripper_binarize", True)),
+        shortest_edge=int(vlm_cfg.get("shortest_image_edge") or 256),
+        crop_fraction=float(vlm_cfg.get("crop_fraction") or 0.95),
+        letterbox=bool(vlm_cfg.get("letter_box_transform", False)),
+        chunk_size=int(weights.config.get("chunk_size", LIBERO_CHUNK_SIZE)),
+        action_dim=int(post_cfg.get("env_action_dim", LIBERO_VALID_ACTION_DIM)),
+    )
+
+
+def encode_state_libero(spec: LiberoNormSpec, state: Any) -> torch.Tensor:
+    """Raw LIBERO 8-D state -> ``[1, 1, 32, STATE_DIM_PAD]`` bf16 (exact LeRobot ``_min_max_norm``)."""
+    if isinstance(state, Mapping):
+        if "observation.state" in state:
+            v = np.asarray(state["observation.state"], dtype=np.float32).reshape(-1)
+        elif "state" in state:
+            v = np.asarray(state["state"], dtype=np.float32).reshape(-1)
+        else:
+            raise KeyError(f"Expected 'observation.state' or 'state' in state dict, got {sorted(state)}")
+    elif isinstance(state, torch.Tensor):
+        v = state.detach().cpu().float().numpy().reshape(-1)
+    else:
+        v = np.asarray(state, dtype=np.float32).reshape(-1)
+    d = len(spec.state_min)
+    v = v[:d]
+    denom = spec.state_max - spec.state_min
+    mask = denom != 0
+    safe_denom = np.where(mask, denom, 1.0)
+    norm = np.where(mask, 2.0 * (v - spec.state_min) / safe_denom - 1.0, 0.0)
+    if spec.clip_outliers:
+        norm = np.clip(norm, -1.0, 1.0)
+    out = torch.zeros(TILE, STATE_DIM_PAD, dtype=torch.bfloat16)
+    out[0, :d] = torch.from_numpy(norm.astype(np.float32)).to(torch.bfloat16)
+    return out.reshape(1, 1, TILE, STATE_DIM_PAD).contiguous()
+
+
+def decode_actions_libero(
+    spec: LiberoNormSpec,
+    action_pred_normalized: np.ndarray | torch.Tensor,
+) -> Dict[str, np.ndarray]:
+    """Exact LeRobot ``groot_action_unpack_unnormalize_v2`` for LIBERO -> ``{'action': [1, chunk_size, 7] f32}``."""
+    pred = (
+        action_pred_normalized.detach().cpu().numpy()
+        if isinstance(action_pred_normalized, torch.Tensor)
+        else np.asarray(action_pred_normalized)
+    )
+    if pred.ndim == 2:
+        pred = pred[None]
+    y = pred[:, : spec.chunk_size, : spec.action_dim].astype(np.float32, copy=True)
+    if spec.clip_normalized_action:
+        y = np.clip(y, -1.0, 1.0)
+    denom = spec.action_max - spec.action_min
+    mask = denom != 0
+    safe_denom = np.where(mask, denom, 1.0)
+    inv = (y + 1.0) * 0.5 * safe_denom + spec.action_min
+    val = np.where(mask, inv, spec.action_min)
+    if spec.libero_gripper_action and val.shape[-1] >= 7:
+        g = val[..., -1]
+        val[..., -1] = -np.sign(2.0 * g - 1.0) if spec.libero_gripper_binarize else -(2.0 * g - 1.0)
+    return {"action": np.ascontiguousarray(val.astype(np.float32))}
+
+
+# ----------------------------------------------------------------------------------------------------
 # Cached Formatter
 # ----------------------------------------------------------------------------------------------------
 
@@ -552,7 +679,7 @@ class FormattedPrompt:
 
 
 class GR00TN17Formatter:
-    """Fast host formatter with composed 1D separable resize matrices and LRU prompt cache."""
+    """Fast host formatter supporting both DROID (4x 256x448) and LIBERO-Sim (2x 256x256) layouts."""
 
     TEXT_CACHE_SIZE = 64
 
@@ -560,14 +687,18 @@ class GR00TN17Formatter:
         self,
         tokenizer: GR00TTokenizer,
         embed_table: torch.Tensor,
-        norm_spec: DROIDNormSpec,
+        norm_spec: DROIDNormSpec | LiberoNormSpec,
+        *,
+        layout_spec: Optional[GR00TN17LayoutSpec] = None,
     ):
         self.tok = tokenizer
         self.embed_table = embed_table.to(torch.bfloat16).contiguous()
         self.spec = norm_spec
-        self._txt_idx, self._img_idx = build_adapter_gather_indices()
+        self.is_libero = isinstance(norm_spec, LiberoNormSpec)
+        self.layout_spec = layout_spec or (LAYOUT_LIBERO if self.is_libero else LAYOUT_DROID)
+        self._txt_idx, self._img_idx = build_adapter_gather_indices(self.layout_spec)
         self._img_mask = torch.zeros(S_PAD, dtype=torch.bool)
-        for a, b in IMAGE_SLOTS:
+        for a, b in self.layout_spec.image_slots:
             self._img_mask[a:b] = True
 
         # Causal mask [512, 512] is 100% CONSTANT across all prompts (right-padding only!)
@@ -578,9 +709,9 @@ class GR00TN17Formatter:
 
         self._text_cache: "OrderedDict[str, FormattedPrompt]" = OrderedDict()
         self._resize_cache: Dict[Tuple[int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
-        # Pre-populate canonical DROID resolutions (180x320, 720x1280)
-        for hw in ((180, 320), (360, 640), (720, 1280)):
-            self._get_resize_mats(hw[0], hw[1])
+        if not self.is_libero:
+            for hw in ((180, 320), (360, 640), (720, 1280)):
+                self._get_resize_mats(hw[0], hw[1])
 
     def _get_resize_mats(self, h: int, w: int) -> Tuple[torch.Tensor, torch.Tensor]:
         key = (int(h), int(w))
@@ -589,9 +720,9 @@ class GR00TN17Formatter:
             scale = self.spec.shortest_edge / float(min(h, w))
             mid_h, mid_w = round(h * scale), round(w * scale)
             rh, rw = _qwen2vl_smart_resize(mid_h, mid_w)
-            if (rh, rw) != IMAGE_HW_RESIZED:
+            if (rh, rw) != self.layout_spec.image_hw_resized:
                 raise ValueError(
-                    f"Frame {h}x{w} resizes to {rh}x{rw} (expected {IMAGE_HW_RESIZED} for DROID 16x28 grid)"
+                    f"Frame {h}x{w} resizes to {rh}x{rw} (expected {self.layout_spec.image_hw_resized} for {self.layout_spec.layout})"
                 )
             mh = (_build_1d_filter(h, mid_h, self.spec.crop_fraction, rh) * (1.0 / 127.5)).contiguous()
             mw = _build_1d_filter(w, mid_w, self.spec.crop_fraction, rw).t().contiguous()
@@ -599,8 +730,59 @@ class GR00TN17Formatter:
             self._resize_cache[key] = mats
         return mats
 
+    def _extract_libero_frames(self, images: Mapping[str, np.ndarray]) -> Tuple[np.ndarray, np.ndarray]:
+        def pick(keys: Tuple[str, ...]) -> np.ndarray:
+            for k in keys:
+                if k in images:
+                    arr = np.asarray(images[k], dtype=np.uint8)
+                    if arr.ndim == 4:
+                        arr = arr[-1]
+                    return np.ascontiguousarray(arr)
+            raise KeyError(f"Expected one of {keys} in images, got {sorted(images)}")
+
+        agent = pick(("image", "observation.images.image", "agentview_rgb"))
+        wrist = pick(("wrist_image", "observation.images.wrist_image", "wrist_rgb"))
+        return agent, wrist
+
+    def _transform_libero_frame(self, frame: np.ndarray) -> np.ndarray:
+        """Exact LeRobot ``_transform_n1_7_image_for_vlm_albumentations`` for LIBERO (256x256, crop 0.95, INTER_AREA)."""
+        se = self.spec.shortest_edge
+
+        def resize_se(im: np.ndarray) -> np.ndarray:
+            h, w = im.shape[:2]
+            m = min(h, w)
+            if m == se:
+                return im
+            sc = se / float(m)
+            return cv2.resize(im, (max(1, int(round(w * sc))), max(1, int(round(h * sc)))), interpolation=cv2.INTER_AREA)
+
+        im = resize_se(frame)
+        cf = self.spec.crop_fraction
+        if 0.0 < cf < 1.0:
+            h, w = im.shape[:2]
+            ch = max(1, int(h * cf))
+            cw = max(1, int(w * cf))
+            top = max(0, (h - ch) // 2)
+            left = max(0, (w - cw) // 2)
+            im = im[top : top + ch, left : left + cw]
+        return resize_se(im)
+
     def format_images(self, images: Mapping[str, np.ndarray]) -> torch.Tensor:
-        """``{cam: (2, H, W, 3) uint8}`` -> ``[1, 1, 1792, 768]`` bf16 folded single-frame patches."""
+        """Format camera images -> ``[1, 1, total_patches, 768]`` bf16 folded single-frame patches."""
+        if self.is_libero:
+            f0, f1 = self._extract_libero_frames(images)
+            arr = np.stack([self._transform_libero_frame(f0), self._transform_libero_frame(f1)], axis=0)  # [2, 256, 256, 3]
+            if arr.shape[1:3] != self.layout_spec.image_hw_resized:
+                raise ValueError(f"Expected resized {self.layout_spec.image_hw_resized}, got {arr.shape[1:3]}")
+            t = torch.from_numpy(arr).permute(0, 3, 1, 2).to(torch.float32) * (1.0 / 127.5) - 1.0
+            yb = t.to(torch.bfloat16)
+            return (
+                yb.reshape(2, 3, 8, 2, 16, 8, 2, 16)
+                .permute(0, 2, 5, 3, 6, 1, 4, 7)
+                .contiguous()
+                .reshape(1, 1, self.layout_spec.total_patches, 768)
+            )
+
         c0 = np.asarray(images[DROID_CAMERAS[0]], dtype=np.uint8)
         c1 = np.asarray(images[DROID_CAMERAS[1]], dtype=np.uint8)
         if c0.shape[0] != FRAMES_PER_CAMERA or c1.shape[0] != FRAMES_PER_CAMERA:
@@ -637,25 +819,28 @@ class GR00TN17Formatter:
             self._text_cache.move_to_end(ins)
             return fp
 
-        prompt_str = build_n17_prompt(ins)
+        ls = self.layout_spec
+        prompt_str = build_n17_prompt(ins, layout_spec=ls)
         ids_raw = self.tok.encode(prompt_str)
         s = len(ids_raw)
-        n_fixed = len(HEADER_IDS) + N_IMAGES * (TOKENS_PER_IMAGE + 2) + len(SUFFIX_IDS)
+        n_fixed = len(HEADER_IDS) + ls.n_images * (ls.tokens_per_image + 2) + len(SUFFIX_IDS)
         n_text = s - n_fixed
-        if n_text < 0 or n_text > L_MAX or s > S_PAD:
-            raise ValueError(f"Instruction token count {n_text} (S={s}) outside DROID budget [0, {L_MAX}] (S_PAD={S_PAD})")
+        max_s = int(self._txt_idx[-1].item()) + 1
+        if n_text < 0 or n_text > ls.l_max or s > max_s or s > S_PAD:
+            raise ValueError(
+                f"Instruction token count {n_text} (S={s}) outside {ls.layout} budget [0, {ls.l_max}] (max_s={max_s})"
+            )
         if tuple(ids_raw[: len(HEADER_IDS)]) != HEADER_IDS or tuple(ids_raw[-len(SUFFIX_IDS) :]) != SUFFIX_IDS:
             raise ValueError("Unexpected prompt header/suffix tokenization")
 
         ids_pad = torch.full((S_PAD,), PAD_TOKEN_ID, dtype=torch.long)
         ids_pad[:s] = torch.tensor(ids_raw, dtype=torch.long)
-        # Verify image slots match static layout
         if not torch.equal(ids_pad == IMAGE_PAD_ID, self._img_mask):
-            raise ValueError("Tokenized image slots do not match static DROID layout")
+            raise ValueError(f"Tokenized image slots do not match static {ls.layout} layout")
 
         rows = self.embed_table[ids_pad].clone()
         rows[self._img_mask] = 0
-        pos3 = mrope_position_ids(ids_pad)
+        pos3 = mrope_position_ids(ids_pad, layout_spec=ls)
         rope = mrope_table_fp32(pos3)
 
         # VL-SA key-valid mask: [1, 1, 32, S_PAD] bf16 (every row identical: 0 for k < S, MASK_NEG for k >= S)
@@ -688,7 +873,9 @@ class GR00TN17Formatter:
             self._text_cache.popitem(last=False)
         return fp
 
-    def format_state(self, state: Mapping[str, Any]) -> torch.Tensor:
+    def format_state(self, state: Any) -> torch.Tensor:
+        if self.is_libero:
+            return encode_state_libero(self.spec, state)
         return encode_state_droid(self.spec, state)
 
     def format_noise(self, noise: Optional[torch.Tensor] = None, seed: Optional[int] = DEFAULT_SEED) -> torch.Tensor:
@@ -703,5 +890,7 @@ class GR00TN17Formatter:
         out[1 : 1 + ACTION_HORIZON, :MAX_ACTION_DIM] = nz[0]
         return out.reshape(1, 1, DIT_M_PAD, ACTION_DIM_PAD).contiguous()
 
-    def decode_actions(self, action_pred_normalized: np.ndarray | torch.Tensor, state: Mapping[str, Any]) -> Dict[str, np.ndarray]:
+    def decode_actions(self, action_pred_normalized: np.ndarray | torch.Tensor, state: Any = None) -> Dict[str, np.ndarray]:
+        if self.is_libero:
+            return decode_actions_libero(self.spec, action_pred_normalized)
         return decode_actions_droid(self.spec, action_pred_normalized, state)

@@ -46,7 +46,9 @@ from .config import (
     GR00TN17CompiledPreset,
     GR00TN17Output,
     GR00TN17RuntimeRequest,
+    get_layout_spec,
     groot_n17_kernel_digest,
+    groot_n17_libero_kernel_digest,
     preset_metadata_dict,
 )
 from .mk_adapter import AdapterMK
@@ -63,6 +65,7 @@ from .preprocess import (
     GR00TN17Formatter,
     GR00TTokenizer,
     build_droid_norm_spec,
+    build_libero_norm_spec,
 )
 from .weights import GR00TN17Weights, load_groot_n17_weights, resolve_tokenizer_path
 
@@ -92,18 +95,28 @@ class GR00TN17Megakernel:
         g = device.compute_with_storage_grid_size()
         gx, gy = int(g.x), int(g.y)
         if preset is None:
-            preset = GR00TN17CompiledPreset(grid_x=gx, grid_y=gy, embodiment=weights.embodiment, embodiment_id=weights.embodiment_id)
+            preset = GR00TN17CompiledPreset(
+                grid_x=gx,
+                grid_y=gy,
+                layout=weights.layout,
+                embodiment=weights.embodiment,
+                embodiment_id=weights.embodiment_id,
+            )
         if (gx, gy) != (preset.grid_x, preset.grid_y):
             raise ValueError(f"Device grid {gx}x{gy} != preset {preset.grid_x}x{preset.grid_y}")
         self.preset = preset
+        self.layout_spec = get_layout_spec(preset.layout)
         self.runtime = GR00TN17RuntimeRequest(num_steps=int(num_steps))
 
-        # Host formatter (fast separable 1D resize + Rust tokenizer + LRU prompt cache + vectorized SE(3) decode)
-        self.norm_spec = build_droid_norm_spec(
-            weights.processor_kwargs, weights.statistics, weights.embodiment, weights.embodiment_id
-        )
+        # Host formatter (DROID or LIBERO-Sim)
+        if weights.is_lerobot:
+            self.norm_spec = build_libero_norm_spec(weights)
+        else:
+            self.norm_spec = build_droid_norm_spec(
+                weights.processor_kwargs, weights.statistics, weights.embodiment, weights.embodiment_id
+            )
         embed_table = weights.get("backbone.model.model.language_model.embed_tokens.weight", torch.bfloat16)
-        self.formatter = GR00TN17Formatter(tokenizer, embed_table, self.norm_spec)
+        self.formatter = GR00TN17Formatter(tokenizer, embed_table, self.norm_spec, layout_spec=self.layout_spec)
 
         fid_str = {0: "LoFi", 2: "HiFi2", 3: "HiFi3", 4: "HiFi4"}
         mm_fid = fid_str[preset.mm_fidelity]
@@ -113,20 +126,34 @@ class GR00TN17Megakernel:
         self.registry = PersistentBufferRegistry()
         rd = weights.reader()
 
-        vw = vision_arena.fold_vision(rd)
-        self.vision = VisionMK(device, vw, fidelity=mlp_fid, mlp_fidelity=mlp_fid, timings=self.timings)
+        vw = vision_arena.fold_vision(rd, layout_spec=self.layout_spec)
+        self.vision = VisionMK(
+            device, vw, layout=self.layout_spec.layout, fidelity=mlp_fid, mlp_fidelity=mlp_fid, timings=self.timings
+        )
         del vw
 
         llm_layers = prefix_arena.extract_llm_layers(rd)
-        self.prefix = PrefixMK(device, llm_layers, fidelity=mlp_fid, mlp_fidelity=mlp_fid, timings=self.timings)
+        self.prefix = PrefixMK(
+            device, llm_layers, layout_spec=self.layout_spec, fidelity=mlp_fid, mlp_fidelity=mlp_fid, timings=self.timings
+        )
         del llm_layers
 
         aw = adapter_arena.extract_adapter_weights(rd)
-        self.adapter = AdapterMK(device, aw, fidelity=mlp_fid, mlp_fidelity=mlp_fid, timings=self.timings)
+        self.adapter = AdapterMK(
+            device, aw, layout_spec=self.layout_spec, fidelity=mlp_fid, mlp_fidelity=mlp_fid, timings=self.timings
+        )
         del aw
 
         dit_host = dit_arena.DiTWeightsHost(rd, lambda k: weights.slot(k))
-        self.dit = DiTMK(device, dit_host, num_steps=int(num_steps), fidelity=mm_fid, mlp_fidelity=mlp_fid, timings=self.timings)
+        self.dit = DiTMK(
+            device,
+            dit_host,
+            layout_spec=self.layout_spec,
+            num_steps=int(num_steps),
+            fidelity=mm_fid,
+            mlp_fidelity=mlp_fid,
+            timings=self.timings,
+        )
 
         for stage_name, stg in (
             ("vision", self.vision),
@@ -139,13 +166,14 @@ class GR00TN17Megakernel:
 
         # Allocate ALL shared fixed-address input / mid / output DRAM buffers BEFORE sealing!
         dram = ttnn.DRAM_MEMORY_CONFIG
+        ls = self.layout_spec
 
         def alloc(name: str, shape: Tuple[int, ...], dtype) -> Any:
             t = ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), dtype, ttnn.TILE_LAYOUT, device, dram)
             return self.registry.register(name, t)
 
         # Request inputs
-        self.buf_pix = alloc("in/pix", (1, 1, TOTAL_PATCHES, 768), ttnn.bfloat16)
+        self.buf_pix = alloc("in/pix", (1, 1, ls.total_patches, 768), ttnn.bfloat16)
         self.buf_text = alloc("in/text", (1, 1, S_PAD, 2048), ttnn.bfloat16)
         self.buf_rope = alloc("in/rope", (1, 1, S_PAD, 256), ttnn.float32)
         self.buf_vl_mask = alloc("in/vl_mask", (1, 1, TILE, S_PAD), ttnn.bfloat16)
@@ -154,12 +182,12 @@ class GR00TN17Megakernel:
         self.buf_noise = alloc("in/noise", (1, 1, DIT_M_PAD, ACTION_DIM_PAD), ttnn.float32)
 
         # Shared inter-stage on-device buffers (zero host round-trip!)
-        self.buf_img = alloc("mid/img", (1, 1, TOTAL_IMAGE_TOKENS, 2048), ttnn.bfloat16)
-        self.buf_deep = [alloc(f"mid/deep{i}", (1, 1, TOTAL_IMAGE_TOKENS, 2048), ttnn.bfloat16) for i in range(3)]
+        self.buf_img = alloc("mid/img", (1, 1, ls.total_image_tokens, 2048), ttnn.bfloat16)
+        self.buf_deep = [alloc(f"mid/deep{i}", (1, 1, ls.total_image_tokens, 2048), ttnn.bfloat16) for i in range(3)]
         self.buf_llm = alloc("mid/llm", (1, 1, S_PAD, 2048), ttnn.bfloat16)
         self.buf_vl = alloc("mid/vl", (1, 1, S_PAD, 2048), ttnn.bfloat16)
         self.buf_kv_img = alloc(
-            "mid/kv_img", (1, 1, adapter_geo.N_IMG_CROSS * adapter_geo.KV_IMG_BLK_T * TILE, TILE), ttnn.bfloat8_b
+            "mid/kv_img", (1, 1, adapter_geo.N_IMG_CROSS * ls.kv_img_blk_tiles * TILE, TILE), ttnn.bfloat8_b
         )
         self.buf_kv_txt = alloc(
             "mid/kv_txt", (1, 1, adapter_geo.N_TXT_CROSS * adapter_geo.KV_TXT_BLK_T * TILE, TILE), ttnn.bfloat8_b
@@ -185,18 +213,20 @@ class GR00TN17Megakernel:
         cls,
         weights: str | Path = DEFAULT_WEIGHTS_REPO,
         *,
-        revision: str = DEFAULT_WEIGHTS_REVISION,
-        embodiment: str = DEFAULT_EMBODIMENT,
+        revision: Optional[str] = None,
+        embodiment: Optional[str] = None,
         tokenizer_dir: Optional[str | Path] = None,
         device: Any = None,
         device_id: int = 0,
         dispatch: Optional[str] = None,
         num_steps: int = DEFAULT_NUM_STEPS,
         mm_fidelity: int = 2,
-        mlp_fidelity: int = 0,
+        mlp_fidelity: Optional[int] = None,
         capture_trace: bool = True,
     ) -> "GR00TN17Megakernel":
         w = load_groot_n17_weights(weights, revision=revision, embodiment=embodiment)
+        if mlp_fidelity is None:
+            mlp_fidelity = 2 if w.layout == "libero_sim" else 0
         tok = GR00TTokenizer(resolve_tokenizer_path(tokenizer_dir))
         owns_dev = device is None
         if device is None:
@@ -205,6 +235,7 @@ class GR00TN17Megakernel:
         preset = GR00TN17CompiledPreset(
             grid_x=int(g.x),
             grid_y=int(g.y),
+            layout=w.layout,
             embodiment=w.embodiment,
             embodiment_id=w.embodiment_id,
             mm_fidelity=int(mm_fidelity),
@@ -226,7 +257,7 @@ class GR00TN17Megakernel:
 
         fp = self.formatter.format_prompt("pick up the object")
         self._upload_prompt(fp)
-        pix0 = torch.zeros(1, 1, TOTAL_PATCHES, 768, dtype=torch.bfloat16)
+        pix0 = torch.zeros(1, 1, self.layout_spec.total_patches, 768, dtype=torch.bfloat16)
         st0 = torch.zeros(1, 1, TILE, STATE_DIM_PAD, dtype=torch.bfloat16)
         nz0 = torch.zeros(1, 1, DIT_M_PAD, ACTION_DIM_PAD, dtype=torch.float32)
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(pix0, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), self.buf_pix)
@@ -470,7 +501,11 @@ class GR00TN17Megakernel:
                 "dit_per_step": round(self.dit.arena_bytes_per_step / 1e6, 2),
                 "dit_total_for_steps": round((self.dit.arena_bytes_per_step * self.runtime.num_steps) / 1e6, 2),
             },
-            "kernel_digest": groot_n17_kernel_digest(),
+            "kernel_digest": (
+                groot_n17_kernel_digest()
+                if self.layout_spec.layout == "droid"
+                else groot_n17_libero_kernel_digest()
+            ),
             "init_timings_s": {k: round(float(v), 3) for k, v in self.timings.items()},
         }
 
