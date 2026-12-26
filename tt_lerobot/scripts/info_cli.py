@@ -34,9 +34,11 @@ def get_tt_sys_info() -> Dict[str, str]:
     except PackageNotFoundError:
         pass
 
+    from tt_lerobot.serve.megakernel_adapter import SUPPORTED_MEGAKERNEL_POLICIES, is_megakernel_available
     from tt_lerobot.serve.tt_pi05_adapter import is_pi05_megakernel_available
 
     megakernel_avail = is_pi05_megakernel_available()
+    avail_mk = sorted(pt for pt in SUPPORTED_MEGAKERNEL_POLICIES if is_megakernel_available(pt))
     info.update(
         {
             "tt-lerobot version": _safe_pkg_status("tt-lerobot"),
@@ -44,6 +46,7 @@ def get_tt_sys_info() -> Dict[str, str]:
             "ttnn available": _safe_pkg_status("ttnn"),
             "ttml available": _safe_pkg_status("ttml"),
             "tt-pi-0.5 megakernel available": str(megakernel_avail),
+            "Blackhole megakernel policies available": f"{len(avail_mk)} ({', '.join(avail_mk)})",
             "TT_METAL_HOME": os.environ.get("TT_METAL_HOME", "<unset>"),
             "TT_VISIBLE_DEVICES": os.environ.get("TT_VISIBLE_DEVICES", "<unset>"),
             "TT_MESH_GRAPH_DESC_PATH": os.environ.get("TT_MESH_GRAPH_DESC_PATH", "<unset>"),

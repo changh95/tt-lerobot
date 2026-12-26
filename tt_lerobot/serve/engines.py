@@ -709,9 +709,21 @@ def attach_tt_inference(
     backend_spec: Optional[str] = None,
     use_tt_vision: bool = True,
     fallback_engine: Any = None,
+    weights_repo: Optional[str] = None,
+    device_id: int = 0,
+    dispatch: Optional[str] = None,
+    **megakernel_kwargs: Any,
 ) -> Any:
-    """Attach the appropriate Blackhole TTML/TTNN or external megakernel inference engine."""
+    """Attach the appropriate Blackhole TTML/TTNN or persistent megakernel inference engine."""
+    from .megakernel_adapter import (
+        MEGAKERNEL_ONLY_POLICIES,
+        TTUniversalMegakernelPolicy,
+        attach_tt_megakernel,
+    )
     from .tt_pi05_adapter import resolve_effective_engine
+
+    if isinstance(policy, TTUniversalMegakernelPolicy):
+        return policy
 
     policy_type = getattr(policy.config, "type", None)
     rtc_cfg = getattr(policy.config, "rtc_config", None)
@@ -750,12 +762,34 @@ def attach_tt_inference(
         from tt_lerobot.rl.sac_ttml import attach_tt_gaussian_actor
 
         return attach_tt_gaussian_actor(policy)
+    if policy_type == "tdmpc":
+        from tt_lerobot.models.tdmpc_ttml import attach_tt_tdmpc
+
+        return attach_tt_tdmpc(policy)
     if policy_type == "pi0":
+        if eff_engine == "megakernel":
+            return attach_tt_megakernel(
+                policy,
+                weights_repo=weights_repo,
+                device_id=device_id,
+                dispatch=dispatch,
+                fallback_engine=fallback_engine,
+                **megakernel_kwargs,
+            )
         eng = TTPI0InferenceEngine(policy, use_tt_vision=use_tt_vision)
         policy.model.sample_actions = eng.sample_actions
         policy._tt_inference_engine = eng
         return eng
     if policy_type == "smolvla":
+        if eff_engine == "megakernel":
+            return attach_tt_megakernel(
+                policy,
+                weights_repo=weights_repo,
+                device_id=device_id,
+                dispatch=dispatch,
+                fallback_engine=fallback_engine,
+                **megakernel_kwargs,
+            )
         eng = TTSmolVLAInferenceEngine(policy, use_tt_vision=use_tt_vision)
         policy.model.sample_actions = eng.sample_actions
         policy._tt_inference_engine = eng
@@ -768,10 +802,24 @@ def attach_tt_inference(
                 policy,
                 backend=backend,
                 backend_spec=backend_spec,
+                checkpoint_path=weights_repo,
                 fallback_engine=fallback_engine,
             )
         eng = TTPI05InferenceEngine(policy, use_tt_vision=use_tt_vision)
         policy.model.sample_actions = eng.sample_actions
         policy._tt_inference_engine = eng
         return eng
+    if policy_type in MEGAKERNEL_ONLY_POLICIES:
+        if eff_engine == "megakernel":
+            return attach_tt_megakernel(
+                policy,
+                weights_repo=weights_repo,
+                device_id=device_id,
+                dispatch=dispatch,
+                **megakernel_kwargs,
+            )
+        raise ValueError(
+            f"Policy type {policy_type!r} uses a modular persistent Blackhole megakernel (no ttml engine). "
+            "Pass engine='megakernel' or engine='auto'."
+        )
     raise ValueError(f"Unsupported policy type for Blackhole inference engine: {policy_type!r}")

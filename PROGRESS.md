@@ -2,6 +2,69 @@
 
 ---
 
+## 2026-12-25 — Full Policy Coverage & Multi-Chip Fabric TP Sprint (Tracks 1, 2 [TP=2 & TP=4], 3, & 5: 28/31 LeRobot Policies + 22 In-Tree Persistent Megakernels)
+
+### Track 1A — `pi05` Megakernel Backport (`changh95/tt-pi-0.5`, digest `f92adcc094d034c6`)
+- Backported single-chip `11×10` persistent megakernel optimizations to `tt-pi-0.5` (`lerobot/pi05_libero_finetuned`):
+  - **`c2_l32_s32`**: `48.84 ms` → **`28.43 ms`** device (`28.80 ms` E2E; Vision `6.34 ms`, Prefix `12.27 ms`, Expert `9.82 ms @ 338.1 GB/s`).
+  - **`c2_l64_s64`**: `52.74 ms` → **`29.30 ms`** device; **`c2_l224_s64`**: `54.62 ms` → **`30.34 ms`**; **`c1_l32_s32`**: `37.14 ms` → **`23.83 ms`**.
+  - **Closed-loop LIBERO-Spatial**: **20/20 (`100.0%`)**, `29.47 ms` median device / `31.25 ms` true E2E across 210 calls; real LIBERO FP32 parity `pcc7@10 mean = 0.999401` (`min = 0.999079`); all 5-RISC ELF rings `75.3–96.4 KiB` (`< 128 KiB` gate).
+
+### Track 3 — Standalone Persistent Megakernels Integrated & Optimized (4 Models)
+1. **Track 3A — `xvla`** (`tt_lerobot/megakernel/xvla/`, `changh95/xvla-base-p150`, digest `aefe824828e8982c`):
+   - 3-stage persistent `XVLA_VISION` (Florence-2 DaViT, `28.91 ms`) + `XVLA_PREFIX` (12L BART, `1.22 ms`) + `XVLA_ACTION_LOOP` (24L SoftPromptedTransformer `N=10`, `49.53 ms`): **`5,056 ms` hybrid → `79.67 ms`** (`63.5×`, `82.76 ms` E2E, `75.37 ms` at `l32`), `PCC_20d = 0.999990`, **20/20 (`100.0%`)** LIBERO-Spatial, all ELF rings `52.1–77.5 KiB`.
+2. **Track 3B — `vla_jepa`** (`tt_lerobot/megakernel/vla_jepa/`, `changh95/vla-jepa-base-p150`, digest `473984a637acb8ae`):
+   - 3-stage 8-bank `bfp8` `VISION` (`4.04 ms`) + `PREFIX` (`6.55 ms @ 228.7 GB/s`) + `EXPERT` (`2.82 ms @ 175.8 GB/s` @ `N=4`): **`22.50 ms` bf16 → `13.09 ms`** device / **`14.67 ms` E2E** (`c2_b224_n4`), `PCC = 0.9994–0.9996`, **20/20 (`100.0%`)** LIBERO-Spatial, all ELF rings `61.9–80.6 KiB`.
+3. **Track 3C — `groot` (`groot_n17`)** (`tt_lerobot/megakernel/groot_n17/`, `changh95/GR00T-N1.7-3B-p150`, digest `ade40533df8aedb1`):
+   - 4-stage unified Metal trace `GR00T_VISION` (`9.24 ms`) + `GR00T_PREFIX` (`4.89 ms`) + `GR00T_ADAPTER` (`1.81 ms`) + `GR00T_DIT` (`10.94 ms @ 354.7 GB/s`): **`57.0 ms` → `26.72 ms`** device / **`29.99 ms` E2E (`33.3 Hz`)**, `PCC = 0.999978` (physical `0.999641`), **12/12 DROID multi-obs PASS** (`min phys PCC = 0.99854`), all ELF rings `68.6–87.2 KiB`.
+4. **Track 3D — `rdt2`** *(bonus 4.75B stereo bimanual VLA)* (`tt_lerobot/megakernel/rdt2/`, `changh95/rdt2-base-p150`, digest `bfcaea64e9168fe9`):
+   - 3-stage `RDT2_VISION` (`14.51 ms`) + `RDT2_PREFIX` (`12.42–13.00 ms`, uniform `rpb=2`) + `RDT2_EXPERT` (`4.34–4.42 ms` @ `N=5`): **`71.6–80.2 ms` → `30.45–31.03 ms`** (`2.35–2.58×`, `32.38 ms` E2E), **`b512` 30/30 stress with ZERO hangs**, `PCC = 0.999995`, bit-exact determinism, all ELF rings `82.9–102.9 KiB`.
+
+### Track 5 — All 6 Remaining Ungated LeRobot v0.7.1 Policies
+1. **Track 5A — `fineart_vla`** (`tt_lerobot/megakernel/fineart_vla/`, digest `360c443d762d0d76`):
+   - Unified 4-stage hierarchical System 1 + System 2 megakernel on 1 chip: System 1 **`44.89 ms`** (3-cam `c3_l32_s64`, `min PCC_14 = 0.999495`), System 2 **`6.10 ms/tok @ 437.6 GB/s`** with full 257,152-vocab on-device `bfp8` `lm_head`, **5/5 (`50/50 = 100%`) exact subtask tokens**, all ELF rings `80.5–89.1 KiB`.
+2. **Track 5B — `tdmpc`** (`tt_lerobot/models/tdmpc_ttml.py`, `tests/test_tdmpc_parity.py` 4/4 PASS):
+   - Native Blackhole `ttml` Train + Vectorized CEM/MPPI Inference wired into `tt-lerobot-train --policy.type=tdmpc` (`SUPPORTED_TT_POLICIES` = 8) & `attach_tt_inference`: keypoints & image fwd PCC `0.99998–1.00000`, grad PCC `0.99979–0.999995`, `0.0` round-trip diff; PushT keypoints 1,500-step `BS=256` **`3,685 samples/s`** (`18,425 transitions/s`, loss `4.344 → 0.052`); 563-trajectory CEM **`28.21 ms`** bf16 (`38.34 ms` fp32, **`4.56×`** vs CPU `161.71 ms`, `estimate_value PCC = 0.999991`, `cem_mean PCC = 0.999647`), closed-loop PushT eval verified.
+3. **Track 5C — `nat_vla`** (`tt_lerobot/megakernel/nat_vla/`, digest `915bd15eaaf284e6`):
+   - 3-stage `NAT_VISION` (12L SigLIP2, `3.05 ms`) + `NAT_PREFIX` (16L LFM2-350M Hybrid 10 ShortConv + 6 FullAttn, `3.55 ms`) + `NAT_DECODE` (14 NAT tokens in `21.63 ms = 1.55 ms/tok @ 379.2 GB/s`): **`28.20 ms`** b128 (`27.52 ms` b64, **`28.9×`** VLM / `18.1×` E2E vs CPU), **69/70 exact FP32 tokens** (`min action PCC = 0.999951`), all ELF rings `49.8–54.3 KiB`.
+4. **Track 5D — `eo1`** (`tt_lerobot/megakernel/eo1/`, digest `5dad4f853b31704d`):
+   - 3.8B unified Qwen2.5-VL-3B sharing ONE 3.01 GB 36L backbone arena across Prefix & Denoise: **`118.75 ms`** @ `N=10` (`8.47 ms/step @ 355.7 GB/s`, **`76.9×`** vs CPU fp32 / `21.4×` vs bf16), 5/5 obs PASS (`PCC 0.9983–0.9997`), bit-exact cross-bucket invariance, all ELF rings `73.2–98.3 KiB`.
+5. **Track 5E — `wall_oss_05`** (`tt_lerobot/megakernel/wall_oss_05/`, digest `4cfe351d481005d5`):
+   - 4.1B 36L Hard-Routed 2-Expert MoT with zero-padding 64-tile ViT: **`55.36 ms`** @ `N=10` (`56.53 ms` E2E, Expert `13.86 ms @ 314.7 GB/s`, **`63.3×`** vs CPU), **16/16 PASS** (`PCC 0.9983–0.9998`), all ELF rings `67.0–106.3 KiB`.
+6. **Track 5F — `lingbot_vla_v2`** (`tt_lerobot/megakernel/lingbot_vla_v2/`, digest `f8d000a3b952a7b2`):
+   - 6.38B 36L Qwen3-VL-4B + 32-expert top-4 Sparse-MoE AdaRMS Expert with dynamic active-expert DRAM skipping: **`144.69 ms`** @ `N=10` (`145.62 ms` E2E, **`70.1×`** vs CPU `10,208.5 ms`), **15/15 PASS** (`min canon PCC = 0.999893`, `min raw14d PCC = 0.999378`), all ELF rings `59.3–99.7 KiB`.
+
+### Track 2 — Multi-Chip Persistent Fabric TP World Action Models (`1×2` `p300c` & `1×4` `p300x2` Verified!)
+- **`fabric_tp`** (`tt_lerobot/megakernel/fabric_tp/`, digest `b0098676ad66fd1a`): Reusable in-kernel L1-to-L1 Blackhole Fabric AllReduce library hitting **`116.63 GB/s`** bidirectional on `1×2` (`FABRIC_1D`, `40.46 µs/AR`) and **`330.46 GB/s`** aggregate ETH wire BW on `1×4` (`FABRIC_2D_TORUS_X`, `77.13–114.23 µs/AR`, `0.0` diff across 50 sealed Metal trace replays).
+- **Track 2A & 2D — `cosmos3_nano_tp`** (`68a094ec89402037`): `713.6 → 470.6 ms` (`TP=2`, `8.06 GiB/chip`, 19/20) → **`386.96 ms` dev / `390.12 ms` E2E (`TP=4`, `130.6 ms` @ `N=10`, `4.65 GiB/chip`, `1.84×`, `20/20 = 100.0%` LIBERO-Spatial)**.
+- **Track 2B & 2D — `lingbot_va_tp`** (`8026d694d193541e`): `404.5 → 273.6 ms` (`TP=2`, `3.55 GiB/chip`, 19/20) → **`238.27 ms` dev / `249.45 ms` E2E (`TP=4`, `15.59 ms/act`, `204.0 ms` `kv=14`, `2.23 GiB/chip`, `19/20 = 95.0%` LIBERO-10)**.
+- **Track 2C & 2D — `longwam_tp`** (`887e23c234cedc3c`): `279.1 → 213.3 ms` (`TP=2`, `3.88 GiB/chip`, 19/20) → **`202.30 ms` dev / `210.97 ms` E2E (`TP=4`, `128.1 ms` v0, Dual-Pair H-Halo 3D VAE `25.28 ms`, `2.35 GiB/chip`, `19/20 = 95.0%` LIBERO-Spatial)**.
+
+### Pure-CPU Integration & Zero-UMD Verification
+- Wired all **22** single-chip persistent megakernels + **4** multi-chip TP packages into `tt_lerobot/megakernel/registry.py` (`MEGAKERNEL_CATALOG`, `MULTICHIP_TP_CATALOG`), `tt_lerobot/serve/megakernel_adapter.py` (`MEGAKERNEL_POLICY_SPECS`, `TTUniversalMegakernelPolicy`), and `tests/test_cpu_unit.py` (strict Zero-UMD import verified across all 26 megakernel/TP packages + serving/CLI stack).
+
+---
+
+## 2026-12-24 — Single-Chip Persistent Megakernel Optimization Pass (`megakernel-opt-v2`, `9e4b524`, 1.8×–4.6× E2E, 246/260 LIBERO)
+
+### Completed (All 13 Original Persistent Megakernels Optimized on `11×10` Scalable Grid)
+Single-chip Blackhole kernel optimization pass (8-bank `bfp8` arenas, zero-global-barrier continuous depth-4 `trid` streaming, on-device Blackhole Wan2.2 2D/3D VAE encoders, `< 128 KiB` 5-RISC ELF ring gates) lifting combined 20-episode closed-loop LIBERO accuracy from `244/260 (93.8%)` → **`246/260 (94.6%)`**:
+1. **`smolvla`** (`e94fccfeb5081e42`): `28.70 → 11.45 ms` (`13.89 ms` E2E, Expert `307.8 GB/s`), **18/20 (`90.0%`)** Spatial.
+2. **`lawam`** (`9e5335d39a386179`): `34.34 → 16.84 ms` (`17.89 ms` E2E, DiT `336.5 GB/s`), **20/20 (`100.0%`)** Spatial.
+3. **`g05`** (`ee9ba9416e86cc9e`): `56.18 → 26.55 ms` (`28.45 ms` E2E, Expert `362.3 GB/s`), **19/20 (`95.0%`)** Spatial.
+4. **`pi0`** (`522bb464a74b57ac`): `54.08 → 28.16 ms` (`27.03` s32, `29.12 ms` E2E, Expert `330–360 GB/s`), **17/20 (`85.0%`)** Spatial.
+5. **`evo1`** (`cb9a9bb3f9016a56`): `97.72 → 35.83 ms` (`22.12 ms` @ `N=10`, K_POOL `~395 GB/s`), **20/20 (`100.0%`)** Spatial.
+6. **`molmoact2`** (`d970f30e26c5017f`): `118.59 → 50.07 ms` (`52.54 ms` E2E, Expert `274.6 GB/s`), **19/20 (`95.0%`)** Spatial.
+7. **`dm05`** (`bee8054413d6d5f6`): `159.39 → 58.97 ms` (`61.36 ms` E2E, Expert `351.3 GB/s`), **20/20 (`100.0%`)** Spatial.
+8. **`fastwam`** (`eb06570a8d4b115b`): `158.56 → 61.73 ms` (VAE `48.1 → 5.26 ms` `9.14×`, Act `286.5 GB/s`), **17/20 (`85.0%`)** Spatial.
+9. **`cosmos3_edge`** (`59cc107f90cdd2b4`): E2E `498 → 173.1 ms` (`170.34 ms` dev, BH VAE `4.17 ms` `28.9×`, `391–405 GB/s`), **19/20 (`95.0%`)** Spatial.
+10. **`pi0_fast`** (`84862d19eaed0f1a`): `334.30 → 188.47 ms` (`4.93 ms/tok @ 428.7 GB/s`, on-device `lm_head`), **19/20 (`95.0%`)** Spatial.
+11. **`longwam`** (`855bac08798b2c46`): `937.06 → 279.11 ms` (3D VAE `476.9 → 40.7 ms` `11.71×`), **19/20 (`95.0%`)** Spatial.
+12. **`lingbot_va`** (`e362cd34f21ef957`): E2E `1,770 → 381.9–411.7 ms` (BH 3D VAE `35.3 ms` `33.8×`), **20/20 (`100.0%`)** LIBERO-10.
+13. **`cosmos3_nano`** (`67249baf824d7848`): E2E `1,476 → 716.7 ms` (`713.62 ms` dev, BH VAE `4.26 ms`, `320.2 GB/s` & `177 TF`), **19/20 (`95.0%`)** Spatial.
+
+---
+
 ## 2026-12-22 — Modular Persistent Megakernel Catalog (`megakernel-catalog-v1`, 13 VLA & World/Video Action Models Published to HF)
 
 ### Completed (4-Chip Parallel Build & Real MuJoCo LIBERO Closed-Loop Verification)

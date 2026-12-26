@@ -1,9 +1,9 @@
-"""Zero-UMD catalog of all 13 modular persistent Blackhole ``ttnn.generic_op`` megakernels in ``tt_lerobot``."""
+"""Zero-UMD catalog of all 22 modular persistent Blackhole ``ttnn.generic_op`` megakernels & 4 Fabric TP packages."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -18,6 +18,24 @@ class MegakernelCatalogEntry:
     kernel_digest: str
     stages: Tuple[str, ...]
     package_subdir: str
+
+
+@dataclass(frozen=True)
+class MultiChipTPCatalogEntry:
+    name: str
+    policy_type: str  # "fabric_tp" for shared library, else base policy_type
+    kind: str  # "library" | "wam_tp"
+    tp_sizes: Tuple[int, ...]
+    demo_weights: str
+    suite: str
+    success_str: str
+    tp2_median_ms: Optional[float]
+    tp2_e2e_ms: Optional[float]
+    dram_gib_per_chip_tp2: Optional[float]
+    kernel_digest: str
+    stages: Tuple[str, ...]
+    package_subdir: str
+    notes: str = ""
 
 
 MEGAKERNEL_CATALOG: Dict[str, MegakernelCatalogEntry] = {
@@ -176,5 +194,187 @@ MEGAKERNEL_CATALOG: Dict[str, MegakernelCatalogEntry] = {
         kernel_digest="67249baf824d7848",
         stages=("C3N_VAE_ENC", "C3N_PREFIX", "C3N_GEN_DENOISE"),
         package_subdir="cosmos3_nano",
+    ),
+    "xvla": MegakernelCatalogEntry(
+        policy_type="xvla",
+        family="vla",
+        hf_repo="changh95/xvla-base-p150",
+        demo_weights="lerobot/xvla-libero",
+        suite="libero_spatial",
+        success_str="20/20 (100.0%)",
+        median_ms=79.67,
+        kernel_digest="aefe824828e8982c",
+        stages=("XVLA_VISION", "XVLA_PREFIX", "XVLA_ACTION_LOOP"),
+        package_subdir="xvla",
+    ),
+    "vla_jepa": MegakernelCatalogEntry(
+        policy_type="vla_jepa",
+        family="vla",
+        hf_repo="changh95/vla-jepa-base-p150",
+        demo_weights="lerobot/VLA-JEPA-LIBERO",
+        suite="libero_spatial",
+        success_str="20/20 (100.0%)",
+        median_ms=13.09,
+        kernel_digest="473984a637acb8ae",
+        stages=("VISION", "PREFIX", "EXPERT"),
+        package_subdir="vla_jepa",
+    ),
+    "groot": MegakernelCatalogEntry(
+        policy_type="groot",
+        family="vla",
+        hf_repo="changh95/GR00T-N1.7-3B-p150",
+        demo_weights="nvidia/GR00T-N1.7-3B",
+        suite="droid_parity",
+        success_str="12/12 DROID PASS (PCC=0.999978)",
+        median_ms=26.72,
+        kernel_digest="ade40533df8aedb1",
+        stages=("GR00T_VISION", "GR00T_PREFIX", "GR00T_ADAPTER", "GR00T_DIT"),
+        package_subdir="groot_n17",
+    ),
+    "rdt2": MegakernelCatalogEntry(
+        policy_type="rdt2",
+        family="vla",
+        hf_repo="changh95/rdt2-base-p150",
+        demo_weights="robotics-diffusion-transformer/RDT2-FM",
+        suite="umi_stereo_parity",
+        success_str="PASS (PCC=0.999995, b512 30/30)",
+        median_ms=30.45,
+        kernel_digest="bfcaea64e9168fe9",
+        stages=("RDT2_VISION", "RDT2_PREFIX", "RDT2_EXPERT"),
+        package_subdir="rdt2",
+    ),
+    "fineart_vla": MegakernelCatalogEntry(
+        policy_type="fineart_vla",
+        family="vla",
+        hf_repo="changh95/fineart-vla-p150",
+        demo_weights="lerobot/FineART-VLA-subtask-midtrained",
+        suite="aloha_sys1_sys2_parity",
+        success_str="Sys1 PCC>=0.9995, Sys2 5/5 (50/50 tok)",
+        median_ms=44.89,
+        kernel_digest="360c443d762d0d76",
+        stages=("VISION", "PREFIX", "FINEART_EXPERT", "SUBTASK_DECODE"),
+        package_subdir="fineart_vla",
+    ),
+    "nat_vla": MegakernelCatalogEntry(
+        policy_type="nat_vla",
+        family="vla",
+        hf_repo="changh95/nat-vla-450m-p150",
+        demo_weights="ahad-j/nat-vla-450m",
+        suite="nat_decode_parity",
+        success_str="69/70 exact FP32 tok (PCC>=0.99995)",
+        median_ms=28.20,
+        kernel_digest="915bd15eaaf284e6",
+        stages=("NAT_VISION", "NAT_PREFIX", "NAT_DECODE"),
+        package_subdir="nat_vla",
+    ),
+    "eo1": MegakernelCatalogEntry(
+        policy_type="eo1",
+        family="vla",
+        hf_repo="changh95/eo1-base-p150",
+        demo_weights="lerobot/eo1-base",
+        suite="eo1_parity",
+        success_str="5/5 obs PASS (PCC 0.9983-0.9997)",
+        median_ms=118.75,
+        kernel_digest="5dad4f853b31704d",
+        stages=("EO1_VISION", "EO1_PREFIX", "EO1_DENOISE_LOOP"),
+        package_subdir="eo1",
+    ),
+    "wall_oss_05": MegakernelCatalogEntry(
+        policy_type="wall_oss_05",
+        family="vla",
+        hf_repo="changh95/wall-oss-05-p150",
+        demo_weights="lerobot/wall-oss-0.5",
+        suite="wall_oss_05_parity",
+        success_str="16/16 PASS (PCC 0.9983-0.9998)",
+        median_ms=55.36,
+        kernel_digest="4cfe351d481005d5",
+        stages=("W05_VISION", "W05_PREFIX", "W05_EXPERT"),
+        package_subdir="wall_oss_05",
+    ),
+    "lingbot_vla_v2": MegakernelCatalogEntry(
+        policy_type="lingbot_vla_v2",
+        family="vla",
+        hf_repo="changh95/lingbot-vla-v2-p150",
+        demo_weights="lerobot/lingbot_vla_v2_robotwin",
+        suite="robotwin_parity",
+        success_str="15/15 PASS (min PCC=0.999893)",
+        median_ms=144.69,
+        kernel_digest="f8d000a3b952a7b2",
+        stages=("LBV2_VISION", "LBV2_PREFIX", "LBV2_EXPERT"),
+        package_subdir="lingbot_vla_v2",
+    ),
+}
+
+
+MULTICHIP_TP_CATALOG: Dict[str, MultiChipTPCatalogEntry] = {
+    "fabric_tp": MultiChipTPCatalogEntry(
+        name="fabric_tp",
+        policy_type="fabric_tp",
+        kind="library",
+        tp_sizes=(2, 4),
+        demo_weights="",
+        suite="fabric_allreduce_microbench",
+        success_str="1x2: 116.63 GB/s (40.5 us); 1x4: 330.46 GB/s agg ETH (114.2 us, 0.0 diff x50)",
+        tp2_median_ms=None,
+        tp2_e2e_ms=None,
+        dram_gib_per_chip_tp2=None,
+        kernel_digest="b0098676ad66fd1a",
+        stages=("FABRIC_ALLREDUCE",),
+        package_subdir="fabric_tp",
+        notes="Reusable Blackhole in-kernel L1-to-L1 Fabric AllReduce library verified for both 1x2 FABRIC_1D and 1x4 FABRIC_2D_TORUS_X persistent TP megakernels.",
+    ),
+    "cosmos3_nano_tp": MultiChipTPCatalogEntry(
+        name="cosmos3_nano_tp",
+        policy_type="cosmos3_nano",
+        kind="wam_tp",
+        tp_sizes=(2, 4),
+        demo_weights="lerobot/Cosmos3-Nano-Policy-LIBERO",
+        suite="libero_spatial",
+        success_str="TP=2: 19/20 (95.0%) | TP=4: 20/20 (100.0%)",
+        tp2_median_ms=470.62,
+        tp2_e2e_ms=473.72,
+        dram_gib_per_chip_tp2=8.06,
+        kernel_digest="68a094ec89402037",
+        stages=("C3N_VAE_ENC", "C3N_PREFIX_TP", "C3N_GEN_DENOISE_TP"),
+        package_subdir="cosmos3_nano_tp",
+        notes="1x2: 470.6 ms dev / 473.7 ms E2E (8.06 GiB/chip, 19/20). 1x4 p300x2: 386.96 ms dev / 390.12 ms E2E (1.84x vs 1-chip, 130.6 ms @ N=10, 4.65 GiB/chip, 20/20).",
+    ),
+    "lingbot_va_tp": MultiChipTPCatalogEntry(
+        name="lingbot_va_tp",
+        policy_type="lingbot_va",
+        kind="wam_tp",
+        tp_sizes=(2, 4),
+        demo_weights="lerobot/lingbot_va_libero_long",
+        suite="libero_10",
+        success_str="TP=2: 19/20 (95.0%) | TP=4: 19/20 (95.0%)",
+        tp2_median_ms=273.55,
+        tp2_e2e_ms=281.81,
+        dram_gib_per_chip_tp2=3.55,
+        kernel_digest="8026d694d193541e",
+        stages=(
+            "LVA_TP_VAE_ENC",
+            "LVA_TP_VIDEO_LOOP",
+            "LVA_TP_ACTION_LOOP",
+            "LVA_TP_VIDEO_COMMIT",
+            "LVA_TP_ACTION_COMMIT",
+        ),
+        package_subdir="lingbot_va_tp",
+        notes="1x2: 273.6 ms dev / 281.8 ms E2E (3.55 GiB/chip, 19/20). 1x4 p300x2: 238.27 ms dev / 249.45 ms E2E (15.59 ms/act, 204.0 ms kv=14, 2.23 GiB/chip, 19/20).",
+    ),
+    "longwam_tp": MultiChipTPCatalogEntry(
+        name="longwam_tp",
+        policy_type="longwam",
+        kind="wam_tp",
+        tp_sizes=(2, 4),
+        demo_weights="Efficient-Large-Model/Long-WAM-LIBERO-IDM-LeRobot",
+        suite="libero_spatial",
+        success_str="TP=2: 19/20 (95.0%) | TP=4: 19/20 (95.0%)",
+        tp2_median_ms=213.32,
+        tp2_e2e_ms=220.65,
+        dram_gib_per_chip_tp2=3.88,
+        kernel_digest="887e23c234cedc3c",
+        stages=("LW_VAE_ENC_TP", "LW_CLEAN_PREFILL_TP", "LW_VIDEO_IMAGINE_TP", "LW_ACTION_LOOP_TP"),
+        package_subdir="longwam_tp",
+        notes="1x2: 213.3 ms dev / 220.7 ms E2E (3.88 GiB/chip, 19/20). 1x4 p300x2: 202.30 ms dev / 210.97 ms E2E (128.1 ms v0, Dual-Pair H-Halo VAE 25.28 ms, 2.35 GiB/chip, 19/20).",
     ),
 }

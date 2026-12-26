@@ -2,7 +2,7 @@
 
 Accepts the **exact same CLI flags and YAML configs** as upstream ``lerobot-train``
 (``@parser.wrap()`` over ``lerobot.configs.train.TrainPipelineConfig``):
-  - ``--policy.type=act|diffusion|smolvla|pi0|pi05|vqbet|multi_task_dit`` (or ``--policy.path=...``)
+  - ``--policy.type=act|diffusion|smolvla|pi0|pi05|vqbet|multi_task_dit|tdmpc`` (or ``--policy.path=...``)
   - ``--dataset.repo_id=...``, ``--dataset.episodes=...``, ``--dataset.exclude_episodes=...``,
     ``--dataset.streaming=true``, ``--dataset.eval_split=0.1``, ``--dataset.image_transforms.enable=true``
   - ``--parallelism.dp_replicate=4`` (4-chip DDP) or ``--parallelism.dp_shard=4`` (4-chip FSDP)
@@ -66,6 +66,7 @@ SUPPORTED_TT_POLICIES = (
     "pi05",
     "vqbet",
     "multi_task_dit",
+    "tdmpc",
 )
 
 _LEGACY_SMOLVLA_FLAGS = frozenset(
@@ -170,6 +171,21 @@ def _compute_delta_timestamps(policy_cfg: Any, ds_meta: LeRobotDatasetMetadata, 
         dt[ACTION] = [i / fps for i in range(1 - n_obs, 1 - n_obs + n_act)]
         return dt
 
+    if ptype == "tdmpc":
+        from lerobot.utils.constants import REWARD
+
+        horizon = int(getattr(policy_cfg, "horizon", 5))
+        obs_ts = [i / fps for i in range(horizon + 1)]
+        act_ts = [i / fps for i in range(horizon)]
+        for feat_key in (policy_cfg.input_features or {}):
+            src_key = inv_rename.get(feat_key, feat_key)
+            if src_key in ds_meta.features:
+                dt[src_key] = obs_ts
+        dt[ACTION] = act_ts
+        if REWARD in ds_meta.features:
+            dt[REWARD] = act_ts
+        return dt
+
     return {ACTION: [i / fps for i in range(int(getattr(policy_cfg, "chunk_size", 1)))]}
 
 
@@ -211,6 +227,7 @@ class _PolicyTrainingAdapter:
         host_params: Optional[Dict[str, torch.nn.Parameter]] = None,
         host_opt: Optional[torch.optim.Optimizer] = None,
         cleanup_fn: Optional[Callable[[], None]] = None,
+        post_step_fn: Optional[Callable[[], None]] = None,
     ) -> None:
         self.pt_policy = pt_policy
         self.tt_model = tt_model
@@ -220,6 +237,7 @@ class _PolicyTrainingAdapter:
         self.host_params = host_params or {}
         self.host_opt = host_opt
         self.cleanup_fn = cleanup_fn
+        self.post_step_fn = post_step_fn
 
 
 def _build_adapter(
@@ -559,6 +577,44 @@ def _build_adapter(
             host_params=host_params, host_opt=host_opt,
         )
 
+    if ptype == "tdmpc":
+        from tt_lerobot.models.tdmpc_ttml import (
+            TDMPCTOLDTTML,
+            TDMPCTOLDTTMLConfig,
+            compute_tdmpc_loss,
+        )
+
+        tt_model = TDMPCTOLDTTML(TDMPCTOLDTTMLConfig.from_tdmpc_policy(pt_policy), include_target=True)
+        tt_model.load_from_tdmpc_policy(pt_policy)
+        run_model = _finalize_model(tt_model)
+        host_params = {}
+        host_opt = None
+        if pt_policy.config.image_features and lora_rank == 0:
+            conv_stem = pt_policy.model._encoder.image_enc_layers[:9]
+            conv_stem.train()
+            host_params = {f"image_conv.{n}": p for n, p in conv_stem.named_parameters() if p.requires_grad}
+            host_opt = torch.optim.AdamW(list(host_params.values()), lr=lr, weight_decay=weight_decay)
+
+        def _step(proc_batch, sw, is_train):
+            return compute_tdmpc_loss(
+                tt_model,
+                pt_policy,
+                proc_batch,
+                dp_mapper=dp_mapper,
+                chips=chips,
+                grad_composer=grad_composer,
+                sample_weights=sw,
+                is_train=is_train,
+            )
+
+        return _PolicyTrainingAdapter(
+            pt_policy, tt_model, run_model,
+            forward_and_loss=_step,
+            export_fn=lambda: tt_model.export_to_tdmpc_policy(pt_policy),
+            host_params=host_params, host_opt=host_opt,
+            post_step_fn=lambda: tt_model.update_target_ema(pt_policy=pt_policy),
+        )
+
     raise ValueError(
         f"Unsupported policy.type={ptype!r} for Blackhole tt-lerobot-train. "
         f"Supported: {', '.join(SUPPORTED_TT_POLICIES)}"
@@ -838,6 +894,8 @@ def train_unified(cfg: TrainPipelineConfig) -> Dict[str, Any]:
                 if grad_clip > 0 and adapter.host_params:
                     torch.nn.utils.clip_grad_norm_(list(adapter.host_params.values()), grad_clip)
                 adapter.host_opt.step()
+            if adapter.post_step_fn is not None:
+                adapter.post_step_fn()
             lr_scheduler.step()
             if ema is not None:
                 ema.update(step + 1, trainable, host_params=adapter.host_params, chips=chips, composer=loss_composer)

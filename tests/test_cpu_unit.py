@@ -112,22 +112,54 @@ def test_megakernel_adapter_rtc_fallback_routing():
 
 
 def test_resolve_effective_engine_auto_and_rtc_failfast():
-    # auto picks megakernel for pi05 chunk-only (when tt-pi-0.5 is present), ttml for rtc_trained / others
-    assert resolve_effective_engine("smolvla", "auto") == "ttml"
-    assert resolve_effective_engine("act", "auto") == "ttml"
-    assert resolve_effective_engine("pi05", "auto", rtc_trained=True) == "ttml"
+    from tt_lerobot.megakernel import MEGAKERNEL_CATALOG
+    from tt_lerobot.serve.megakernel_adapter import (
+        MEGAKERNEL_ONLY_POLICIES,
+        SUPPORTED_MEGAKERNEL_POLICIES,
+        TTML_RTC_POLICIES,
+        is_megakernel_available,
+    )
+    from tt_lerobot.train.unified_train import SUPPORTED_TT_POLICIES
+
+    assert len(MEGAKERNEL_CATALOG) == 22
+    assert len(SUPPORTED_MEGAKERNEL_POLICIES) == 23
+    assert SUPPORTED_MEGAKERNEL_POLICIES == frozenset({"pi05", *MEGAKERNEL_CATALOG.keys()})
+    assert "tdmpc" in SUPPORTED_TT_POLICIES
+    assert len(SUPPORTED_TT_POLICIES) == 8
+
+    # auto picks megakernel for all 22 in-tree megakernels (chunk-only) + pi05 when available
+    for pt in MEGAKERNEL_CATALOG:
+        assert is_megakernel_available(pt) is True
+        assert resolve_effective_engine(pt, "auto") == "megakernel"
+        assert resolve_effective_engine(pt, "megakernel") == "megakernel"
     assert resolve_effective_engine("pi05", "auto", rtc_trained=False, backend_spec="dummy:Class") == "megakernel"
 
-    # Explicit megakernel + rtc_trained without fallback or custom backend fails fast with actionable message
+    # Non-megakernel policies stay on ttml under auto, and fail fast under explicit megakernel
+    for non_mk in ("act", "diffusion", "vqbet", "multi_task_dit", "tdmpc"):
+        assert is_megakernel_available(non_mk) is False
+        assert resolve_effective_engine(non_mk, "auto") == "ttml"
+        with pytest.raises(ValueError, match="engine='megakernel' supports"):
+            resolve_effective_engine(non_mk, "megakernel")
+
+    # RTC routes auto -> ttml for all 3 ttml-RTC policies (pi05, pi0, smolvla)
+    for rtc_pt in TTML_RTC_POLICIES:
+        assert resolve_effective_engine(rtc_pt, "auto", rtc_trained=True) == "ttml"
+        assert resolve_effective_engine(rtc_pt, "auto", rtc_enabled=True) == "ttml"
+
+    # Megakernel-only policies reject RTC cleanly under auto too
+    for mk_only in sorted(MEGAKERNEL_ONLY_POLICIES):
+        with pytest.raises(ValueError, match="RTC is not supported"):
+            resolve_effective_engine(mk_only, "auto", rtc_enabled=True)
+
+    # Explicit megakernel + rtc_trained/rtc_enabled without fallback or custom backend fails fast with actionable message
     with pytest.raises(ValueError, match="TT_LEROBOT_ENGINE='ttml'"):
         resolve_effective_engine("pi05", "megakernel", rtc_trained=True)
-
-    # Explicit megakernel for non-pi05 policy fails fast
-    with pytest.raises(ValueError, match="only supports policy type 'pi05'"):
-        resolve_effective_engine("smolvla", "megakernel")
+    with pytest.raises(ValueError, match="TT_LEROBOT_ENGINE='ttml'"):
+        resolve_effective_engine("smolvla", "megakernel", rtc_enabled=True)
 
     # Explicit megakernel + rtc_trained WITH fallback succeeds
     assert resolve_effective_engine("pi05", "megakernel", rtc_trained=True, has_fallback=True) == "megakernel"
+    assert resolve_effective_engine("smolvla", "megakernel", rtc_enabled=True, has_fallback=True) == "megakernel"
 
 
 def test_split_train_eval_episodes_and_ema_schedules():
@@ -235,17 +267,223 @@ def test_all_7_upstream_schedulers_and_6_optimizers_exact():
 
 
 def test_megakernel_catalog_zero_umd_and_kernel_sources_present():
-    from tt_lerobot.megakernel import MEGAKERNEL_CATALOG
+    from tt_lerobot.megakernel.common import kernel_source_digest
+    from tt_lerobot.megakernel.registry import MEGAKERNEL_CATALOG, MULTICHIP_TP_CATALOG
 
     mk_root = Path(__file__).resolve().parents[1] / "tt_lerobot" / "megakernel"
-    assert len(MEGAKERNEL_CATALOG) == 13
+    expected_single_chip = {
+        "pi0",
+        "smolvla",
+        "pi0_fast",
+        "lawam",
+        "evo1",
+        "dm05",
+        "g05",
+        "molmoact2",
+        "lingbot_va",
+        "cosmos3_edge",
+        "fastwam",
+        "longwam",
+        "cosmos3_nano",
+        "xvla",
+        "vla_jepa",
+        "groot",
+        "rdt2",
+        "fineart_vla",
+        "nat_vla",
+        "eo1",
+        "wall_oss_05",
+        "lingbot_vla_v2",
+    }
+    assert len(MEGAKERNEL_CATALOG) == 22
+    assert set(MEGAKERNEL_CATALOG.keys()) == expected_single_chip
+
     for name, entry in MEGAKERNEL_CATALOG.items():
         pkg_dir = mk_root / entry.package_subdir
         assert pkg_dir.is_dir(), f"Missing megakernel package dir for {name}: {pkg_dir}"
         cpp_files = list(pkg_dir.rglob("*.cpp"))
+        hpp_files = list(pkg_dir.rglob("*.hpp"))
         assert len(cpp_files) >= 3, f"Expected persistent RISC-V C++ kernels under {pkg_dir}, found {len(cpp_files)}"
+        assert len(hpp_files) >= 1, f"Expected persistent RISC-V C++ headers under {pkg_dir}, found {len(hpp_files)}"
+        live_digest = kernel_source_digest(sorted(p for p in pkg_dir.rglob("*") if p.suffix in (".cpp", ".hpp")))
+        assert entry.kernel_digest == live_digest, (
+            f"Stale kernel_digest for {name}: catalog={entry.kernel_digest} vs live={live_digest}"
+        )
         assert entry.hf_repo.startswith("changh95/")
         assert len(entry.stages) >= 2
+        assert entry.median_ms > 0.0
+
+    # Verify Multi-Chip Fabric TP WAM catalog (fabric_tp + 3 TP WAMs)
+    assert set(MULTICHIP_TP_CATALOG.keys()) == {"fabric_tp", "cosmos3_nano_tp", "lingbot_va_tp", "longwam_tp"}
+    for tp_name, tp_entry in MULTICHIP_TP_CATALOG.items():
+        pkg_dir = mk_root / tp_entry.package_subdir
+        assert pkg_dir.is_dir(), f"Missing multi-chip TP package dir for {tp_name}: {pkg_dir}"
+        src_files = [p for p in pkg_dir.rglob("*") if p.suffix in (".cpp", ".hpp")]
+        assert len(src_files) >= 3, f"Expected C++/HPP kernel sources under {pkg_dir}, found {len(src_files)}"
+        assert len(tp_entry.kernel_digest) == 16
+        assert len(tp_entry.stages) >= 1
+
+
+def test_universal_megakernel_specs_and_batch_extractors():
+    import ast
+    from tt_lerobot.megakernel import MEGAKERNEL_CATALOG
+    from tt_lerobot.serve.megakernel_adapter import (
+        MEGAKERNEL_POLICY_SPECS,
+        _flat_state_to_groot_droid_state,
+        extract_batch_images_u8,
+        extract_batch_instruction,
+        extract_batch_state,
+    )
+
+    expected_predict_methods = {
+        "pi0_fast": "predict_libero_chunk_with_info",
+        "lawam": "predict_chunk",
+        "lingbot_va": "predict_chunk",
+        "fastwam": "predict_chunk",
+        "fineart_vla": "predict_actions",
+    }
+
+    repo_root = Path(__file__).resolve().parents[1]
+    assert set(MEGAKERNEL_POLICY_SPECS.keys()) == set(MEGAKERNEL_CATALOG.keys())
+    assert len(MEGAKERNEL_POLICY_SPECS) == 22
+    for pt, spec in MEGAKERNEL_POLICY_SPECS.items():
+        assert spec.policy_type == pt
+        mod_file = repo_root / Path(*spec.module_path.split(".")).with_suffix(".py")
+        assert mod_file.is_file(), f"Missing module file for {pt}: {mod_file}"
+        tree = ast.parse(mod_file.read_text())
+        cls_nodes = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)}
+        assert spec.class_name in cls_nodes, f"{spec.class_name} not defined in {mod_file}"
+        method_names = {
+            n.name for n in cls_nodes[spec.class_name].body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        if spec.loader_kind == "from_pretrained":
+            assert "from_pretrained" in method_names, f"{spec.class_name} missing from_pretrained in {mod_file}"
+        expected_method = expected_predict_methods.get(pt, "predict")
+        assert expected_method in method_names, f"{spec.class_name} missing {expected_method}() in {mod_file}"
+
+    # Verify float [0, 1] BCHW, float [-1, 1] CHW, and uint8 HWC conversions & 2-cam / 3-cam alias ordering
+    img0_f01 = torch.full((1, 3, 64, 64), 0.5, dtype=torch.float32)
+    img1_u8 = np.full((64, 64, 3), 200, dtype=np.uint8)
+    img2_u8 = np.full((64, 64, 3), 42, dtype=np.uint8)
+    for cam0_k, cam1_k in (
+        ("observation.images.image", "observation.images.image2"),
+        ("observation.images.camera1", "observation.images.camera2"),
+        ("observation.images.image", "observation.images.wrist_image"),
+        ("observation.images.front", "observation.images.wrist"),
+        ("observation.images.exterior_image_1_left", "observation.images.wrist_image_left"),
+        ("observation.images.left_stereo", "observation.images.right_stereo"),
+        ("observation.images.face_view", "observation.images.right_wrist_view"),
+    ):
+        imgs = extract_batch_images_u8({cam0_k: img0_f01, cam1_k: img1_u8}, num_cameras=2)
+        assert len(imgs) == 2
+        assert imgs[0].shape == (64, 64, 3) and imgs[0].dtype == np.uint8 and int(imgs[0][0, 0, 0]) in (127, 128)
+        assert imgs[1].shape == (64, 64, 3) and imgs[1].dtype == np.uint8 and int(imgs[1][0, 0, 0]) == 200
+
+    imgs3 = extract_batch_images_u8(
+        {
+            "observation.images.cam_high": img0_f01,
+            "observation.images.cam_left_wrist": img1_u8,
+            "observation.images.cam_right_wrist": img2_u8,
+        },
+        num_cameras=3,
+    )
+    assert len(imgs3) == 3
+    assert int(imgs3[0][0, 0, 0]) in (127, 128)
+    assert int(imgs3[1][0, 0, 0]) == 200
+    assert int(imgs3[2][0, 0, 0]) == 42
+
+    droid_st = _flat_state_to_groot_droid_state(np.zeros((8,), dtype=np.float32))
+    assert droid_st["eef_9d"].shape == (9,)
+    assert droid_st["gripper_position"].shape == (1,)
+    assert droid_st["joint_position"].shape == (7,)
+    assert np.allclose(droid_st["eef_9d"][3:9], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+
+    st = extract_batch_state({"observation.state": torch.tensor([[1.0, 2.0, 3.0]], dtype=torch.float32)})
+    assert st.shape == (3,) and st.dtype == np.float32 and np.allclose(st, [1.0, 2.0, 3.0])
+    assert extract_batch_instruction({"task": ["pick up the bowl"]}) == "pick up the bowl"
+    assert extract_batch_instruction({"instruction": "open the drawer"}) == "open the drawer"
+
+
+def test_eval_cli_tt_flags_and_cluster_megakernel_env(tmp_path: Path):
+    from tt_lerobot.eval.eval_cli import _extract_tt_cli_flags, _is_legacy_eval_cli
+
+    argv = [
+        "--policy.path=lerobot/smolvla_libero",
+        "--env.type=libero",
+        "--env.task=libero_spatial",
+        "--engine=megakernel",
+        "--no_tt_vision",
+    ]
+    assert _is_legacy_eval_cli(argv) is False
+    cleaned, opts = _extract_tt_cli_flags(argv)
+    assert cleaned == ["--policy.path=lerobot/smolvla_libero", "--env.type=libero", "--env.task=libero_spatial"]
+    assert opts["engine"] == "megakernel" and opts["use_tt_vision"] is False
+
+    # ClusterWorkerSpec validates engine and sets tensix dispatch + isolated cache for megakernel workers
+    mk_worker = ClusterWorkerSpec(
+        name="arm-mk", chip=1, kind="policy_server", port=7450, config_path="x.yaml", engine="megakernel"
+    )
+    orch = TTClusterOrchestrator([mk_worker], log_dir=tmp_path)
+    prefix = orch._build_env_prefix(mk_worker)
+    assert "TT_MK_DISPATCH" in prefix and "tt_metal_cache_chip1" in prefix
+
+    bad_worker = ClusterWorkerSpec(
+        name="arm-bad", chip=1, kind="policy_server", port=7451, config_path="x.yaml", engine="bogus"
+    )
+    with pytest.raises(ValueError, match="Unsupported engine"):
+        TTClusterOrchestrator([bad_worker], log_dir=tmp_path)
+
+
+def test_strict_zero_umd_import_invariant():
+    """Verify importing serving, all 22 megakernels, Fabric TP packages, eval, rollout, train, and info CLIs NEVER imports ttnn or ttml."""
+    import subprocess
+    import sys
+
+    code = """
+import importlib
+import sys
+import tt_lerobot.serve
+import tt_lerobot.serve.megakernel_adapter
+import tt_lerobot.serve.tt_pi05_adapter
+import tt_lerobot.serve.policy_server
+import tt_lerobot.serve.cluster
+import tt_lerobot.megakernel
+import tt_lerobot.megakernel.registry
+import tt_lerobot.eval.eval_cli
+import tt_lerobot.scripts.rollout_cli
+import tt_lerobot.scripts.info_cli
+import tt_lerobot.train.unified_train
+
+from tt_lerobot.megakernel.registry import MEGAKERNEL_CATALOG, MULTICHIP_TP_CATALOG
+from tt_lerobot.serve import (
+    SUPPORTED_MEGAKERNEL_POLICIES,
+    is_megakernel_available,
+    resolve_effective_engine,
+)
+from tt_lerobot.train.unified_train import SUPPORTED_TT_POLICIES
+
+assert len(MEGAKERNEL_CATALOG) == 22
+assert len(SUPPORTED_MEGAKERNEL_POLICIES) == 23
+assert len(MULTICHIP_TP_CATALOG) == 4
+assert "tdmpc" in SUPPORTED_TT_POLICIES
+
+# Import EVERY single-chip megakernel package (22) and EVERY multi-chip Fabric TP package (4)
+for entry in MEGAKERNEL_CATALOG.values():
+    importlib.import_module(f"tt_lerobot.megakernel.{entry.package_subdir}")
+    assert is_megakernel_available(entry.policy_type) is True
+    assert resolve_effective_engine(entry.policy_type, "auto") == "megakernel"
+
+for tp_entry in MULTICHIP_TP_CATALOG.values():
+    importlib.import_module(f"tt_lerobot.megakernel.{tp_entry.package_subdir}")
+
+assert resolve_effective_engine("tdmpc", "auto") == "ttml"
+assert "ttnn" not in sys.modules, "ZERO-UMD VIOLATION: ttnn was imported!"
+assert "ttml" not in sys.modules, "ZERO-UMD VIOLATION: ttml was imported!"
+print("ZERO_UMD_OK")
+"""
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert "ZERO_UMD_OK" in proc.stdout
+
 
 
 

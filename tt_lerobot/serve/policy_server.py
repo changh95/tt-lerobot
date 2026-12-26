@@ -20,7 +20,6 @@ from typing import Any, cast
 
 import numpy as np
 import torch
-import ttml
 
 from lerobot import __version__
 from lerobot.configs import PreTrainedConfig, parser
@@ -31,6 +30,7 @@ from lerobot.policies import (
     has_peft_adapter_config,
     make_pre_post_processors,
 )
+from lerobot.processor import PolicyProcessorPipeline
 from lerobot.remote_inference import (
     PROTOCOL_VERSION,
     PolicyServer,
@@ -46,7 +46,12 @@ from lerobot.transport import ZenohTransport
 from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.utils import init_logging
 
-from .engines import attach_tt_inference
+from .megakernel_adapter import (
+    MEGAKERNEL_ONLY_POLICIES,
+    load_megakernel_policy,
+    load_policy_config_safe,
+    make_identity_megakernel_processors,
+)
 from .tt_pi05_adapter import resolve_effective_engine
 
 logger = logging.getLogger(__name__)
@@ -55,13 +60,15 @@ logger = logging.getLogger(__name__)
 def _resolve_server_engine(cfg: ServerConfig, requested_engine: str | None = None) -> str:
     """Resolve effective engine ('ttml' | 'megakernel') and fail fast on invalid RTC combinations."""
     path = resolve_artifact(cfg.model.repo_or_path, cfg.model.revision)
-    policy_cfg = PreTrainedConfig.from_pretrained(path, trust_remote_code=cfg.model.trust_remote_code)
+    policy_cfg = load_policy_config_safe(path, trust_remote_code=cfg.model.trust_remote_code)
     modes = tuple(ExecutionMode(mode) for mode in cfg.execution.supported_modes)
     rtc_trained = ExecutionMode.RTC_TRAINED in modes
+    rtc_enabled = any(mode != ExecutionMode.CHUNK for mode in modes)
     return resolve_effective_engine(
         getattr(policy_cfg, "type", None),
         requested_engine,
         rtc_trained=rtc_trained,
+        rtc_enabled=rtc_enabled,
     )
 
 
@@ -79,7 +86,7 @@ def load_tt_deployment(
         raise ValueError("Explicit canonical features and action_feature are required")
     path = resolve_artifact(cfg.model.repo_or_path, cfg.model.revision)
     artifacts = {"checkpoint": path}
-    policy_cfg = PreTrainedConfig.from_pretrained(path, trust_remote_code=cfg.model.trust_remote_code)
+    policy_cfg = load_policy_config_safe(path, trust_remote_code=cfg.model.trust_remote_code)
 
     execution_steps = cfg.execution.n_action_steps
     if execution_steps is not None:
@@ -91,50 +98,75 @@ def load_tt_deployment(
         policy_cfg = replace(policy_cfg, n_action_steps=execution_steps)
 
     policy_cfg.pretrained_path = path
-    # Keep host preprocessing on CPU; attach_tt_inference executes the VLM+Expert on Blackhole.
+    # Keep host preprocessing on CPU; Blackhole executes the policy via ttml or persistent megakernel.
     policy_cfg.device = "cpu"
 
     modes = tuple(ExecutionMode(mode) for mode in cfg.execution.supported_modes)
-    if any(mode != ExecutionMode.CHUNK for mode in modes):
+    rtc_trained = ExecutionMode.RTC_TRAINED in modes
+    rtc_enabled = any(mode != ExecutionMode.CHUNK for mode in modes)
+    if rtc_enabled:
         policy_cfg.rtc_config = deepcopy(cfg.execution.rtc)
 
-    policy_class = get_policy_class(policy_cfg.type)
-    if policy_cfg.use_peft and has_peft_adapter_config(path):
-        from peft import PeftConfig, PeftModel
-
-        adapter = PeftConfig.from_pretrained(str(path))
-        base = resolve_artifact(adapter.base_model_name_or_path, adapter.revision)
-        artifacts["base"] = base
-        policy = policy_class.from_pretrained(base, config=policy_cfg)
-        policy = cast(PreTrainedPolicy, PeftModel.from_pretrained(policy, path, config=adapter))
-    else:
-        policy = policy_class.from_pretrained(path, config=policy_cfg)
-
-    policy.to("cpu").eval()
     resolved_engine = resolve_effective_engine(
         policy_cfg.type,
         engine,
-        rtc_trained=(ExecutionMode.RTC_TRAINED in modes),
+        rtc_trained=rtc_trained,
+        rtc_enabled=rtc_enabled,
         backend=backend,
         backend_spec=backend_spec,
     )
     resolved_backend_spec = backend_spec or os.environ.get("TT_PI05_BACKEND")
-    attach_tt_inference(
-        policy,
-        engine=resolved_engine,
-        backend=backend,
-        backend_spec=resolved_backend_spec,
-        use_tt_vision=use_tt_vision,
-    )
 
-    preprocessor, postprocessor = make_pre_post_processors(
-        policy_cfg=policy_cfg,
-        pretrained_path=path,
-        preprocessor_overrides={
-            "device_processor": {"device": "cpu"},
-            "rename_observations_processor": {"rename_map": {}},
-        },
-    )
+    if resolved_engine == "megakernel" and policy_cfg.type in MEGAKERNEL_ONLY_POLICIES:
+        policy = load_megakernel_policy(
+            policy_cfg.type,
+            path,
+            config=policy_cfg,
+            n_action_steps=execution_steps,
+        )
+        preprocessor, postprocessor = make_identity_megakernel_processors()
+    else:
+        policy_class = get_policy_class(policy_cfg.type)
+        if policy_cfg.use_peft and has_peft_adapter_config(path):
+            from peft import PeftConfig, PeftModel
+
+            adapter = PeftConfig.from_pretrained(str(path))
+            base = resolve_artifact(adapter.base_model_name_or_path, adapter.revision)
+            artifacts["base"] = base
+            policy = policy_class.from_pretrained(base, config=policy_cfg)
+            policy = cast(PreTrainedPolicy, PeftModel.from_pretrained(policy, path, config=adapter))
+        else:
+            policy = policy_class.from_pretrained(path, config=policy_cfg)
+
+        policy.to("cpu").eval()
+        if resolved_engine == "megakernel":
+            from .megakernel_adapter import attach_tt_megakernel
+
+            attach_tt_megakernel(
+                policy,
+                weights_repo=str(path),
+                backend=backend,
+                backend_spec=resolved_backend_spec,
+            )
+        else:
+            from .engines import attach_tt_inference
+
+            attach_tt_inference(
+                policy,
+                engine=resolved_engine,
+                backend=backend,
+                backend_spec=resolved_backend_spec,
+                use_tt_vision=use_tt_vision,
+            )
+
+        preprocessor, postprocessor = make_pre_post_processors(
+            policy_cfg=policy_cfg,
+            pretrained_path=path,
+            preprocessor_overrides={
+                "device_processor": {"device": "cpu"},
+                "rename_observations_processor": {"rename_map": {}},
+            },
+        )
     runner = PolicyRunner(
         policy,
         preprocessor,
@@ -184,13 +216,16 @@ def serve(cfg: ServerConfig) -> None:
     """Serve a Blackhole-accelerated LeRobot deployment over Zenoh."""
     init_logging(console_level=cfg.log_level)
     logger.info("TT Blackhole Policy Server lerobot_version=%s protocol=%s", __version__, PROTOCOL_VERSION)
-    requested_engine = os.environ.get("TT_LEROBOT_ENGINE", "ttml")
+    requested_engine = os.environ.get("TT_LEROBOT_ENGINE", "auto")
     resolved_engine = _resolve_server_engine(cfg, requested_engine)
     if resolved_engine != requested_engine:
         logger.info("Auto-selected Blackhole inference engine=%s (requested=%s)", resolved_engine, requested_engine)
     opened_ttml_mesh = resolved_engine != "megakernel"
+    ttml_mod = None
     if opened_ttml_mesh:
-        ttml.open_device_mesh(ttml.Mesh((1, 1), ("tp", "dp")))
+        import ttml as ttml_mod
+
+        ttml_mod.open_device_mesh(ttml_mod.Mesh((1, 1), ("tp", "dp")))
     runner = None
     try:
         runner, identity = load_tt_deployment(cfg, engine=resolved_engine)
@@ -230,11 +265,30 @@ def serve(cfg: ServerConfig) -> None:
             eng = getattr(pol, "_tt_inference_engine", None) if pol is not None else None
             if eng is not None and hasattr(eng, "close"):
                 eng.close()
-        if opened_ttml_mesh:
-            ttml.close_device_mesh()
+            elif pol is not None and hasattr(pol, "close"):
+                pol.close()
+        if opened_ttml_mesh and ttml_mod is not None:
+            ttml_mod.close_device_mesh()
 
 
 def main() -> None:
+    import sys
+
+    # Support optional --engine=auto|megakernel|ttml convenience flag alongside TT_LEROBOT_ENGINE
+    cleaned: list[str] = [sys.argv[0]]
+    i = 1
+    while i < len(sys.argv):
+        arg = sys.argv[i]
+        if arg.startswith("--engine="):
+            os.environ["TT_LEROBOT_ENGINE"] = arg.split("=", 1)[1]
+            i += 1
+        elif arg == "--engine" and i + 1 < len(sys.argv):
+            os.environ["TT_LEROBOT_ENGINE"] = sys.argv[i + 1]
+            i += 2
+        else:
+            cleaned.append(arg)
+            i += 1
+    sys.argv = cleaned
     register_third_party_plugins()
     cast(Callable[[], None], serve)()
 

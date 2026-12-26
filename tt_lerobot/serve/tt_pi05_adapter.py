@@ -107,37 +107,53 @@ def resolve_effective_engine(
     backend_spec: Optional[str] = None,
     has_fallback: bool = False,
 ) -> str:
-    """Resolve ``engine`` (``'auto'`` | ``'ttml'`` | ``'megakernel'``) and validate RTC compatibility.
+    """Resolve ``engine`` (``'auto'`` | ``'ttml'`` | ``'megakernel'``) across all 14 megakernel policies & RTC.
 
     Call this *before* opening ``ttml.open_device_mesh`` so a ``megakernel`` run can open the
-    Blackhole chip directly via ``open_pi05_device`` (with trace region + worker-L1 cut) without
-    UMD device contention.
+    Blackhole chip directly via ``open_megakernel_device`` / ``open_pi05_device`` (with trace
+    region + 64 KiB worker-L1 cut) without UMD device contention.
     """
+    from .megakernel_adapter import (
+        MEGAKERNEL_ONLY_POLICIES,
+        SUPPORTED_MEGAKERNEL_POLICIES,
+        TTML_RTC_POLICIES,
+        is_megakernel_available,
+    )
+
     eng = (requested_engine or os.environ.get("TT_LEROBOT_ENGINE") or "ttml").strip().lower()
     if eng not in ("auto", "ttml", "megakernel"):
         raise ValueError(f"Unsupported TT_LEROBOT_ENGINE={eng!r}; expected 'auto', 'ttml', or 'megakernel'.")
 
+    pt = str(policy_type).strip().lower() if policy_type is not None else None
     needs_ttml_rtc = bool(rtc_trained or rtc_enabled)
+
     if eng == "auto":
-        if (
-            policy_type == "pi05"
-            and not needs_ttml_rtc
-            and is_pi05_megakernel_available(backend=backend, backend_spec=backend_spec)
+        if needs_ttml_rtc:
+            if pt in MEGAKERNEL_ONLY_POLICIES:
+                raise ValueError(
+                    f"RTC is not supported for megakernel-only policy {pt!r}. "
+                    f"RTC ('trained'/'guided') is supported on Blackhole ttml for {sorted(TTML_RTC_POLICIES)}."
+                )
+            return "ttml"
+        if pt in SUPPORTED_MEGAKERNEL_POLICIES and is_megakernel_available(
+            pt, backend=backend, backend_spec=backend_spec
         ):
             return "megakernel"
         return "ttml"
 
     if eng == "megakernel":
-        if policy_type not in (None, "pi05"):
+        if pt is not None and pt not in SUPPORTED_MEGAKERNEL_POLICIES:
             raise ValueError(
-                f"engine='megakernel' (changh95/tt-pi-0.5) only supports policy type 'pi05', "
+                f"engine='megakernel' supports {sorted(SUPPORTED_MEGAKERNEL_POLICIES)}, "
                 f"not {policy_type!r}. Use engine='ttml' or engine='auto'."
             )
-        explicit_custom_backend = backend is not None or bool(backend_spec or os.environ.get("TT_PI05_BACKEND"))
+        explicit_custom_backend = backend is not None or bool(
+            backend_spec or (pt in (None, "pi05") and os.environ.get("TT_PI05_BACKEND"))
+        )
         backend_supports_rtc = bool(getattr(backend, "supports_rtc_trained", False)) if backend is not None else False
         if needs_ttml_rtc and not has_fallback and not backend_supports_rtc and not explicit_custom_backend:
             raise ValueError(
-                "TT_LEROBOT_ENGINE='megakernel' (changh95/tt-pi-0.5 PI05MegakernelTTNN) currently supports "
+                f"TT_LEROBOT_ENGINE='megakernel' ({pt or 'pi05'}) currently supports "
                 "chunk-only execution (supports_rtc_trained=False), but this deployment requests RTC.\n"
                 "Fix: set TT_LEROBOT_ENGINE='ttml' (built-in Blackhole ttml engine with full rtc_trained and "
                 "rtc_guided support) or TT_LEROBOT_ENGINE='auto'."

@@ -94,6 +94,14 @@ class TTClusterOrchestrator:
         for w in workers:
             if w.kind not in ("policy_server", "vlm_server"):
                 raise ValueError(f"Unknown worker kind '{w.kind}' for worker '{w.name}'")
+            if w.kind == "policy_server":
+                eng = str(w.engine or "auto").strip().lower()
+                if eng not in ("auto", "ttml", "megakernel"):
+                    raise ValueError(
+                        f"Unsupported engine {w.engine!r} for worker '{w.name}'; "
+                        "expected 'auto', 'ttml', or 'megakernel'."
+                    )
+                w.engine = eng
             cs = w.resolved_chips()
             if w.kind == "policy_server" and len(cs) != 1:
                 raise ValueError(f"policy_server worker '{w.name}' requires exactly 1 chip, got {cs}")
@@ -136,7 +144,17 @@ class TTClusterOrchestrator:
             mode = f"2chip {cs[0]},{cs[1]}"
         else:
             raise ValueError(f"Unsupported chip count {len(cs)} for worker '{worker.name}'")
-        env_prefix = f"source {TT_ENV_SCRIPT} {mode} && PYTHONUNBUFFERED=1 "
+        chip_tag = worker.chip_label()
+        cache_dir = REPO_ROOT / ".run" / f"tt_metal_cache_chip{chip_tag}"
+        logs_dir = REPO_ROOT / ".run" / f"tt_logs_chip{chip_tag}"
+        env_prefix = (
+            f"source {TT_ENV_SCRIPT} {mode} && "
+            f"mkdir -p {cache_dir} {logs_dir} && "
+            f"TT_METAL_CACHE={cache_dir} TT_METAL_LOGS_PATH={logs_dir} "
+            f"PYTHONUNBUFFERED=1 "
+        )
+        if worker.kind == "policy_server" and worker.engine in ("auto", "megakernel"):
+            env_prefix += "PI05_DISPATCH=${PI05_DISPATCH:-tensix} TT_MK_DISPATCH=${TT_MK_DISPATCH:-tensix} "
         for k, v in worker.extra_env.items():
             env_prefix += f"{k}={v} "
         return env_prefix
