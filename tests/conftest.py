@@ -11,6 +11,8 @@ from pathlib import Path
 
 _EAGER_TT_TEST_FILES = frozenset(
     {
+        "test_2chip_tp_vlm_plus_sys1.py",
+        "test_4chip_multi_robot_serving.py",
         "test_act_parity.py",
         "test_diffusion_parity.py",
         "test_fsdp_and_mem_eff.py",
@@ -23,6 +25,7 @@ _EAGER_TT_TEST_FILES = frozenset(
         "test_remote_policy_server.py",
         "test_smolvla_parity.py",
         "test_vla_grpo.py",
+        "test_vlm_and_system2_system1.py",
     }
 )
 
