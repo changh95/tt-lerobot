@@ -483,7 +483,8 @@ assert "ttnn" not in sys.modules, "ZERO-UMD VIOLATION: ttnn was imported!"
 assert "ttml" not in sys.modules, "ZERO-UMD VIOLATION: ttml was imported!"
 print("ZERO_UMD_OK")
 """
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, f"Zero-UMD subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "ZERO_UMD_OK" in proc.stdout
 
 
