@@ -64,6 +64,11 @@ SUPPORTED_TT_POLICIES = (
     "smolvla",
     "pi0",
     "pi05",
+    "fineart_vla",
+    "xvla",
+    "vla_jepa",
+    "g05",
+    "groot",
     "vqbet",
     "multi_task_dit",
     "tdmpc",
@@ -144,8 +149,8 @@ def _compute_delta_timestamps(policy_cfg: Any, ds_meta: LeRobotDatasetMetadata, 
     ptype = policy_cfg.type
     dt: Dict[str, list[float]] = {}
 
-    if ptype in ("act", "smolvla", "pi0", "pi05", "fineart_vla"):
-        chunk = int(getattr(policy_cfg, "chunk_size", 50))
+    if ptype in ("act", "smolvla", "pi0", "pi05", "fineart_vla", "xvla", "vla_jepa", "g05", "groot"):
+        chunk = int(getattr(policy_cfg, "chunk_size", getattr(policy_cfg, "action_horizon", 50)))
         dt[ACTION] = [i / fps for i in range(chunk)]
         return dt
 
@@ -613,6 +618,198 @@ def _build_adapter(
             export_fn=lambda: tt_model.export_to_tdmpc_policy(pt_policy),
             host_params=host_params, host_opt=host_opt,
             post_step_fn=lambda: tt_model.update_target_ema(pt_policy=pt_policy),
+        )
+
+    if ptype == "fineart_vla":
+        from tt_lerobot.models.joint_vla_ttml import (
+            JointTextActionVLATTML,
+            JointVLATTMLConfig,
+            extract_fineart_text_targets,
+        )
+        from tt_lerobot.models.pi05_ttml import PI05FlowMatchingTTML, PI05TTMLConfig, extract_pi05_inputs
+        from tt_lerobot.models.siglip_ttnn import SigLIPVisionTTNN
+
+        tt_vis = SigLIPVisionTTNN.from_pi05_policy(pt_policy, device=dev) if use_tt_vision else None
+        orig_ei = None
+        if tt_vis is not None:
+            orig_ei = pt_policy.model.paligemma_with_expert.embed_image
+            pt_policy.model.paligemma_with_expert.embed_image = lambda _img, _tv=tt_vis, **kw: _tv(_img).to(dtype=_img.dtype)
+
+        text_w = float(getattr(pt_policy.config, "text_loss_weight", 0.0))
+        flow_w = float(getattr(pt_policy.config, "flow_loss_weight", 1.0))
+        train_expert_only = bool(getattr(pt_policy.config, "train_expert_only", False)) if lora_rank == 0 else True
+        use_joint_text = text_w > 0.0 and (not train_expert_only or lora_rank > 0)
+
+        tt_cfg = PI05TTMLConfig.from_pi05_policy(
+            pt_policy,
+            train_expert_only=train_expert_only,
+            include_vlm_layers=True,
+            runner_type="memory_efficient" if mem_eff else "default",
+        )
+        if use_joint_text:
+            lm_head = pt_policy.model.paligemma_with_expert.paligemma.lm_head
+            j_cfg = JointVLATTMLConfig(
+                pi05=tt_cfg,
+                vocab_size=int(lm_head.weight.shape[0]),
+                flow_loss_weight=flow_w,
+                text_loss_weight=text_w,
+            )
+            tt_model = JointTextActionVLATTML(j_cfg)
+            tt_model.load_from_fineart_or_pi05_policy(pt_policy)
+        else:
+            tt_model = PI05FlowMatchingTTML(tt_cfg)
+            tt_model.load_from_pi05_policy(pt_policy)
+        run_model = _finalize_model(tt_model)
+
+        def _scalar(t):
+            if loss_composer is not None:
+                return float(np.mean(t.to_numpy(ttnn.DataType.FLOAT32, composer=loss_composer).reshape(-1)))
+            return float(t.to_numpy(ttnn.DataType.FLOAT32).reshape(-1)[0])
+
+        def _step(proc_batch, sw, is_train):
+            inp = extract_pi05_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw)
+            if use_joint_text:
+                seq_p = int(inp["prefix_embs"].shape()[2])
+                txt_info = extract_fineart_text_targets(proc_batch, seq_p, dp_mapper=dp_mapper, dp_size=chips)
+                if txt_info is not None:
+                    t_start, t_end, t_targets, t_mask, t_valid = txt_info
+                    v_pred, t_logits = tt_model.forward_joint(
+                        noisy_actions=inp["noisy_actions"],
+                        time_emb_sin=inp["time_emb_sin"],
+                        mask_action=inp["mask_action"],
+                        cos_exp=inp["cos_exp"],
+                        sin_exp=inp["sin_exp"],
+                        prefix_embs=inp["prefix_embs"],
+                        mask_prefix=inp["mask_prefix"],
+                        cos_prefix=inp["cos_prefix"],
+                        sin_prefix=inp["sin_prefix"],
+                        text_slice_start=t_start,
+                        text_slice_end=t_end,
+                    )
+                    total, fl, tl = tt_model.compute_joint_loss(
+                        v_pred, inp["target_velocity"], inp["loss_mask"], inp["valid_count_per_shard"],
+                        t_logits, t_targets, t_mask, t_valid,
+                    )
+                    return total, {"flow_loss": _scalar(fl), "text_loss": _scalar(tl)}, None
+            v_pred = run_model(
+                noisy_actions=inp["noisy_actions"], time_emb_sin=inp["time_emb_sin"],
+                mask_action=inp["mask_action"], cos_exp=inp["cos_exp"], sin_exp=inp["sin_exp"],
+                prefix_embs=inp["prefix_embs"], mask_prefix=inp["mask_prefix"],
+                cos_prefix=inp["cos_prefix"], sin_prefix=inp["sin_prefix"],
+            )
+            loss = masked_mse_loss(v_pred, inp["target_velocity"], inp["loss_mask"], valid_count=inp["valid_count_per_shard"])
+            return loss, {}, None
+
+        def _cleanup():
+            if orig_ei is not None:
+                pt_policy.model.paligemma_with_expert.embed_image = orig_ei
+            if tt_vis is not None:
+                tt_vis.deallocate()
+
+        export_fn = (
+            (lambda: tt_model.export_vlm_head_to_policy(pt_policy))
+            if use_joint_text
+            else (lambda: tt_model.export_to_pi05_policy(pt_policy))
+        )
+        return _PolicyTrainingAdapter(
+            pt_policy, tt_model, run_model,
+            forward_and_loss=_step,
+            export_fn=export_fn,
+            cleanup_fn=_cleanup,
+        )
+
+    if ptype == "xvla":
+        from tt_lerobot.models.xvla_ttml import XVLASoftTransformerTTML, XVLATTMLConfig, extract_xvla_inputs
+
+        domain_id = int(os.environ.get("TT_XVLA_DOMAIN_ID", "0"))
+        tt_model = XVLASoftTransformerTTML(XVLATTMLConfig.from_xvla_policy(pt_policy, domain_id=domain_id))
+        tt_model.load_from_xvla_policy(pt_policy)
+        run_model = _finalize_model(tt_model)
+
+        def _step(proc_batch, sw, is_train):
+            inp = extract_xvla_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw)
+            pred = run_model(
+                inp["action_tokens"], inp["vlm_features"], inp["aux_visual_inputs"],
+                inp["full_mask"], num_actions=inp["num_actions"],
+            )
+            loss = masked_mse_loss(pred, inp["target_action"], inp["loss_mask"], valid_count=inp["valid_count_per_shard"])
+            return loss, {}, None
+
+        return _PolicyTrainingAdapter(
+            pt_policy, tt_model, run_model,
+            forward_and_loss=_step,
+            export_fn=lambda: tt_model.export_to_xvla_policy(pt_policy),
+        )
+
+    if ptype == "vla_jepa":
+        from tt_lerobot.models.vla_jepa_ttml import VLAJEPADiTTTML, VLAJEPATTMLConfig, extract_vla_jepa_inputs
+
+        tt_model = VLAJEPADiTTTML(VLAJEPATTMLConfig.from_vla_jepa_policy(pt_policy))
+        tt_model.load_from_vla_jepa_policy(pt_policy)
+        run_model = _finalize_model(tt_model)
+
+        def _step(proc_batch, sw, is_train):
+            inp = extract_vla_jepa_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw)
+            pred = run_model(
+                inp["noisy_actions"], inp["act_time_sin"], inp["dit_time_proj"],
+                inp["conditioning_tokens"], inp["cross_mask"], inp["self_mask"],
+                state=inp["state"],
+            )
+            loss = masked_mse_loss(pred, inp["target_velocity"], inp["loss_mask"], valid_count=inp["valid_count_per_shard"])
+            return loss, {}, None
+
+        return _PolicyTrainingAdapter(
+            pt_policy, tt_model, run_model,
+            forward_and_loss=_step,
+            export_fn=lambda: tt_model.export_to_vla_jepa_policy(pt_policy),
+        )
+
+    if ptype == "g05":
+        from tt_lerobot.models.g05_ttml import G05ActionExpertTTML, G05TTMLConfig, extract_g05_inputs
+
+        tt_model = G05ActionExpertTTML(G05TTMLConfig.from_g05_policy(pt_policy))
+        tt_model.load_from_g05_policy(pt_policy)
+        run_model = _finalize_model(tt_model)
+
+        def _step(proc_batch, sw, is_train):
+            inp = extract_g05_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw)
+            pred = run_model(
+                inp["noisy_actions"], inp["time_emb_sin"], inp["prefix_kv"],
+                inp["attn_masks"], inp["cos"], inp["sin"],
+            )
+            loss = masked_mse_loss(pred, inp["target_velocity"], inp["loss_mask"], valid_count=inp["valid_count_per_shard"])
+            if abs(inp["fm_weight"] - 1.0) > 1e-6:
+                loss = ttml.ops.binary.mul(loss, float(inp["fm_weight"]))
+            return loss, {}, None
+
+        return _PolicyTrainingAdapter(
+            pt_policy, tt_model, run_model,
+            forward_and_loss=_step,
+            export_fn=lambda: tt_model.export_to_g05_policy(pt_policy),
+        )
+
+    if ptype == "groot":
+        from tt_lerobot.models.groot_ttml import GR00TN17ActionHeadTTML, GR00TTTMLConfig, extract_groot_inputs
+
+        emb_id = int(os.environ.get("TT_GROOT_EMBODIMENT_ID", "0"))
+        tt_model = GR00TN17ActionHeadTTML(GR00TTTMLConfig.from_groot_policy(pt_policy, embodiment_id=emb_id))
+        tt_model.load_from_groot_policy(pt_policy)
+        run_model = _finalize_model(tt_model)
+
+        def _step(proc_batch, sw, is_train):
+            inp = extract_groot_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw)
+            pred = run_model(
+                inp["backbone_features"], inp["state"], inp["noisy_actions"],
+                inp["act_time_sin"], inp["dit_time_proj"],
+                inp["vl_sa_mask"], inp["img_cross_mask"], inp["txt_cross_mask"], inp["self_mask"],
+            )
+            loss = masked_mse_loss(pred, inp["target_velocity"], inp["loss_mask"], valid_count=inp["valid_count_per_shard"])
+            return loss, {}, None
+
+        return _PolicyTrainingAdapter(
+            pt_policy, tt_model, run_model,
+            forward_and_loss=_step,
+            export_fn=lambda: tt_model.export_to_groot_policy(pt_policy),
         )
 
     raise ValueError(

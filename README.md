@@ -11,19 +11,19 @@ Exports native LeRobot checkpoints and publishes modular persistent megakernel p
 Audited directly against installed `lerobot==0.7.1` (31 registered policies, 4 reward models, 23 console CLIs).
 
 **Coverage summary:**
-- **Training / Serving / Reward / RL infrastructure**: **Core Done** (all 6 optimizers, all 7 LR schedulers, universal 4-chip DDP/FSDP & LoRA, both RTC `trained` & `guided` VJP, 4/4 reward models, Blackhole SAC, TD-MPC, & multi-policy Flow-GRPO)
+- **Training / Serving / Reward / RL infrastructure**: **Core Done** (all 6 optimizers, all 7 LR schedulers, universal 4-chip DDP/FSDP & LoRA, both RTC `trained` & `guided` VJP, 4/4 reward models, Blackhole SAC, TD-MPC, multi-policy Flow-GRPO, & gRPC distributed HIL-SERL `tt-lerobot-rl-learner` / `tt-lerobot-rl-actor`)
 - **Policies**: **28 / 31 LeRobot v0.7.1 policies Blackhole-verified** (+ bonus standalone `rdt2` = **29 total**):
-  - **9** `ttml` Train+Infer (`act`, `diffusion`, `vqbet`, `multi_task_dit`, `smolvla`, `pi0`, `pi05`, `gaussian_actor`, `tdmpc`) + partial `ttml` joint training for `fineart_vla` (`tt-lerobot-train-joint`)
-  - **22** modular persistent `ttnn.generic_op` megakernels in `tt_lerobot/megakernel/` + **`pi05`** (`28.43 ms`, **20/20 = 100%** LIBERO-Spatial) in [`changh95/tt-pi-0.5`](https://github.com/changh95/tt-pi-0.5) = **23** persistent megakernel policies
+  - **14** `ttml` Train+Infer (`act`, `diffusion`, `vqbet`, `multi_task_dit`, `smolvla`, `pi0`, `pi05`, `fineart_vla`, `xvla`, `vla_jepa`, `g05`, `groot`, `tdmpc` in unified `tt-lerobot-train` + `gaussian_actor` SAC/HIL-SERL)
+  - **22** modular persistent `ttnn.generic_op` megakernels in `tt_lerobot/megakernel/` + **`pi05`** (`28.43 ms`, **20/20 = 100%** LIBERO-Spatial) in [`changh95/tt-pi-0.5`](https://github.com/changh95/tt-pi-0.5) = **23** persistent megakernel policies (all **26 / 26** single-chip & `1×4` Fabric TP HF repos published as live-smoke-tested schema-5.1 OCI containers!)
   - Only **3 / 31** remain unported: gated `flux3` & `praxis` (HTTP 403) and legacy `wall_x` (superseded by `wall_oss_05`)
 - **Reward models**: **4 / 4 Inference Done**, **2 / 2 Trainable Done** (`robometer` & `topreward` are inference-only upstream)
-- **Compute CLIs**: **7 / 10 Done**, **1 / 10 Partial**, **2 / 10 Not Ported / N/A** (+ 13 pure-CPU/IO CLIs run unmodified; + 2 Blackhole extras)
+- **Compute CLIs**: **9 / 10 Done** (`train`, `eval`, `policy-server`, `rollout`, `record`, `vlm-server`, `score`, `info`, `rl-learner` / `rl-actor`), **1 / 10 N/A** (+ 13 pure-CPU/IO CLIs run unmodified; + 2 Blackhole extras `cluster`, `grpo`)
 
 ---
 
 ### 1. Modular Persistent Megakernel Catalog (22 In-Tree VLA & WAM Packages + `pi05`)
 
-All 22 packages in `tt_lerobot/megakernel/` separate **compiled preset geometry** (`CompiledPreset`: `11×10` scalable Tensix grid, cameras, prompt/action buckets) from **runtime parameters** (`RuntimeRequest`: fixed-address buffers, `num_steps`, `dt`, `CTRL_BUF`), replay from sealed **Metal traces** (`PersistentBufferRegistry.seal()`), satisfy the `< 128 KiB` 5-RISC ELF ring gate, and run 100% on-device (including Blackhole Wan2.2 2D/3D VAE encoders for all WAMs). Across the **17** in-tree LIBERO-verified models (+ `pi05` in `tt-pi-0.5`), closed-loop MuJoCo LIBERO achieves **325 / 340 (`95.6%`)** in-tree (**345 / 360 = `95.8%`** incl. `pi05`). Every published package ships live Blackhole video demos (and rebuilt live-smoke-verified OCI containers for `pi05`, `xvla`, `vla_jepa`, `GR00T-N1.7`, and `rdt2`) in the [Robotics Hugging Face Collection](https://huggingface.co/collections/changh95/robotics-6ab25a56189fd0c363cb8b7d) (**33 items**).
+All 22 packages in `tt_lerobot/megakernel/` separate **compiled preset geometry** (`CompiledPreset`: `11×10` scalable Tensix grid, cameras, prompt/action buckets) from **runtime parameters** (`RuntimeRequest`: fixed-address buffers, `num_steps`, `dt`, `CTRL_BUF`), replay from sealed **Metal traces** (`PersistentBufferRegistry.seal()`), satisfy the `< 128 KiB` 5-RISC ELF ring gate, and run 100% on-device (including Blackhole Wan2.2 2D/3D VAE encoders for all WAMs). Across the **18** in-tree LIBERO-verified models (+ `pi05` in `tt-pi-0.5`), closed-loop MuJoCo LIBERO achieves **338 / 360 (`93.9%`)** in-tree (**358 / 380 = `94.2%`** incl. `pi05`). Every published package (**26 / 26** — `23` single-chip `p150` + `3` multi-chip `p300x2`) ships live Blackhole video demos and live-silicon smoke-tested **schema-5.1 OCI containers (`image/`)** in the [Robotics Hugging Face Collection](https://huggingface.co/collections/changh95/robotics-6ab25a56189fd0c363cb8b7d).
 
 | Policy | Family | Package / HF Repo | Persistent `generic_op` Stages | Verified Accuracy / Parity | Device / True E2E Latency |
 | :--- | :---: | :--- | :--- | :---: | :---: |
@@ -33,8 +33,8 @@ All 22 packages in `tt_lerobot/megakernel/` separate **compiled preset geometry*
 | `groot` | VLA | [`changh95/GR00T-N1.7-3B-p150`](https://huggingface.co/changh95/GR00T-N1.7-3B-p150) (`groot_n17`) | `GR00T_VISION`, `GR00T_PREFIX`, `GR00T_ADAPTER`, `GR00T_DIT` (OCI) | **19/20 (`95.0%`)** Spatial · 12/12 DROID | **`23.97 ms`** / `25.17 ms` E2E (`39.7 Hz`, DROID `26.72 ms`) |
 | `g05` | VLA | [`changh95/g05-base-p150`](https://huggingface.co/changh95/g05-base-p150) | `G05_VISION`, `G05_PREFIX` (GatedDeltaNet), `G05_EXPERT` | **19/20 (`95.0%`)** Spatial | **`26.55 ms`** / `28.45 ms` E2E (`362.3 GB/s`) |
 | `pi0` | VLA | [`changh95/pi0-base-p150`](https://huggingface.co/changh95/pi0-base-p150) | `VISION`, `PREFIX`, `PI0_EXPERT` | **17/20 (`85.0%`)** Spatial | **`28.16 ms`** (`27.03` s32) / `29.12 ms` E2E (`330–360 GB/s`) |
-| `nat_vla` | VLA | [`changh95/nat-vla-base-p150`](https://huggingface.co/changh95/nat-vla-base-p150) | `NAT_VISION`, `NAT_PREFIX` (LFM2), `NAT_DECODE` (25.6k NAT) | **LIBERO demo** (`PCC 0.999993`, `69/70` tok) | **`28.21 ms`** (`1.55 ms/tok`, `379.2 GB/s`, `28.9×` CPU) |
-| `rdt2`\* | VLA | [`changh95/rdt2-base-p150`](https://huggingface.co/changh95/rdt2-base-p150) | `RDT2_VISION`, `RDT2_PREFIX`, `RDT2_EXPERT` (4.75B stereo + OCI) | **BimanualUR5e demo** (`PCC=0.999989`, `b512 30/30`) | **`30.19–30.75 ms`** / `32.89 ms` E2E |
+| `nat_vla` | VLA | [`changh95/nat-vla-base-p150`](https://huggingface.co/changh95/nat-vla-base-p150) | `NAT_VISION`, `NAT_PREFIX` (LFM2), `NAT_DECODE` (25.6k NAT, OCI) | **13/20 (`65.0%`)** Spatial (`70/70` tok, `PCC 1.0000`) | **`28.26 ms`** (`35.4 Hz`, `1.55 ms/tok`, `379.2 GB/s`) |
+| `rdt2`\* | VLA | [`changh95/rdt2-base-p150`](https://huggingface.co/changh95/rdt2-base-p150) | `RDT2_VISION`, `RDT2_PREFIX`, `RDT2_EXPERT` (4.75B, OCI) | **9/16 (`56.3%`)** RoboTwin 2.0 (`PCC 0.999796`) | **`31.73 ms`** (`31.5 Hz`, `322×` CPU) |
 | `evo1` | VLA | [`changh95/evo1-base-p150`](https://huggingface.co/changh95/evo1-base-p150) | `EVO_VISION`, `EVO_PREFIX`, `EVO_EXPERT` | **20/20 (`100.0%`)** Spatial | **`35.83 ms`** (`22.12 ms` @ N=10) / `38.54 ms` E2E |
 | `fineart_vla` | VLA | [`changh95/fineart-vla-base-p150`](https://huggingface.co/changh95/fineart-vla-base-p150) | `VISION`, `PREFIX`, `FINEART_EXPERT`, `SUBTASK_DECODE` (257k) | **FineART demo** (Sys2 `255/255` · Sys1 `0.9997`) | **Sys1 `44.82 ms`** (`196.6×`) / **Sys2 `6.10 ms/tok`** (`437.3 GB/s`) |
 | `molmoact2` | VLA | [`changh95/molmoact2-base-p150`](https://huggingface.co/changh95/molmoact2-base-p150) | `MOLMO_VISION`, `MOLMO_PREFIX`, `MOLMO_EXPERT` | **19/20 (`95.0%`)** Spatial | **`50.07 ms`** / `52.54 ms` E2E (`274.6 GB/s`) |
@@ -72,6 +72,7 @@ Beyond MuJoCo LIBERO-Spatial & LIBERO-10 (`345/360 = 95.8%`), our Blackhole mega
 | **RoboTwin 2.0** *(SAPIEN 3 dual-arm)* | [`smolvla-base-p150`](https://huggingface.co/changh95/smolvla-base-p150) | `lerobot/smolvla_robotwin` | `0.999961` | **13/16 (`81.3%`)** (8 tasks) | **`15.37 ms`** (`58.4×` CPU) |
 | **RoboTwin 2.0** *(SAPIEN 3 dual-arm)* | [`g05-base-p150`](https://huggingface.co/changh95/g05-base-p150) | `lerobot/g05_robotwin20` | `0.999982` | **12/16 (`75.0%`)** (8 tasks) | **`29.61 ms`** (`128.9×` CPU) |
 | **RoboTwin 2.0** *(SAPIEN 3 dual-arm)* | [`lingbot-vla-v2-base-p150`](https://huggingface.co/changh95/lingbot-vla-v2-base-p150) | `lerobot/lingbot_vla_v2_robotwin` | `0.999995` | **12/16 (`75.0%`)** (8 tasks) | **`147.18 ms`** (`68.1×` CPU) |
+| **RoboTwin 2.0** *(SAPIEN 3 dual-arm)* | [`rdt2-base-p150`](https://huggingface.co/changh95/rdt2-base-p150) | `zaleni/RDT2-RoboTwin-Full` | `0.999796` | **9/16 (`56.3%`)** (4 tasks; `open_microwave` 4/4) | **`31.73 ms`** (`31.5 Hz`, `322×` CPU) |
 | **SimplerEnv** *(SAPIEN 2.2 WidowX)* | [`eo1-base-p150`](https://huggingface.co/changh95/eo1-base-p150) | `IPEC-COMMUNITY/eo1-qwen25_vl-bridge` | `0.999964` | **13/20 (`65.0%`)** (4/4 tasks) | **`118.90 ms`** |
 | **SimplerEnv** *(SAPIEN 2.2 WidowX)* | [`xvla-base-p150`](https://huggingface.co/changh95/xvla-base-p150) | `lerobot/xvla-widowx` | `0.999950` | **12/20 (`60.0%`)** (`table_1: 80%`) | **`63.62 ms`** |
 | **SimplerEnv** *(SAPIEN 2.2 WidowX)* | [`vla-jepa-base-p150`](https://huggingface.co/changh95/vla-jepa-base-p150) | `lerobot/VLA-JEPA-SimplerEnv` | `0.999514` | **11/20 (`55.0%`)** (4/4 tasks) | **`11.38 ms` (`88 Hz`)** |
@@ -89,9 +90,8 @@ Beyond MuJoCo LIBERO-Spatial & LIBERO-10 (`345/360 = 95.8%`), our Blackhole mega
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **Imitation (4/4)** | `act`, `diffusion`, `vqbet`, `multi_task_dit` | Done | Done (`ttml`) | 4-chip DDP + FSDP | Done |
 | **RL / Model-Based RL (2/2)** | `gaussian_actor` (`SAC`), `tdmpc` (`3,685 samp/s`, `28.2 ms` CEM `4.56×`) | Done | Done (`ttml` / CEM-MPPI) | 1-chip | Done |
-| **VLA — Train + Megakernel (3)** | `smolvla`, `pi0`, `pi05` | Done | Done (`11.45 / 28.16 / 28.43 ms` MK + `ttml` RTC) | 4-chip DDP + FSDP | Done |
-| **VLA — Hierarchical Sys2 + Sys1 (1)** | `fineart_vla` | Partial (`tt-lerobot-train-joint`) | Done (`44.89 ms` Sys1 + `6.10 ms/tok` Sys2 MK) | 4-chip Train / 1-chip MK | Done (MK) / Partial (Train) |
-| **VLA — Persistent Megakernel (12)** | `vla_jepa`, `g05`, `groot`, `nat_vla`, `evo1`, `molmoact2`, `wall_oss_05`, `dm05`, `xvla`, `eo1`, `lingbot_vla_v2`, `pi0_fast` | Not Ported | Done (`ttnn.generic_op`, `13.1–188.5 ms`) | 1-chip `11×10` | Done (Inference) |
+| **VLA — Train + Megakernel (8)** | `smolvla`, `pi0`, `pi05`, `fineart_vla`, `xvla`, `vla_jepa`, `g05`, `groot` | Done (`tt-lerobot-train`, LoRA + 4-chip FSDP) | Done (`11.45–75.9 ms` MK + `ttml` RTC) | 4-chip DDP + FSDP | Done |
+| **VLA — Persistent Megakernel (8)** | `nat_vla`, `evo1`, `molmoact2`, `wall_oss_05`, `dm05`, `eo1`, `lingbot_vla_v2`, `pi0_fast` | Not Ported | Done (`ttnn.generic_op`, `28.3–188.5 ms`) | 1-chip `11×10` | Done (Inference) |
 | **WAM — Persistent Megakernel (6/7)** | `lawam`, `fastwam`, `cosmos3_edge`, `longwam`, `lingbot_va`, `cosmos3_nano` | Not Ported | Done (`ttnn.generic_op`, LIBERO `85–100%`) | 1-chip `11×10` + `1×2` & `1×4` Fabric TP | Done (Inference) |
 | **Not Ported (3/31)** | `flux3`, `praxis`, `wall_x` | Not Ported | Not Ported | — | Gated HF (`HTTP 403`: `flux3`, `praxis`) / legacy (`wall_x`, superseded by `wall_oss_05`) |
 
@@ -108,8 +108,8 @@ Beyond MuJoCo LIBERO-Spatial & LIBERO-10 (`345/360 = 95.8%`), our Blackhole mega
 | Real-Time Chunking (`RTC`: `mode="trained"` & `mode="guided"`) | Done | `trained` (`pi05`) + on-device Blackhole `ttml` VJP `guided` (`smolvla` `0.99996`, `pi0`, `pi05` `0.9982`) |
 | Reward Models (`4/4` Inference, `2/2` Trainable) | Done | `robometer` (`14.9×`), `topreward` (`10.0×`), `sarm` (Train+Infer `0.999999`), `reward_classifier` (Train+Infer `0.99999`) |
 | System 2 VLM (`Qwen3-VL-4B-Instruct`) & 4-Chip Cluster | Done | `46.9 tok/s` 1c / `58.7 tok/s` 2c TP (`tt-lerobot-vlm-server`, `tt-lerobot-cluster`) |
-| RL: Blackhole `SAC`, `TD-MPC` & Multi-Policy `GRPO` | Partial | `TTSACTrainer` (`0.99998`), `TDMPCTTML` (`3,685 samp/s`, `28.2 ms` CEM), & 5-policy `tt-lerobot-grpo` Done; gRPC HIL-SERL daemon not wrapped |
-| Console CLIs (10 compute + 13 pure-CPU + 2 extras) | Done / Partial | `eval`, `policy-server`, `rollout`, `record`, `vlm-server`, `score`, `info`, `cluster`, `grpo` Done; `train` covers 8 policies + 2 rewards |
+| RL: Blackhole `SAC`, `TD-MPC`, `GRPO` & gRPC `HIL-SERL` | Done | `TTSACTrainer` (`0.99998`), `TDMPCTTML` (`3,685 samp/s`, `28.2 ms` CEM), 5-policy `tt-lerobot-grpo`, & wire-compatible gRPC `tt-lerobot-rl-learner` / `tt-lerobot-rl-actor` |
+| Console CLIs (10 compute + 13 pure-CPU + 2 extras) | Done | `train` (13 policies + 2 rewards), `eval`, `policy-server`, `rollout`, `record`, `vlm-server`, `score`, `info`, `rl-learner`, `rl-actor`, `cluster`, `grpo` |
 
 ![Blackhole-trained pi0.5 LIBERO Spatial closed-loop rollout via 28.4 ms megakernel](docs/assets/pi05_libero_spatial_success.png)
 

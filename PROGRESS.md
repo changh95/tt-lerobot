@@ -2,6 +2,29 @@
 
 ---
 
+## 2027-01-01 — Full OCI Containerization (26/26 HF Repos), Closed-Loop `rdt2` + `nat-vla` Conversions, & Track 4 Training/HIL-SERL Expansion
+
+### Track 1 — All 26 / 26 Hugging Face Megakernel Repos Published as Live-Verified Schema-5.1 OCI Containers
+- Built shared Blackhole base image `tt-model/tt-lerobot-base:v1` (`tt-metal 668c290` + 9 pure-header LLK compatibility shims) and built, offline zero-UMD checked, live Blackhole silicon HTTP smoke-tested, exported (`image/`, `tt_kernel_manifest.json`, `build_info.json`, `tt-model.yaml`, `smoke_result.json`), and pushed **all 21 remaining repos** (`18` single-chip `p150` + `3` multi-chip `1×4` Fabric TP4 `p300x2`), completing **26 / 26 OCI-containerized HF repos**:
+  - **18 single-chip `p150` newly containerized**: `smolvla` (`12.35 ms`), `lawam` (`17.28 ms`), `g05` (`26.74 ms`), `nat-vla` (`28.57 ms`), `pi0` (`32.43 ms`), `evo1` (`39.02 ms`), `fineart-vla` (`45.36 ms`), `molmoact2` (`51.17 ms`), `wall-oss-0.5` (`57.16 ms`), `cosmos3-edge` (`60.50 ms`), `dm05` (`60.64 ms`), `fastwam` (`64.00 ms`), `eo1` (`123.56 ms`), `lingbot-vla-v2` (`141.58 ms`), `cosmos3-nano` (`221.72 ms`), `longwam` (`284.05 ms`), `lingbot-va` (`298.16 ms`), `pi0-fast` (`489.29 ms`).
+  - **3 multi-chip `1×4` Fabric TP4 `p300x2` newly containerized** (with dual-ABI `FABRIC_2D_TORUS_X` routing in `tt_lerobot/megakernel/fabric_tp/kernels/fabric_tp.hpp` + `call_setup_fabric_connection` in `fabric_tp/mesh.py`): `cosmos3-nano-base-p300x2` (`137.95 ms`), `longwam-base-p300x2` (`206.54 ms`), `lingbot-va-base-p300x2` (`764.93 ms` full first-chunk `reset=True`).
+  - Added `make_lazy_asgi_app(...)` in `tt_lerobot/megakernel/common.py` and standalone container compatibility fallbacks (`pi0_fast/runner.py`, `g05/{config,weights}.py`, `nat_vla/_nat_tokenizer.py`, `lingbot_va*/model.py`, and new `server.py` for all 3 TP4 packages).
+
+### Track 2 — Real Closed-Loop Blackhole Demos for `rdt2` (RoboTwin 2.0) & `nat-vla` (LIBERO-Spatial)
+- **`changh95/rdt2-base-p150` (`zaleni/RDT2-RoboTwin-Full`, Chip 0)**: Added backwards-compatible variable `action_dim`/`state_dim <= 32` & 3-camera panorama support in `tt_lerobot/megakernel/rdt2/` (zero C++ kernel edits), verified **`PCC = 0.999796`** (`0.0` determinism diff, **`322.05×`** vs CPU FP32), achieved **9 / 16 (`56.25%`)** real closed-loop RoboTwin 2.0 success across 4 tasks (`open_microwave` **4/4**, `turn_switch` **3/4**, `click_bell` **1/4**, `click_alarmclock` **1/4**) at **`31.73 ms` (`31.5 Hz`)**, and published crisp `640×552` H.264 `demo/robotwin2/` + unified `## Demos` README to HF.
+- **`changh95/nat-vla-base-p150` (`changh95/nat-vla-450m-libero-spatial`, Chip 1)**: Fine-tuned all 16 LFM2-350M layers + tied embeddings (`313.8M` params, 4,500 steps × `B=32`) directly on Blackhole Chip 1 over all 10 tasks of `lerobot/libero_spatial_image`, published [`changh95/nat-vla-450m-libero-spatial`](https://huggingface.co/changh95/nat-vla-450m-libero-spatial), verified **`70/70 (100.0%)`** exact 14-token FP32 parity (**`PCC = 1.000000`**), achieved **13 / 20 (`65.0%`)** real closed-loop LIBERO-Spatial success across **9 / 10** tasks (`T2, T3, T5, T7` at **100%**) at **`28.26 ms` (`35.4 Hz`)**, and published `demo/libero_spatial/` + unified `## Demos` README to HF.
+
+### Track 4 — `tt-lerobot-train` Expanded (`8 → 13` Policies, 4-Chip FSDP/LoRA) & gRPC HIL-SERL
+- **Track 4A (`fineart_vla`)**: Wired officially into `tt-lerobot-train --policy.type=fineart_vla` (`JointTextActionVLATTML` + Knowledge Insulation + System 2 Text CE + System 1 Flow + LoRA + 4-chip FSDP). Real cached `lerobot/FineART-VLA-subtask-midtrained` on Chip 2: **Sys1 `PCC = 0.999572`**, **Sys2 Logits `PCC = 0.999871`**.
+- **Track 4B (`xvla`, `vla_jepa`, `g05`, `groot`)**: Added `tt_lerobot/models/{xvla,vla_jepa,g05,groot}_ttml.py` + `vla_sdpa_any` (`tt_lerobot/ops/attention.py`, supporting non-32-aligned `head_dim=48` with exact autograd). Verified forward & backward gradient parity, LoRA, lossless export, **4-chip FSDP (`test_track4_4chip_fsdp_all_5_policies` PASS)**, and real HF pretrained checkpoints on live Blackhole silicon:
+  - `lerobot/xvla-libero` (24L): **`PCC = 0.999986`**
+  - `lerobot/VLA-JEPA-LIBERO` (16L `DiT-B`): **`PCC = 0.999988`**
+  - `lerobot/g05_libero` (24L Qwen3.5 gated QK-norm + partial RoPE + AdaRMS): **`PCC = 0.999974`**
+  - `nvidia/gr00t17-lerobot-libero_spatial-640` (32L `AlternateVLDiT` + 4L adapter, `hd=48`): **`PCC = 0.999787`** (`hd=48` bwd grad `PCC = 0.996696`)
+- **Track 4C (gRPC Distributed HIL-SERL)**: Added `tt_lerobot/rl/hil_serl.py` + `tt-lerobot-rl-learner` & `tt-lerobot-rl-actor` CLIs (`pyproject.toml`), wire-compatible with `lerobot.rl.learner_service.LearnerService` (`Ready`, `StreamParameters`, `SendTransitions`, `SendInteractions`) atop `TTSACTrainer`, verified end-to-end over live localhost gRPC loopback on Blackhole silicon.
+
+---
+
 ## 2026-12-26 (Part 2) — Multi-Simulator Closed-Loop Expansion (5 Non-LIBERO Simulators, 14 Showcases, 8 HF Repos Updated)
 - **RoboTwin 2.0 (SAPIEN 3 Dual-Arm AgileX on AMD Radeon Vulkan, Chip 3)**:
   - `smolvla` (`lerobot/smolvla_robotwin`): **13/16 (`81.3%`)**, **`15.37 ms`** (`58.4×` vs CPU), `PCC = 0.999961`.

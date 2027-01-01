@@ -125,7 +125,9 @@ def test_resolve_effective_engine_auto_and_rtc_failfast():
     assert len(SUPPORTED_MEGAKERNEL_POLICIES) == 23
     assert SUPPORTED_MEGAKERNEL_POLICIES == frozenset({"pi05", *MEGAKERNEL_CATALOG.keys()})
     assert "tdmpc" in SUPPORTED_TT_POLICIES
-    assert len(SUPPORTED_TT_POLICIES) == 8
+    for p in ("fineart_vla", "xvla", "vla_jepa", "g05", "groot"):
+        assert p in SUPPORTED_TT_POLICIES
+    assert len(SUPPORTED_TT_POLICIES) == 13
 
     # auto picks megakernel for all 22 in-tree megakernels (chunk-only) + pi05 when available
     for pt in MEGAKERNEL_CATALOG:

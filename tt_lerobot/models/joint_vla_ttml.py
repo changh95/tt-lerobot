@@ -88,6 +88,36 @@ class JointTextActionVLATTML(PI05FlowMatchingTTML):
         self.lm_head.weight.tensor.set_requires_grad(True)
         self._vlm_has_trainable = True
 
+    def apply_fsdp(
+        self,
+        *,
+        mesh_axis: str = "fsdp",
+        reshard_after_forward: bool = True,
+        replicate: Tuple[str, ...] = (r"bias$", r"layernorm\.weight$", r"norm\.weight$"),
+    ) -> int:
+        count = super().apply_fsdp(
+            mesh_axis=mesh_axis,
+            reshard_after_forward=reshard_after_forward,
+            replicate=replicate,
+        )
+        mesh = ttml.mesh()
+        fsdp_size = int(mesh.axis_size(mesh_axis))
+        min_out = 32 * fsdp_size
+        if (
+            self.joint_config.vocab_size >= min_out
+            and self.joint_config.vocab_size % min_out == 0
+            and self.config.vlm_width % 32 == 0
+        ):
+            ttml.fsdp.fully_shard(
+                self.lm_head,
+                mesh_axis=mesh_axis,
+                reshard_after_forward=reshard_after_forward,
+                replicate=replicate,
+            )
+            self._fsdp_modules.append(self.lm_head)
+            count += 1
+        return count
+
     def load_vlm_head_from_arrays(self, norm_weight_1d: np.ndarray, lm_head_weight_2d: np.ndarray) -> None:
         """Load ``vlm_norm`` ``[H]`` and ``lm_head`` ``[V, H]`` weights onto Blackhole."""
         _set_gemma_norm(self.vlm_norm, norm_weight_1d)
@@ -101,14 +131,51 @@ class JointTextActionVLATTML(PI05FlowMatchingTTML):
         lm_head = pt_policy.model.paligemma_with_expert.paligemma.lm_head
         _set_linear(self.lm_head, lm_head.weight.detach().float().cpu().numpy())
 
+    def inject_vlm_lora(
+        self,
+        rank: int = 8,
+        alpha: float = 16.0,
+        target_modules: Optional[List[str]] = None,
+        lora_dropout: float = 0.0,
+    ):
+        """Inject LoRA into PaliGemma-2B layers while keeping Expert + System 2 vlm_norm/lm_head trainable."""
+        from ttml.modules import LoraConfig, LoraModel
+
+        if self.vlm_layers is None:
+            raise RuntimeError("Cannot inject VLM LoRA when include_vlm_layers=False")
+        targets = target_modules or [r"vlm_layers\.\d+\.self_attn\.(q_proj|v_proj)$"]
+        trainable = [
+            "expert_layers",
+            "expert_norm",
+            "action_in_proj",
+            "action_out_proj",
+            "time_mlp_in",
+            "time_mlp_out",
+            "vlm_norm",
+            "lm_head",
+        ]
+        lora_cfg = LoraConfig(
+            rank=rank,
+            alpha=alpha,
+            target_modules=targets,
+            trainable_modules=trainable,
+            lora_dropout=lora_dropout,
+        )
+        wrapped = LoraModel(self, lora_cfg)
+        self._vlm_has_trainable = True
+        return wrapped
+
     def export_vlm_head_to_policy(self, pt_policy) -> None:
-        """Export ``vlm_norm`` + ``lm_head`` + full π0.5 weights back to upstream policy."""
+        """Export ``vlm_norm`` + ``lm_head`` + full π0.5 weights back to upstream policy (FSDP/LoRA safe)."""
+        from tt_lerobot.models.model_utils import get_linear_merged, read_param_any_topology
+
         self.export_to_pi05_policy(pt_policy)
         with torch.no_grad():
             lm = pt_policy.model.paligemma_with_expert.paligemma.model.language_model
-            lm.norm.weight.copy_(torch.from_numpy(_get_gemma_norm(self.vlm_norm)).to(dtype=lm.norm.weight.dtype))
+            vn = read_param_any_topology(self.vlm_norm.weight.tensor).reshape(-1)
+            lm.norm.weight.copy_(torch.from_numpy(vn).to(dtype=lm.norm.weight.dtype))
             lm_head = pt_policy.model.paligemma_with_expert.paligemma.lm_head
-            w, _ = _get_linear(self.lm_head)
+            w, _ = get_linear_merged(self.lm_head)
             lm_head.weight.copy_(torch.from_numpy(w).to(dtype=lm_head.weight.dtype))
 
     def forward_joint(
@@ -229,3 +296,54 @@ class JointTextActionVLATTML(PI05FlowMatchingTTML):
             ttml.ops.binary.mul(text_loss, tw),
         )
         return total, flow_loss, text_loss
+
+
+def extract_fineart_text_targets(
+    batch: Dict[str, torch.Tensor],
+    prefix_seq_len: int,
+    *,
+    dp_mapper: Any = None,
+    dp_size: int = 1,
+) -> Optional[Tuple[int, int, ttml.autograd.Tensor, ttml.autograd.Tensor, float]]:
+    """Build shifted next-token CE targets for FineART-VLA System 2 language supervision.
+
+    Honors ``observation.language.causal_marks`` (target assistant span) when present, otherwise
+    supervises all valid language token transitions in ``observation.language.tokens``.
+    Returns ``None`` if the batch has fewer than 2 language tokens or zero valid targets.
+    """
+    from lerobot.utils.constants import (
+        OBS_LANGUAGE_ATTENTION_MASK,
+        OBS_LANGUAGE_CAUSAL_MARKS,
+        OBS_LANGUAGE_TOKENS,
+    )
+
+    if OBS_LANGUAGE_TOKENS not in batch or OBS_LANGUAGE_ATTENTION_MASK not in batch:
+        return None
+    lang_tokens = batch[OBS_LANGUAGE_TOKENS].long().cpu().numpy()  # [B, L]
+    lang_masks = batch[OBS_LANGUAGE_ATTENTION_MASK].bool().cpu().numpy()  # [B, L]
+    B, L = lang_tokens.shape
+    if L < 2:
+        return None
+    valid = lang_masks[:, :-1] & lang_masks[:, 1:]
+    causal_marks = batch.get(OBS_LANGUAGE_CAUSAL_MARKS)
+    if causal_marks is not None:
+        cm = torch.as_tensor(causal_marks, dtype=torch.bool).cpu().numpy()
+        if cm.shape == (B, L) and bool(cm[:, 1:].any()):
+            valid = valid & cm[:, 1:]
+    if not bool(valid.any()):
+        return None
+
+    text_start = prefix_seq_len - L
+    span = L - 1
+    targets = np.where(valid, lang_tokens[:, 1:], 0).astype(np.uint32)
+    mask = np.zeros((B, 1, span, 1), dtype=np.float32)
+    mask[:, 0, :, 0] = valid.astype(np.float32)
+
+    valid_per_shard = max(1.0, float(mask.sum()) / float(max(dp_size, 1)))
+    targets_tt = ttml.autograd.Tensor.from_numpy(
+        np.ascontiguousarray(targets), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32, dp_mapper
+    )
+    mask_tt = ttml.autograd.Tensor.from_numpy(
+        np.ascontiguousarray(mask), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, dp_mapper
+    )
+    return text_start, text_start + span, targets_tt, mask_tt, valid_per_shard

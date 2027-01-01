@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-from typing import Any, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 import numpy as np
-import ttml
-import ttnn
-from ttml.modules import AbstractModuleBase, LinearLayer, LoraConfig, LoraLinear, LoraModel
+
+if TYPE_CHECKING:
+    import ttml
+    from ttml.modules import AbstractModuleBase
 
 
 def mesh_data_axis(mesh=None) -> str:
     """Return the active data/shard mesh axis name (``'fsdp'`` or ``'dp'``)."""
+    import ttml
+
     m = mesh if mesh is not None else ttml.maybe_mesh()
     if m is None:
         return "dp"
@@ -21,14 +24,19 @@ def mesh_data_axis(mesh=None) -> str:
 
 def mesh_data_size(dp_mapper=None) -> int:
     """Return active DP/FSDP world size for ``dp_mapper`` (works for both ``dp`` and ``fsdp`` axes)."""
+    import ttml
+
     if dp_mapper is None:
         return 1
     m = ttml.maybe_mesh()
     return int(m.shape[1]) if m is not None else 1
 
 
-def read_param_any_topology(tensor: ttml.autograd.Tensor) -> np.ndarray:
+def read_param_any_topology(tensor: "ttml.autograd.Tensor") -> np.ndarray:
     """Download a parameter tensor cleanly across 1-chip, 4-chip DDP (replicated), and 4-chip FSDP (sharded)."""
+    import ttml
+    import ttnn
+
     mesh = ttml.maybe_mesh()
     if mesh is None or mesh.num_devices() <= 1:
         return np.array(tensor.to_numpy(ttnn.DataType.FLOAT32), dtype=np.float32, copy=True)
@@ -53,6 +61,8 @@ def read_param_any_topology(tensor: ttml.autograd.Tensor) -> np.ndarray:
 
 def get_linear_merged(layer: Any) -> Tuple[np.ndarray, Optional[np.ndarray]]:
     """Read ``(weight [out, in], bias [out] | None)`` from a ``LinearLayer`` or ``LoraLinear`` (merging LoRA + unsharding FSDP)."""
+    from ttml.modules import LoraLinear
+
     out_f = int(layer.out_features)
     in_f = int(layer.in_features)
     w_2d = read_param_any_topology(layer.weight.tensor).reshape(out_f, in_f)
@@ -68,7 +78,7 @@ def get_linear_merged(layer: Any) -> Tuple[np.ndarray, Optional[np.ndarray]]:
 
 
 def apply_fsdp_to_model(
-    model: AbstractModuleBase,
+    model: "AbstractModuleBase",
     *,
     mesh_axis: str = "fsdp",
     reshard_after_forward: bool = True,
@@ -80,6 +90,9 @@ def apply_fsdp_to_model(
     otherwise shards every tile-aligned ``LinearLayer`` whose ``out_features`` is divisible
     by ``32 * fsdp_size`` so every ported policy supports ``--parallelism.dp_shard=4``.
     """
+    import ttml
+    from ttml.modules import AbstractModuleBase, LinearLayer, LoraLinear
+
     if hasattr(model, "apply_fsdp") and callable(model.apply_fsdp):
         return int(model.apply_fsdp(mesh_axis=mesh_axis, reshard_after_forward=reshard_after_forward))
 
@@ -126,11 +139,27 @@ _DEFAULT_LORA_SPECS: dict[str, Tuple[List[str], List[str]]] = {
         [r"blocks\.\d+\.(qkv_proj|out_proj)$"],
         ["output_proj"],
     ),
+    "xvla": (
+        [r"blocks\.\d+\.(qkv|proj)$"],
+        ["action_encoder", "action_decoder"],
+    ),
+    "vla_jepa": (
+        [r"blocks\.\d+\.(to_q|to_k|to_v|to_out)$"],
+        ["act_enc_1", "act_enc_2", "act_enc_3", "act_dec_1", "act_dec_2"],
+    ),
+    "g05": (
+        [r"layers\.\d+\.(q_proj|k_proj|v_proj|o_proj)$"],
+        ["input_proj", "output_proj"],
+    ),
+    "groot": (
+        [r"blocks\.\d+\.(to_q|to_k|to_v|to_out)$"],
+        ["state_enc_1", "state_enc_2", "act_enc_w1", "act_enc_w2", "act_enc_w3", "act_dec_1", "act_dec_2"],
+    ),
 }
 
 
 def inject_lora_to_model(
-    model: AbstractModuleBase,
+    model: "AbstractModuleBase",
     policy_type: str,
     *,
     rank: int,
@@ -138,8 +167,10 @@ def inject_lora_to_model(
     target_modules: Optional[List[str]] = None,
     trainable_modules: Optional[List[str]] = None,
     lora_dropout: float = 0.0,
-) -> AbstractModuleBase:
-    """Inject ``ttml.modules.LoraModel`` into any of the 7 ported Blackhole policies."""
+) -> "AbstractModuleBase":
+    """Inject ``ttml.modules.LoraModel`` into any of the ported Blackhole policies."""
+    from ttml.modules import LoraConfig, LoraModel
+
     if rank <= 0:
         return model
     if hasattr(model, "inject_vlm_lora") and callable(model.inject_vlm_lora):

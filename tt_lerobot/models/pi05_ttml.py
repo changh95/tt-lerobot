@@ -91,7 +91,10 @@ class PI05TTMLConfig:
             min_period=float(cfg.min_period),
             max_period=float(cfg.max_period),
             train_expert_only=bool(cfg.train_expert_only if train_expert_only is None else train_expert_only),
-            knowledge_insulation=bool(getattr(policy.model.paligemma_with_expert, "knowledge_insulation", False)),
+            knowledge_insulation=bool(
+                getattr(cfg, "knowledge_insulation", False)
+                or getattr(policy.model.paligemma_with_expert, "knowledge_insulation", False)
+            ),
             rtc_training_max_delay=int(getattr(cfg, "rtc_training_max_delay", 0)),
             include_vlm_layers=include_vlm_layers,
             runner_type=runner_type,
@@ -734,9 +737,24 @@ def extract_pi05_inputs(
         )
 
         # Frozen prefix embeddings via upstream SigLIP + PaliGemma embed_language_tokens
-        prefix_embs, prefix_pad_masks, prefix_att_masks = m.embed_prefix(
-            images, img_masks, tokens, masks, states=states, state_masks=state_masks
-        )
+        # Honor FineART-VLA causal language marks on target subtask spans when present
+        from lerobot.utils.constants import OBS_LANGUAGE_CAUSAL_MARKS
+
+        causal_marks = batch.get(OBS_LANGUAGE_CAUSAL_MARKS)
+        had_attr = hasattr(m, "_lang_causal_marks")
+        prev_marks = getattr(m, "_lang_causal_marks", None)
+        if causal_marks is not None:
+            m._lang_causal_marks = causal_marks
+        try:
+            prefix_embs, prefix_pad_masks, prefix_att_masks = m.embed_prefix(
+                images, img_masks, tokens, masks, states=states, state_masks=state_masks
+            )
+        finally:
+            if causal_marks is not None:
+                if had_attr:
+                    m._lang_causal_marks = prev_marks
+                else:
+                    delattr(m, "_lang_causal_marks")
         prefix_embs_np = prefix_embs.float().cpu().numpy().astype(np.float32)  # [B, S_p, 2048]
 
         seq_p = prefix_pad_masks.shape[1]
