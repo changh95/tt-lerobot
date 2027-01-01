@@ -332,10 +332,10 @@ class NATVLAPreprocessor:
         action_min: Optional[torch.Tensor] = None,
         action_max: Optional[torch.Tensor] = None,
     ) -> None:
-        from lerobot.policies.nat_vla.nat_tokenizer import NATTokenizer
-        from lerobot.policies.nat_vla.processor_nat_vla import Vocabulary, state_bin_indices
         from safetensors.torch import load_file
         from transformers import AutoProcessor
+
+        from ._nat_tokenizer import NATTokenizer, Vocabulary, state_bin_indices
 
         self._state_bin_indices = state_bin_indices
         self.vlm_dir = Path(vlm_dir)
@@ -412,10 +412,7 @@ class NATVLAPreprocessor:
         # Slice exact valid 256 patches per camera: [num_cameras, 256, 768] -> [num_cameras * 256, 768]
         patches = proc_imgs["pixel_values"][:, :PATCHES_PER_CAM, :].reshape(-1, S_HIDDEN).to(torch.bfloat16).contiguous()
 
-        image_prompts = [
-            self.processor.replace_image_token(proc_imgs, i, use_image_special_tokens=True)
-            for i in range(len(frames))
-        ]
+        image_prompts = [self._replace_image_token(proc_imgs, i) for i in range(len(frames))]
         st_norm = self.normalize_state(state)
         ids = self.build_prompt_ids(
             instruction,
@@ -425,6 +422,18 @@ class NATVLAPreprocessor:
             control_mode=self.control_mode if control_mode is None else control_mode,
         )
         return patches, ids
+
+    def _replace_image_token(self, proc_imgs: Any, idx: int) -> str:
+        """Build expanded image placeholder string compatible with both transformers 5.12 and 5.22+."""
+        rows = int(proc_imgs["image_rows"][idx])
+        cols = int(proc_imgs["image_cols"][idx])
+        size_raw = proc_imgs["image_sizes"][idx]
+        image_size = [int(size_raw[0]), int(size_raw[1])]
+        use_thumbnail = self.processor.image_processor.use_thumbnail
+        tokens_per_tile, tokens_for_image = self.processor._get_image_num_tokens(image_size)
+        return self.processor._build_image_tokens(
+            rows, cols, tokens_per_tile, tokens_for_image, use_thumbnail, True
+        )
 
     def build_prompt_ids(
         self,

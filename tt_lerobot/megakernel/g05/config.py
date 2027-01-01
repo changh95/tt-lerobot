@@ -19,6 +19,7 @@ from __future__ import annotations
 import itertools
 import json
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -341,6 +342,237 @@ def make_libero_dim_valid_mask() -> torch.Tensor:
     return m
 
 
+# ------------------------------------------------------------------ standalone G0.5 tokenizer fallback (zero lerobot dep)
+class _G05TokenType:
+    PADDING = 0
+    IMAGE = 1
+    PROPRIO = 2
+    ACTION = 3
+    TEXT = 4
+    COT = 5
+    PRED_TEXT = 6
+
+
+@dataclass
+class _G05Segment:
+    kind: str
+    content: str = ""
+    sample_key: str = ""
+    processor: str = ""
+    masked: bool = False
+    max_tokens: Optional[int] = None
+
+
+def _g05_codec_parts(at_config: Dict[str, Any]) -> Tuple[List[str], List[str], List[str]]:
+    parts = [key for key, width in at_config["parts_meta"].items() if width is not None]
+    patterns = tuple(at_config.get("rule_based_key_patterns") or ())
+    rule_parts = [key for key in parts if any(pattern in key for pattern in patterns)]
+    neural_parts = [key for key in parts if key not in rule_parts]
+    levels = int(at_config["model_arch"]["n_codebooks"])
+    markers = [f"<{part}_{level}>" for level in range(levels) for part in neural_parts]
+    return neural_parts, rule_parts, markers + [f"<{part}>" for part in rule_parts]
+
+
+class _StandaloneG05Tokenizer:
+    """Exact standalone equivalent of ``lerobot.policies.g05.tokenizer_g05.G05Tokenizer``."""
+
+    _PLACEHOLDER = re.compile(r"<([^<>|]+)>")
+    _IGNORE_INDEX = -100
+
+    def __init__(self, processor_path: str | Path, model_config: Dict[str, Any]) -> None:
+        from transformers import AutoTokenizer
+
+        self.processor_path = Path(processor_path)
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            self.processor_path,
+            trust_remote_code=False,
+            local_files_only=True,
+        )
+        self.model_config = model_config
+        at_config = model_config["AT_CONFIG"]
+        architecture = at_config["model_arch"]
+
+        self.action_tokens = [f"<action{index:04d}>" for index in range(int(architecture["codebook_size"]))]
+        self.neural_parts, self.rule_parts, self.group_tokens = _g05_codec_parts(at_config)
+        self.tokenizer.add_tokens(self.action_tokens + self.group_tokens + ["<EOV>", "<state>"])
+
+        self.pad_token_id = int(model_config["pad_token_id"])
+        self.eos_token_id = int(model_config["eos_token_id"])
+        self.image_token_id = int(model_config["image_token_index"])
+        self.vision_start_token_id = int(self.tokenizer.convert_tokens_to_ids("<|vision_start|>"))
+        self.vision_end_token_id = int(self.tokenizer.convert_tokens_to_ids("<|vision_end|>"))
+        self.eov_token_id = int(self.tokenizer.convert_tokens_to_ids("<EOV>"))
+        self.state_token_id = int(self.tokenizer.convert_tokens_to_ids("<state>"))
+
+    def encode_text(self, text: str) -> List[int]:
+        return self.tokenizer(text, add_special_tokens=False)["input_ids"]
+
+    @staticmethod
+    def _resolve_template(template: str) -> str:
+        replacements = {
+            "<bos>": "",
+            "<eos>": "<|endoftext|>",
+            "<chat_user_prefix>": "",
+            "<chat_user_suffix>": "",
+            "<chat_assistant_prefix>": "",
+        }
+        for placeholder, value in replacements.items():
+            template = template.replace(placeholder, value)
+        return template
+
+    def _parse(self, template: str) -> List[_G05Segment]:
+        template = self._resolve_template(template)
+        segments: List[_G05Segment] = []
+        last = 0
+        for match in self._PLACEHOLDER.finditer(template):
+            if match.start() > last:
+                segments.append(_G05Segment("static", template[last : match.start()]))
+            raw = match.group(1).strip()
+            if raw in {"EOC", "EOV"}:
+                segments.append(_G05Segment("control", raw))
+                last = match.end()
+                continue
+
+            max_tokens = None
+            limit = re.match(r"^(.+)_(\d+)$", raw)
+            if limit:
+                raw, max_tokens = limit.group(1), int(limit.group(2))
+            masked = raw.endswith("_!")
+            key = raw[:-2] if masked else raw
+            if "_" not in key:
+                token = f"<{raw}>"
+                token_id = self.tokenizer.convert_tokens_to_ids(token)
+                if token_id is None:
+                    raise ValueError(f"Unknown G0.5 template token {token!r}.")
+                segments.append(_G05Segment("static", token))
+            else:
+                sample_key, processor = key.rsplit("_", 1)
+                segments.append(
+                    _G05Segment(
+                        "dynamic",
+                        sample_key=sample_key,
+                        processor=processor,
+                        masked=masked,
+                        max_tokens=max_tokens,
+                    )
+                )
+            last = match.end()
+        if last < len(template):
+            segments.append(_G05Segment("static", template[last:]))
+        return segments
+
+    @staticmethod
+    def _slice_segments(segments: List[_G05Segment], mode: Optional[str], *, pred_eov: bool) -> List[_G05Segment]:
+        eoc = next((i for i, s in enumerate(segments) if s.kind == "control" and s.content == "EOC"), None)
+        eov = next((i for i, s in enumerate(segments) if s.kind == "control" and s.content == "EOV"), None)
+
+        def strip(values: List[_G05Segment], keep_eov: bool) -> List[_G05Segment]:
+            output: List[_G05Segment] = []
+            after_eoc = False
+            for seg in values:
+                if seg.kind == "control":
+                    if seg.content == "EOC":
+                        after_eoc = True
+                    elif seg.content == "EOV" and keep_eov:
+                        output.append(_G05Segment("dynamic", content="<EOV>", processor="text", masked=not pred_eov))
+                    continue
+                if after_eoc and seg.kind == "static":
+                    output.append(_G05Segment("dynamic", content=seg.content, processor="text", masked=False))
+                else:
+                    output.append(seg)
+            return output
+
+        if mode == "context":
+            return strip(segments if eoc is None else segments[:eoc], keep_eov=True)
+        if mode == "prefix":
+            return strip(segments if eov is None else segments[: eov + 1], keep_eov=True)
+        if mode == "suffix":
+            return [] if eov is None else strip(segments[eov + 1 :], keep_eov=False)
+        return strip(segments, keep_eov=True)
+
+    def _serialize_segment(
+        self,
+        segment: _G05Segment,
+        sample: Dict[str, Any],
+        *,
+        action_codec: Any = None,
+        action_ids: Optional[List[int]] = None,
+    ) -> Tuple[List[int], List[int], List[float]]:
+        if segment.kind == "static":
+            ids = self.encode_text(segment.content)
+            return ids, [self._IGNORE_INDEX] * len(ids), [float(_G05TokenType.TEXT)] * len(ids)
+
+        if segment.sample_key:
+            if segment.sample_key not in sample:
+                raise KeyError(f"G0.5 prompt is missing sample field {segment.sample_key!r}.")
+            value = sample[segment.sample_key]
+        else:
+            value = segment.content
+
+        if segment.processor == "text":
+            ids = self.encode_text(value if isinstance(value, str) else str(value))
+            token_type = _G05TokenType.TEXT if segment.masked else _G05TokenType.PRED_TEXT
+            labels = [self._IGNORE_INDEX] * len(ids) if segment.masked else ids.copy()
+        elif segment.processor == "image":
+            if not isinstance(value, (tuple, list)) or len(value) != 2:
+                raise ValueError("G0.5 image placeholders require an (height, width) pair.")
+            height, width = (int(item) for item in value)
+            vision = self.model_config["vision"]
+            count = (height // int(vision["patch_size"]) // int(vision["spatial_merge_size"])) * (
+                width // int(vision["patch_size"]) // int(vision["spatial_merge_size"])
+            )
+            ids = [self.vision_start_token_id] + [self.image_token_id] * count + [self.vision_end_token_id]
+            labels = [self._IGNORE_INDEX] * len(ids)
+            types = [float(_G05TokenType.TEXT)] + [float(_G05TokenType.IMAGE)] * count + [float(_G05TokenType.TEXT)]
+            return ids, labels, types
+        elif segment.processor == "proprio":
+            state = value["value"] if isinstance(value, dict) else value
+            count = 1 if torch.as_tensor(state).ndim <= 1 else int(torch.as_tensor(state).shape[0])
+            ids = [self.state_token_id] * count
+            labels = [self._IGNORE_INDEX] * count
+            token_type = _G05TokenType.PROPRIO
+        elif segment.processor == "action":
+            if action_ids is None:
+                raise RuntimeError("This G0.5 template has an ActionCodec target but the sample has no action.")
+            ids = list(action_ids)
+            labels = ids.copy()
+            token_type = _G05TokenType.ACTION
+        else:
+            ids = self.encode_text(value if isinstance(value, str) else str(value))
+            labels = [self._IGNORE_INDEX] * len(ids) if segment.masked else ids.copy()
+            token_type = _G05TokenType.COT
+
+        if segment.max_tokens is not None:
+            ids = ids[: segment.max_tokens]
+            labels = labels[: segment.max_tokens]
+        return ids, labels, [float(token_type)] * len(ids)
+
+    def _serialize(
+        self,
+        sample: Dict[str, Any],
+        *,
+        mode: Optional[str],
+        action_codec: Any = None,
+        action_ids: Optional[List[int]] = None,
+        drop_proprio: bool = False,
+    ) -> Tuple[List[int], List[int], List[float]]:
+        pred_eov = bool(self.model_config.get("input_preprocessor", {}).get("pred_eov", False))
+        segments = self._slice_segments(self._parse(sample["template"]), mode, pred_eov=pred_eov)
+        ids: List[int] = []
+        labels: List[int] = []
+        types: List[float] = []
+        for seg in segments:
+            if drop_proprio and seg.processor == "proprio":
+                continue
+            s_ids, s_labels, s_types = self._serialize_segment(
+                seg, sample, action_codec=action_codec, action_ids=action_ids
+            )
+            ids.extend(s_ids)
+            labels.extend(s_labels)
+            types.extend(s_types)
+        return ids, labels, types
+
+
 # ------------------------------------------------------------------ exact G0.5 preprocessor & postprocessor
 class G05Preprocessor:
     """Exact standalone LeRobot G0.5 preprocessor & postprocessor (no GPU required, cached tokenizer).
@@ -366,7 +598,10 @@ class G05Preprocessor:
         config_json: Dict[str, Any],
         eps: float = 1e-8,
     ) -> None:
-        from lerobot.policies.g05.tokenizer_g05 import G05Tokenizer
+        try:
+            from lerobot.policies.g05.tokenizer_g05 import G05Tokenizer
+        except ImportError:
+            G05Tokenizer = _StandaloneG05Tokenizer  # type: ignore[misc,assignment]
 
         self.snapshot_dir = Path(snapshot_dir)
         self.config_json = config_json

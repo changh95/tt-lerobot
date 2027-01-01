@@ -252,6 +252,16 @@ def discover_mesh_dram_halves(mesh: Any, ncol: int = 11) -> List[DramHalves]:
     return out
 
 
+def call_setup_fabric_connection(mesh: Any, src_n: Any, dst_n: Any, link: int, pd: Any, core: Any):
+    """Compat wrapper supporting both 6-arg (newer tt-metal) and 5-arg (tt-metal 668c290) setup_fabric_connection."""
+    import ttnn
+
+    try:
+        return ttnn.setup_fabric_connection(mesh, src_n, dst_n, link, pd, core)
+    except TypeError:
+        return ttnn.setup_fabric_connection(src_n, dst_n, link, pd, core)
+
+
 def verify_mesh_fabric_links(mesh: Any, tp_size: int, links: int = FT_LINKS_PER_DIR) -> None:
     """Verify every required 1-hop neighbor link exists before building programs."""
     import ttnn
@@ -263,7 +273,7 @@ def verify_mesh_fabric_links(mesh: Any, tp_size: int, links: int = FT_LINKS_PER_
             dst_n = fabric_node_id(mesh, peer)
             for link in range(links):
                 pd = ttnn.ProgramDescriptor(kernels=[], semaphores=[], cbs=[])
-                ttnn.setup_fabric_connection(mesh, src_n, dst_n, link, pd, ttnn.CoreCoord(0, 0))
+                call_setup_fabric_connection(mesh, src_n, dst_n, link, pd, ttnn.CoreCoord(0, 0))
 
 
 def setup_tp_fabric_connections(
@@ -285,7 +295,7 @@ def setup_tp_fabric_connections(
         peer = (coord ^ 1) if tp_size == 2 else ((coord + sp.direction) % tp_size)
         dst_n = fabric_node_id(mesh, peer)
         core = ttnn.CoreCoord(sp.core_x, sp.core_y)
-        args = list(ttnn.setup_fabric_connection(mesh, src_n, dst_n, sp.link, pd, core))
+        args = list(call_setup_fabric_connection(mesh, src_n, dst_n, sp.link, pd, core))
         out[(sp.core_x, sp.core_y)] = args
     return out
 

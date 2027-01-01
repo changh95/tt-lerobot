@@ -28,8 +28,8 @@ from pydantic import BaseModel, Field
 
 # Allow running directly either inside tt-lerobot or from the packaged HF repo `code/server/app.py`
 _HERE = Path(__file__).resolve()
-for _cand in (_HERE.parents[3], _HERE.parents[1]):
-    if str(_cand) not in sys.path:
+for _cand in (_HERE.parents[4] if len(_HERE.parents) > 4 else _HERE.parent, _HERE.parents[2] if len(_HERE.parents) > 2 else _HERE.parent):
+    if (_cand / "tt_lerobot").is_dir() and str(_cand) not in sys.path:
         sys.path.insert(0, str(_cand))
 
 try:
@@ -129,6 +129,23 @@ def main() -> None:
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")
     finally:
         model.close()
+
+
+def _build_model_from_env():
+    weights = os.environ.get("EVO1_WEIGHTS") or os.environ.get("HF_MODEL") or "zuoxingdong/evo1_libero"
+    model = Evo1Megakernel(
+        weights,
+        device_id=int(os.environ.get("TT_DEVICE_ID", "0")),
+        num_cameras=int(os.environ.get("EVO1_NUM_CAMERAS", "2")),
+        num_steps=int(os.environ.get("EVO1_NUM_STEPS", "32")),
+    )
+    model.warmup()
+    return model
+
+
+from tt_lerobot.megakernel.common import make_lazy_asgi_app as _make_lazy_asgi_app
+
+app = _make_lazy_asgi_app("evo1-base-p150", _build_model_from_env, create_app)
 
 
 if __name__ == "__main__":

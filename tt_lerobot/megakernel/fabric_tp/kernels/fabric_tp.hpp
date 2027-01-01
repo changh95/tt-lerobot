@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 #include "api/dataflow/dataflow_api.h"
 #if defined(COMPILE_FOR_BRISC)
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
@@ -380,6 +381,63 @@ __attribute__((noinline)) inline void ar_ncrisc_gather_pipelined_bfp8(
 // ------------------------------------------------------------------ BRISC (NoC-1) Fabric Sender + Epoch Wait
 constexpr uint32_t FT_HDR_STRIDE = sizeof(PACKET_HEADER_TYPE);
 
+template <typename RT, typename = void>
+struct ft_has_2d_codec : std::false_type {};
+template <typename RT>
+struct ft_has_2d_codec<RT, std::void_t<decltype(std::declval<const RT*>()->mesh_x_size)>> : std::true_type {};
+
+template <typename RT, typename HDR>
+__attribute__((noinline, optimize("Os"))) inline void ft_set_route_2d_impl(
+    const tt_l1_ptr RT* rt,
+    volatile tt_l1_ptr HDR* hdr,
+    bool dir_plus,
+    uint32_t hops) {
+    if constexpr (ft_has_2d_codec<RT>::value) {
+        // Newer tt-metal: coordinate-indexed 2D route map (Routing2DCodec)
+        const uint32_t y_sz = rt->mesh_y_size;
+        const uint32_t x_sz = rt->mesh_x_size;
+        const uint32_t my_x = rt->my_mesh_coord_x;
+        const uint32_t map_bytes = y_sz + x_sz;
+        for (uint32_t i = 0u; i < map_bytes; ++i) {
+            hdr->route_buffer[i] = 0u;
+        }
+        const uint32_t step = dir_plus ? 1u : (x_sz - 1u);
+        const uint8_t fwd_act = dir_plus ? 0x01u : 0x02u;  // ACTION_EAST / ACTION_WEST
+        uint32_t cur_x = my_x;
+        for (uint32_t h = 1u; h < hops; ++h) {
+            cur_x = (cur_x + step) % x_sz;
+            hdr->route_buffer[y_sz + cur_x] = fwd_act;
+        }
+        cur_x = (cur_x + step) % x_sz;
+        hdr->route_buffer[y_sz + cur_x] = 0x20u;  // ACTION_LOCAL_DELIVER
+        hdr->dst_start_node_id = (static_cast<uint32_t>(rt->my_mesh_id) << 16) | cur_x;
+        hdr->mcast_params_64 = 0u;
+        hdr->routing_fields.value = 0u;
+    } else {
+        // tt-metal 668c290: hop-indexed 2D HybridMeshPacketHeader route_buffer
+        const uint32_t my_dev = static_cast<uint32_t>(rt->my_device_id);
+        const uint32_t dst_dev = (my_dev + (dir_plus ? hops : (4u - (hops & 3u)))) & 3u;
+        hdr->dst_start_node_id = (static_cast<uint32_t>(rt->my_mesh_id) << 16) | dst_dev;
+        hdr->mcast_params_64 = 0u;
+        hdr->is_mcast_active = 0u;
+        hdr->routing_fields.value = 0u;
+        if (dir_plus) {
+            hdr->routing_fields.branch_east_offset = 1u;
+        } else {
+            hdr->routing_fields.branch_west_offset = 1u;
+        }
+        const uint8_t fwd_cmd = dir_plus ? 0x01u : 0x02u;   // FORWARD_EAST / FORWARD_WEST
+        const uint8_t stop_cmd = dir_plus ? 0x02u : 0x01u;  // opposite direction terminates at dst
+        for (uint32_t i = 0u; i + 1u < hops; ++i) {
+            hdr->route_buffer[i] = fwd_cmd;
+        }
+        hdr->route_buffer[hops - 1u] = stop_cmd;
+        for (uint32_t i = hops; i < sizeof(hdr->route_buffer); ++i) {
+            hdr->route_buffer[i] = 0u;
+        }
+    }
+}
+
 // Program unicast route on either 1D LowLatencyPacketHeader (TP=2 FABRIC_1D) or 2D HybridMeshPacketHeader
 // (TP=4 1x4 FABRIC_2D_TORUS_X ring, giving explicit +1 EAST vs -1 WEST directional control for 2-hop balance).
 __attribute__((noinline, optimize("Os"))) inline void ft_set_route(
@@ -388,26 +446,7 @@ __attribute__((noinline, optimize("Os"))) inline void ft_set_route(
     uint32_t hops) {
 #if defined(FABRIC_2D)
     const auto* rt = reinterpret_cast<const tt_l1_ptr routing_l1_info_t*>(ROUTING_TABLE_BASE);
-    const uint32_t y_sz = rt->mesh_y_size;
-    const uint32_t x_sz = rt->mesh_x_size;
-    const uint32_t my_x = rt->my_mesh_coord_x;
-    const uint32_t map_bytes = y_sz + x_sz;
-    for (uint32_t i = 0u; i < map_bytes; ++i) {
-        hdr->route_buffer[i] = 0u;
-    }
-    const uint32_t step = dir_plus ? 1u : (x_sz - 1u);
-    const uint8_t fwd_act = dir_plus ? tt::tt_fabric::Routing2DCodec::ACTION_EAST
-                                     : tt::tt_fabric::Routing2DCodec::ACTION_WEST;
-    uint32_t cur_x = my_x;
-    for (uint32_t h = 1u; h < hops; ++h) {
-        cur_x = (cur_x + step) % x_sz;
-        hdr->route_buffer[y_sz + cur_x] = fwd_act;
-    }
-    cur_x = (cur_x + step) % x_sz;
-    hdr->route_buffer[y_sz + cur_x] = tt::tt_fabric::Routing2DCodec::ACTION_LOCAL_DELIVER;
-    hdr->dst_start_node_id = (static_cast<uint32_t>(rt->my_mesh_id) << 16) | cur_x;
-    hdr->mcast_params_64 = 0u;
-    hdr->routing_fields.value = 0u;
+    ft_set_route_2d_impl(rt, hdr, dir_plus, hops);
 #else
     (void)dir_plus;
     fabric_set_unicast_route<false>(

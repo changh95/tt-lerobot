@@ -377,6 +377,25 @@ class WanDiTWeightsOnDevice:
         return deltas
 
 
+def _has_llk_in1_column_stride() -> bool:
+    for root in (os.environ.get("TT_METAL_HOME"), os.environ.get("TT_METAL_RUNTIME_ROOT")):
+        if not root:
+            continue
+        hdr = Path(root) / "tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_unpack_AB_matmul_api.h"
+        if hdr.is_file():
+            return "llk_unpack_AB_matmul_set_in1_column_stride" in hdr.read_text(errors="ignore")
+    try:
+        import ttnn
+
+        for base in Path(ttnn.__file__).resolve().parents[:4]:
+            hdr = base / "tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_unpack_AB_matmul_api.h"
+            if hdr.is_file():
+                return "llk_unpack_AB_matmul_set_in1_column_stride" in hdr.read_text(errors="ignore")
+    except Exception:
+        pass
+    return True
+
+
 class WanDiTStageProgram:
     """One specialized persistent ``ttnn.generic_op`` stage for LingBot-VA."""
 
@@ -650,6 +669,14 @@ class WanDiTStageProgram:
             ("LVA_MM_FID", str(self.preset.mm_fidelity)),
             ("LVA_ATT_FID", str(self.preset.att_fidelity)),
         ]
+        trisc_defines = list(defines)
+        if not _has_llk_in1_column_stride():
+            trisc_defines.append(
+                (
+                    "llk_unpack_AB_matmul_set_in1_column_stride(cb,st)",
+                    "((void)(TT_SETDMAREG(0,LOWER_HALFWORD(get_local_cb_interface(get_operand_id(cb)).fifo_page_size*(st)),0,LO_16(p_gpr_unpack::TILE_SIZE_A))))",
+                )
+            )
         fp = ttnn.KernelDescriptor.SourceType.FILE_PATH
         dm = ttnn.DataMovementConfigDescriptor
         kernels = [
@@ -680,7 +707,7 @@ class WanDiTStageProgram:
                 compile_time_args=ct,
                 runtime_args=rt_t,
                 common_runtime_args=[],
-                defines=defines,
+                defines=trisc_defines,
                 config=cc,
             ),
         ]

@@ -145,5 +145,22 @@ def main() -> None:
         model.close()
 
 
+def _build_model_from_env():
+    import os
+
+    weights = os.environ.get("WALL_OSS_05_WEIGHTS") or os.environ.get("HF_MODEL") or C.REPO_ID
+    return WallOSS05Megakernel.from_pretrained(
+        weights,
+        device_id=int(os.environ.get("TT_DEVICE_ID", "0")),
+        dispatch=os.environ.get("PI05_DISPATCH", "tensix"),
+        num_steps=int(os.environ.get("WALL_OSS_05_NUM_STEPS", str(C.DEFAULT_NUM_STEPS))),
+    )
+
+
+from tt_lerobot.megakernel.common import make_lazy_asgi_app as _make_lazy_asgi_app
+
+app = _make_lazy_asgi_app("wall-oss-0.5-base-p150", _build_model_from_env, create_app)
+
+
 if __name__ == "__main__":
     main()

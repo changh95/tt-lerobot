@@ -76,6 +76,10 @@ def create_app(model: Any):
             "actions": actions.tolist(),
             "shape": list(actions.shape),
             "info": info,
+            "timing_ms": {
+                "inference": info.get("device_ms"),
+                "total": info.get("e2e_ms", info.get("total_ms")),
+            },
         }
 
     @app.post("/subtask")
@@ -151,6 +155,29 @@ def main() -> None:
         uvicorn.run(app, host=args.host, port=args.port)
     finally:
         model.close()
+
+
+def _build_model_from_env():
+    import os
+    from .model import FineARTVLAMegakernel
+
+    weights = (
+        os.environ.get("FINEART_WEIGHTS")
+        or os.environ.get("HF_MODEL")
+        or "lerobot/FineART-VLA-subtask-midtrained"
+    )
+    model = FineARTVLAMegakernel.from_pretrained(
+        weights,
+        device_id=int(os.environ.get("TT_DEVICE_ID", "0")),
+        lm_head_dtype=os.environ.get("FINEART_LM_HEAD_DTYPE", "bfp8"),
+    )
+    model.warmup()
+    return model
+
+
+from tt_lerobot.megakernel.common import make_lazy_asgi_app as _make_lazy_asgi_app
+
+app = _make_lazy_asgi_app("fineart-vla-base-p150", _build_model_from_env, create_app)
 
 
 if __name__ == "__main__":

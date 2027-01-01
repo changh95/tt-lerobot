@@ -317,9 +317,74 @@ def _deinterleave_q_gate_weight(w_q_proj_out_in: torch.Tensor, num_heads: int, h
     return torch.cat([wq, wg], dim=1).contiguous()
 
 
+def _fallback_vision_interpolation_indices_and_weights(
+    grid_thw: torch.Tensor,
+    num_grid_per_side: int,
+    mode: str = "bilinear",
+    align_corners: bool = False,
+    spatial_merge_size: int = 1,
+    padding: str = "border",
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Standalone equivalent of ``transformers.vision_utils.get_vision_interpolation_indices_and_weights``."""
+    side = int(num_grid_per_side)
+    merge = int(spatial_merge_size)
+    device = grid_thw.device
+
+    counts = grid_thw[:, 0] * grid_thw[:, 1] * grid_thw[:, 2]
+    heights = torch.repeat_interleave(grid_thw[:, 1], counts)
+    widths = torch.repeat_interleave(grid_thw[:, 2], counts)
+    starts = torch.repeat_interleave(F.pad(counts.cumsum(0)[:-1], (1, 0)), counts)
+    within = (torch.arange(counts.sum(), device=device) - starts) % (heights * widths)
+
+    blocks_w = widths // merge
+    in_col = within % merge
+    in_row = (within // merge) % merge
+    block_col = (within // (merge * merge)) % blocks_w
+    block_row = within // (merge * merge * blocks_w)
+    row = block_row * merge + in_row
+    col = block_col * merge + in_col
+
+    def _axis(index: torch.Tensor, size: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        idx = index.to(torch.float32)
+        if align_corners:
+            src = idx * (side - 1) / torch.clamp(size - 1, min=1)
+        else:
+            src = (idx + 0.5) * side / size - 0.5
+        floor = torch.floor(src)
+        if mode == "bilinear":
+            offsets = torch.arange(0, 2, device=device)
+        elif mode == "bicubic":
+            offsets = torch.arange(-1, 3, device=device)
+        else:
+            raise ValueError(f"Unsupported interpolation mode {mode!r}")
+        raw_taps = floor.long()[:, None] + offsets
+        taps = raw_taps.clamp(0, side - 1)
+        distance = (src[:, None] - floor[:, None] - offsets).abs()
+        if mode == "bilinear":
+            weights = (1 - distance).clamp(min=0)
+        else:
+            a = -0.75
+            near = ((a + 2) * distance - (a + 3)) * distance * distance + 1
+            far = ((a * distance - 5 * a) * distance + 8 * a) * distance - 4 * a
+            weights = torch.where(distance <= 1, near, far)
+        if padding == "zeros":
+            weights = weights * ((raw_taps >= 0) & (raw_taps <= side - 1))
+        return taps, weights
+
+    h_taps, h_weights = _axis(row, heights)
+    w_taps, w_weights = _axis(col, widths)
+    n = h_taps.shape[1]
+    indices = (h_taps[:, :, None] * side + w_taps[:, None, :]).reshape(-1, n * n)
+    weights = (h_weights[:, :, None] * w_weights[:, None, :]).reshape(-1, n * n)
+    return indices, weights
+
+
 def load_g05_weights(repo_or_dir: str = "lerobot/g05_libero") -> G05FoldedWeights:
     """Load, clone out of mmap, and algebraically fold all G0.5 norms & projections."""
-    from transformers.vision_utils import get_vision_interpolation_indices_and_weights
+    try:
+        from transformers.vision_utils import get_vision_interpolation_indices_and_weights
+    except ImportError:
+        get_vision_interpolation_indices_and_weights = _fallback_vision_interpolation_indices_and_weights
 
     snap = resolve_snapshot(repo_or_dir)
     cfg = json.loads((Path(snap) / "config.json").read_text())

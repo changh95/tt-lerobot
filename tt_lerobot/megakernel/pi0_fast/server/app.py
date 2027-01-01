@@ -50,7 +50,7 @@ class _ServerState:
         self.runner: Optional[PI0FastPolicyRunner] = None
         self.ready: bool = False
         self.lock = threading.Lock()
-        self.weights_repo: str = os.environ.get("PI0_FAST_WEIGHTS", "lerobot/pi0fast-libero")
+        self.weights_repo: str = os.environ.get("PI0_FAST_WEIGHTS") or os.environ.get("HF_MODEL") or "lerobot/pi0fast-libero"
         self.num_cameras: int = int(os.environ.get("PI0_FAST_NUM_IMAGES", "2"))
         self.dispatch: str = os.environ.get("PI05_DISPATCH", os.environ.get("TT_MK_DISPATCH", "tensix"))
         self.max_decoding_steps: int = int(os.environ.get("PI0_FAST_MAX_DECODE", "96"))

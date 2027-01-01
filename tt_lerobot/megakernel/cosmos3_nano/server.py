@@ -145,5 +145,26 @@ def main() -> None:
         model.close()
 
 
+def _build_model_from_env():
+    weights = (
+        os.environ.get("COSMOS3_NANO_WEIGHTS")
+        or os.environ.get("HF_MODEL")
+        or "lerobot/Cosmos3-Nano-Policy-LIBERO"
+    )
+    return Cosmos3NanoMegakernel.from_pretrained(
+        weights,
+        device_id=int(os.environ.get("TT_DEVICE_ID", "0")),
+        dispatch=os.environ.get("PI05_DISPATCH", "tensix"),
+        num_steps=int(os.environ.get("COSMOS3_NANO_NUM_STEPS", "30")),
+        sampler=os.environ.get("COSMOS3_NANO_SAMPLER", "unipc"),
+        warmup=True,
+    )
+
+
+from tt_lerobot.megakernel.common import make_lazy_asgi_app as _make_lazy_asgi_app
+
+app = _make_lazy_asgi_app("cosmos3-nano-base-p150", _build_model_from_env, create_app)
+
+
 if __name__ == "__main__":
     main()

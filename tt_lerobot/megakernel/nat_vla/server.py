@@ -33,6 +33,7 @@ class PredictRequest(BaseModel):
     action_dim: Optional[int] = Field(None, description="Optional action dimension (default 7)")
     prompt_bucket: Optional[int] = Field(None, description="Optional prompt bucket override in {64, 128, 256}")
     max_new_tokens: Optional[int] = Field(None, description="Optional NAT token count override (default 14)")
+    seed: Optional[int] = Field(None, description="Optional seed for API compatibility (NAT-VLA decode is deterministic greedy)")
 
 
 class _State:

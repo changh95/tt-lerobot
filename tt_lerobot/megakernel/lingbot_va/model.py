@@ -262,14 +262,15 @@ class LingBotVAMegakernel:
     def _ensure_frozen_modules(self) -> None:
         if self._frozen:
             return
-        from lerobot.policies.lingbot_va.utils import (
-            load_text_encoder,
-            load_tokenizer,
-        )
+        from transformers import T5TokenizerFast, UMT5EncoderModel
 
         wan_dir = resolve_frozen_wan_path(self.weights.wan_pretrained_path)
-        te = load_text_encoder(wan_dir, torch_dtype=torch.bfloat16, torch_device="cpu", subfolder="text_encoder").eval()
-        tok = load_tokenizer(wan_dir, subfolder="tokenizer")
+        te = (
+            UMT5EncoderModel.from_pretrained(wan_dir, subfolder="text_encoder", torch_dtype=torch.bfloat16)
+            .to("cpu")
+            .eval()
+        )
+        tok = T5TokenizerFast.from_pretrained(wan_dir, subfolder="tokenizer")
         self._frozen = {
             "wan_dir": wan_dir,
             "text_encoder": te,
@@ -278,12 +279,13 @@ class LingBotVAMegakernel:
 
     @torch.no_grad()
     def _encode_prompt_t5(self, text: str) -> Tuple[torch.Tensor, int]:
-        from lerobot.policies.lingbot_va.utils import clean_prompt
+        import html
+        import re
 
         self._ensure_frozen_modules()
         tok = self._frozen["tokenizer"]
         te = self._frozen["text_encoder"]
-        cleaned = clean_prompt(text)
+        cleaned = re.sub(r"\s+", " ", html.unescape(html.unescape(text)).strip()).strip()
         inputs = tok(
             [cleaned],
             padding="max_length",

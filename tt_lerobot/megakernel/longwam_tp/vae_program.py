@@ -639,14 +639,14 @@ class LongWAMTPVAEEncProgram:
             sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=cores, initial_value=0) for i in (0, 1)]
             pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
             if sh.vae_tp:
-                from tt_lerobot.megakernel.fabric_tp.mesh import fabric_node_id
+                from tt_lerobot.megakernel.fabric_tp.mesh import call_setup_fabric_connection, fabric_node_id
 
                 # Dual-pair intra-board H-halo: (0 <-> 1) and (2 <-> 3) run 2-chip H-halo in parallel!
                 src_n = fabric_node_id(self.mesh, c)
                 dst_n = fabric_node_id(self.mesh, c ^ 1)
                 for sp in sh.sender_specs:
                     core = ttnn.CoreCoord(sp.core_x, sp.core_y)
-                    fargs = list(ttnn.setup_fabric_connection(self.mesh, src_n, dst_n, sp.link, pd, core))
+                    fargs = list(call_setup_fabric_connection(self.mesh, src_n, dst_n, sp.link, pd, core))
                     pd.kernels[1].runtime_args[sp.core_x][sp.core_y].extend(fargs)
             entries[c] = pd
 

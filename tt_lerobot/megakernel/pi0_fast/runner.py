@@ -4,16 +4,284 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import time
+from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
+import torch.nn.functional as F
+from safetensors import safe_open
 from scipy.fftpack import idct
 
 from .model import PI0FastMegakernel
+
+
+def _split_hub_reference(ref: str) -> Tuple[str, Optional[str]]:
+    if "@" in ref and not Path(ref).exists():
+        repo, rev = ref.split("@", 1)
+        return repo, rev or None
+    return ref, None
+
+
+def _resolve_repo_dir(repo_or_dir: str | Path, *, revision: Optional[str] = None, allow_patterns: Optional[List[str]] = None) -> Path:
+    p = Path(repo_or_dir)
+    if p.is_dir():
+        return p.resolve()
+    from huggingface_hub import snapshot_download
+
+    kw: Dict[str, Any] = {"repo_id": str(repo_or_dir)}
+    if revision is not None:
+        kw["revision"] = revision
+    if allow_patterns is not None:
+        kw["allow_patterns"] = allow_patterns
+    token = os.environ.get("HF_TOKEN")
+    if token:
+        kw["token"] = token
+    try:
+        return Path(snapshot_download(**kw, local_files_only=True)).resolve()
+    except Exception:
+        return Path(snapshot_download(**kw)).resolve()
+
+
+def _resize_with_pad_torch(
+    images: torch.Tensor,
+    height: int,
+    width: int,
+    mode: str = "bilinear",
+) -> torch.Tensor:
+    """Exact OpenPI / LeRobot centered resize-with-pad for ``[*b, h, w, c]`` or ``[*b, c, h, w]``."""
+    if images.shape[-1] <= 4:
+        channels_last = True
+        if images.dim() == 3:
+            images = images.unsqueeze(0)
+        images = images.permute(0, 3, 1, 2)
+    else:
+        channels_last = False
+        if images.dim() == 3:
+            images = images.unsqueeze(0)
+
+    _, _, cur_height, cur_width = images.shape
+    ratio = max(cur_width / width, cur_height / height)
+    resized_height = int(cur_height / ratio)
+    resized_width = int(cur_width / ratio)
+
+    resized_images = F.interpolate(
+        images,
+        size=(resized_height, resized_width),
+        mode=mode,
+        align_corners=False if mode == "bilinear" else None,
+    )
+    if images.dtype == torch.uint8:
+        resized_images = torch.round(resized_images).clamp(0, 255).to(torch.uint8)
+    elif images.dtype == torch.float32:
+        resized_images = resized_images.clamp(0.0, 1.0)
+    else:
+        raise ValueError(f"Unsupported image dtype: {images.dtype}")
+
+    pad_h0, remainder_h = divmod(height - resized_height, 2)
+    pad_h1 = pad_h0 + remainder_h
+    pad_w0, remainder_w = divmod(width - resized_width, 2)
+    pad_w1 = pad_w0 + remainder_w
+
+    constant_value = 0 if images.dtype == torch.uint8 else 0.0
+    padded_images = F.pad(
+        resized_images,
+        (pad_w0, pad_w1, pad_h0, pad_h1),
+        mode="constant",
+        value=constant_value,
+    )
+    if channels_last:
+        padded_images = padded_images.permute(0, 2, 3, 1)
+    return padded_images
+
+
+def _load_safetensors_stats(path: Path) -> Dict[str, Dict[str, torch.Tensor]]:
+    grouped: Dict[str, Dict[str, torch.Tensor]] = {}
+    if not path.is_file():
+        return grouped
+    with safe_open(str(path), framework="pt", device="cpu") as f:
+        for k in f.keys():
+            feat, stat = k.rsplit(".", 1)
+            grouped.setdefault(feat, {})[stat] = f.get_tensor(k).float().clone()
+    return grouped
+
+
+def _apply_norm_transform(
+    tensor: torch.Tensor,
+    stats: Optional[Dict[str, torch.Tensor]],
+    norm_mode: str,
+    *,
+    eps: float = 1e-8,
+    inverse: bool = False,
+) -> torch.Tensor:
+    mode = str(norm_mode).upper()
+    if mode == "IDENTITY" or not stats:
+        return tensor
+    t = tensor.float()
+    if mode == "MEAN_STD":
+        mean = stats["mean"].to(device=t.device, dtype=t.dtype)
+        std = stats["std"].to(device=t.device, dtype=t.dtype)
+        if inverse:
+            return t * std + mean
+        return (t - mean) / (std + eps)
+    if mode == "MIN_MAX":
+        lo = stats["min"].to(device=t.device, dtype=t.dtype)
+        hi = stats["max"].to(device=t.device, dtype=t.dtype)
+        denom = torch.where((hi - lo) == 0, torch.tensor(eps, device=t.device, dtype=t.dtype), hi - lo)
+        if inverse:
+            return (t + 1.0) / 2.0 * denom + lo
+        return 2.0 * (t - lo) / denom - 1.0
+    if mode == "QUANTILES":
+        lo = stats["q01"].to(device=t.device, dtype=t.dtype)
+        hi = stats["q99"].to(device=t.device, dtype=t.dtype)
+        denom = torch.where((hi - lo) == 0, torch.tensor(eps, device=t.device, dtype=t.dtype), hi - lo)
+        if inverse:
+            return (t + 1.0) * denom / 2.0 + lo
+        return 2.0 * (t - lo) / denom - 1.0
+    if mode == "QUANTILE10":
+        lo = stats["q10"].to(device=t.device, dtype=t.dtype)
+        hi = stats["q90"].to(device=t.device, dtype=t.dtype)
+        denom = torch.where((hi - lo) == 0, torch.tensor(eps, device=t.device, dtype=t.dtype), hi - lo)
+        if inverse:
+            return (t + 1.0) * denom / 2.0 + lo
+        return 2.0 * (t - lo) / denom - 1.0
+    raise ValueError(f"Unsupported normalization mode: {norm_mode!r}")
+
+
+@dataclass
+class _FastActionTokenizer:
+    """Offline-safe FAST BPE action detokenizer loaded directly from ``processor_config.json`` + ``bpe_tokenizer``."""
+
+    bpe_tokenizer: Any
+    scale: float
+    min_token: int
+    vocab_size: int
+
+
+def _load_fast_action_tokenizer(repo_or_dir: str, revision: Optional[str] = None) -> _FastActionTokenizer:
+    from transformers import PreTrainedTokenizerFast
+
+    snap = _resolve_repo_dir(
+        repo_or_dir,
+        revision=revision,
+        allow_patterns=["processor_config.json", "bpe_tokenizer/*"],
+    )
+    pcfg = json.loads((snap / "processor_config.json").read_text())
+    bpe_file = snap / "bpe_tokenizer" / "tokenizer.json"
+    if not bpe_file.is_file():
+        bpe_file = snap / "tokenizer.json"
+    bpe_tok = PreTrainedTokenizerFast(
+        tokenizer_file=str(bpe_file),
+        clean_up_tokenization_spaces=False,
+    )
+    return _FastActionTokenizer(
+        bpe_tokenizer=bpe_tok,
+        scale=float(pcfg.get("scale", 10.0)),
+        min_token=int(pcfg.get("min_token", 0)),
+        vocab_size=int(pcfg.get("vocab_size", 1024)),
+    )
+
+
+class _SelfContainedPI0FastPreprocessor:
+    """Zero-``lerobot`` mirror of LeRobot's ``policy_preprocessor.json`` pipeline for ``pi0_fast``."""
+
+    def __init__(
+        self,
+        ckpt_dir: Path,
+        prompt_tokenizer: Any,
+        *,
+        default_max_length: int = 200,
+    ) -> None:
+        self.prompt_tokenizer = prompt_tokenizer
+        self.state_stats: Optional[Dict[str, torch.Tensor]] = None
+        self.state_norm_mode: str = "MEAN_STD"
+        self.eps: float = 1e-8
+        self.max_length: int = int(default_max_length)
+        self.padding_side: str = "right"
+        self.padding: str = "max_length"
+        self.truncation: bool = True
+        self.task_key: str = "task"
+        self._bins = np.linspace(-1.0, 1.0, 256 + 1)[:-1]
+
+        pre_json = ckpt_dir / "policy_preprocessor.json"
+        if pre_json.is_file():
+            pre_cfg = json.loads(pre_json.read_text())
+            for step in pre_cfg.get("steps", []):
+                rname = step.get("registry_name")
+                scfg = step.get("config", {})
+                if rname == "normalizer_processor":
+                    self.eps = float(scfg.get("eps", 1e-8))
+                    self.state_norm_mode = str(scfg.get("norm_map", {}).get("STATE", "MEAN_STD"))
+                    sf = step.get("state_file")
+                    if sf:
+                        stats = _load_safetensors_stats(ckpt_dir / sf)
+                        self.state_stats = stats.get("observation.state")
+                elif rname == "tokenizer_processor":
+                    self.max_length = int(scfg.get("max_length", self.max_length))
+                    self.padding_side = str(scfg.get("padding_side", "right"))
+                    self.padding = str(scfg.get("padding", "max_length"))
+                    self.truncation = bool(scfg.get("truncation", True))
+                    self.task_key = str(scfg.get("task_key", "task"))
+
+    def __call__(self, raw_batch: Dict[str, Any]) -> Dict[str, Any]:
+        out = dict(raw_batch)
+        state = torch.as_tensor(raw_batch["observation.state"], dtype=torch.float32)
+        if state.ndim == 1:
+            state = state.unsqueeze(0)
+        state_norm = _apply_norm_transform(state, self.state_stats, self.state_norm_mode, eps=self.eps, inverse=False)
+        discretized = np.asarray(np.digitize(state_norm.cpu().numpy(), bins=self._bins)) - 1
+
+        tasks_raw = raw_batch[self.task_key]
+        tasks = [tasks_raw] if isinstance(tasks_raw, str) else list(tasks_raw)
+        full_prompts = []
+        for i, task in enumerate(tasks):
+            cleaned_text = str(task).strip().replace("_", " ").replace("\n", " ")
+            state_str = " ".join(map(str, discretized[i]))
+            full_prompts.append(f"Task: {cleaned_text}, State: {state_str};\n")
+
+        enc = self.prompt_tokenizer(
+            full_prompts,
+            max_length=self.max_length,
+            truncation=self.truncation,
+            padding=self.padding,
+            padding_side=self.padding_side,
+            return_tensors="pt",
+        )
+        out["observation.language.tokens"] = enc["input_ids"].long()
+        out["observation.language.attention_mask"] = enc["attention_mask"].bool()
+        return out
+
+
+class _SelfContainedPI0FastPostprocessor:
+    """Zero-``lerobot`` mirror of LeRobot's ``policy_postprocessor.json`` unnormalizer for ``pi0_fast``."""
+
+    def __init__(self, ckpt_dir: Path) -> None:
+        self.action_stats: Optional[Dict[str, torch.Tensor]] = None
+        self.action_norm_mode: str = "MEAN_STD"
+        self.eps: float = 1e-8
+
+        post_json = ckpt_dir / "policy_postprocessor.json"
+        if post_json.is_file():
+            post_cfg = json.loads(post_json.read_text())
+            for step in post_cfg.get("steps", []):
+                if step.get("registry_name") == "unnormalizer_processor":
+                    scfg = step.get("config", {})
+                    self.eps = float(scfg.get("eps", 1e-8))
+                    self.action_norm_mode = str(scfg.get("norm_map", {}).get("ACTION", "MEAN_STD"))
+                    sf = step.get("state_file")
+                    if sf:
+                        stats = _load_safetensors_stats(ckpt_dir / sf)
+                        self.action_stats = stats.get("action")
+
+    def __call__(self, actions: torch.Tensor) -> torch.Tensor:
+        t = torch.as_tensor(actions, dtype=torch.float32)
+        return _apply_norm_transform(t, self.action_stats, self.action_norm_mode, eps=self.eps, inverse=True)
 
 
 class PI0FastPolicyRunner:
@@ -31,38 +299,64 @@ class PI0FastPolicyRunner:
         prompt_buckets: Sequence[int] = (32, 64, 128, 224),
         trust_remote_code: bool = True,
     ):
-        from lerobot.policies.pi0_fast import PI0FastConfig
-        from lerobot.policies.pi0_fast.processor_pi0_fast import make_pi0_fast_pre_post_processors_from_pretrained
-        from lerobot.utils.hub import split_hub_reference
-        from transformers import AutoProcessor, AutoTokenizer
+        from transformers import AutoTokenizer
 
         self.weights_repo = str(weights_repo_or_dir)
-        self.cfg = PI0FastConfig.from_pretrained(self.weights_repo)
-        self.cfg.device = "cpu"
-        self.cfg.compile_model = False
-        self.cfg.trust_remote_code = bool(trust_remote_code)
-
-        # Load exact pretrained preprocessor & postprocessor (CPU)
-        self.preprocessor, self.postprocessor = make_pi0_fast_pre_post_processors_from_pretrained(
-            self.cfg,
+        self.ckpt_dir = _resolve_repo_dir(
             self.weights_repo,
-            preprocessor_overrides={"device_processor": {"device": "cpu"}},
+            allow_patterns=["*.json", "*.safetensors"],
+        )
+        raw_cfg = json.loads((self.ckpt_dir / "config.json").read_text())
+        out_feats = {
+            k: SimpleNamespace(shape=tuple(v.get("shape", ())), type=v.get("type"))
+            for k, v in raw_cfg.get("output_features", {}).items()
+        }
+        self.cfg = SimpleNamespace(
+            device="cpu",
+            compile_model=False,
+            trust_remote_code=bool(trust_remote_code),
+            image_resolution=tuple(raw_cfg.get("image_resolution", (224, 224))),
+            n_action_steps=int(raw_cfg.get("n_action_steps", raw_cfg.get("chunk_size", 10))),
+            chunk_size=int(raw_cfg.get("chunk_size", 10)),
+            max_state_dim=int(raw_cfg.get("max_state_dim", 32)),
+            max_action_dim=int(raw_cfg.get("max_action_dim", 32)),
+            tokenizer_max_length=int(raw_cfg.get("tokenizer_max_length", 200)),
+            text_tokenizer_name=str(raw_cfg.get("text_tokenizer_name", "google/paligemma-3b-pt-224")),
+            action_tokenizer_name=str(raw_cfg.get("action_tokenizer_name", "physical-intelligence/fast")),
+            fast_skip_tokens=int(raw_cfg.get("fast_skip_tokens", 128)),
+            output_features=out_feats,
         )
 
-        # Load PaliGemma tokenizer + FAST action detokenizer
-        act_repo, act_rev = split_hub_reference(self.cfg.action_tokenizer_name)
-        self.action_tokenizer = AutoProcessor.from_pretrained(
-            act_repo, trust_remote_code=True, revision=act_rev, code_revision=act_rev
-        )
-        txt_repo, txt_rev = split_hub_reference(self.cfg.text_tokenizer_name)
-        self.text_tokenizer = AutoTokenizer.from_pretrained(
+        # Load PaliGemma tokenizer + offline-safe FAST BPE action detokenizer (zero lerobot dependency!)
+        act_repo, act_rev = _split_hub_reference(self.cfg.action_tokenizer_name)
+        self.action_tokenizer = _load_fast_action_tokenizer(act_repo, revision=act_rev)
+
+        txt_repo, txt_rev = _split_hub_reference(self.cfg.text_tokenizer_name)
+        txt_dir = _resolve_repo_dir(
             txt_repo,
-            trust_remote_code=True,
+            revision=txt_rev,
+            allow_patterns=["*.json", "*.model", "*.txt", "*.jinja"],
+        )
+        self.text_tokenizer = AutoTokenizer.from_pretrained(
+            str(txt_dir),
             add_eos_token=True,
             add_bos_token=False,
-            revision=txt_rev,
-            code_revision=txt_rev,
+            local_files_only=True,
         )
+        self._prompt_tokenizer = AutoTokenizer.from_pretrained(
+            str(txt_dir),
+            add_bos_token=True,
+            add_eos_token=False,
+            local_files_only=True,
+        )
+
+        # Build exact pretrained preprocessor & postprocessor (CPU, offline-safe)
+        self.preprocessor = _SelfContainedPI0FastPreprocessor(
+            self.ckpt_dir,
+            self._prompt_tokenizer,
+            default_max_length=self.cfg.tokenizer_max_length,
+        )
+        self.postprocessor = _SelfContainedPI0FastPostprocessor(self.ckpt_dir)
 
         self.bos_token_id = int(self.text_tokenizer.bos_token_id)
         self.stop_token_id = int(self.text_tokenizer.convert_tokens_to_ids("|"))
@@ -74,7 +368,7 @@ class PI0FastPolicyRunner:
 
         self.megakernel = PI0FastMegakernel(
             device,
-            self.weights_repo,
+            self.ckpt_dir,
             num_cameras=num_cameras,
             dispatch=dispatch,
             bos_token_id=self.bos_token_id,
@@ -132,19 +426,17 @@ class PI0FastPolicyRunner:
 
     def preprocess_images_batch_uint8(self, rgb_list: Sequence[np.ndarray]) -> torch.Tensor:
         """Fast single-pass batched preprocessing: ``N x [H, W, 3]`` uint8 -> ``[N, 3, 224, 224]`` float32 in ``[-1, 1]``."""
-        from lerobot.policies.common.vla_utils import resize_with_pad_torch
-
         if len(rgb_list) > 1 and all(r.shape == rgb_list[0].shape for r in rgb_list):
             t = torch.from_numpy(np.stack([np.ascontiguousarray(r) for r in rgb_list], axis=0)).float().mul_(1.0 / 255.0)
             if tuple(t.shape[1:3]) != tuple(self.cfg.image_resolution):
-                t = resize_with_pad_torch(t, *self.cfg.image_resolution)
+                t = _resize_with_pad_torch(t, *self.cfg.image_resolution)
             return t.mul_(2.0).sub_(1.0).permute(0, 3, 1, 2).contiguous()
 
         out: List[torch.Tensor] = []
         for rgb in rgb_list:
             t = torch.from_numpy(np.ascontiguousarray(rgb)).float().unsqueeze(0).mul_(1.0 / 255.0)
             if tuple(t.shape[1:3]) != tuple(self.cfg.image_resolution):
-                t = resize_with_pad_torch(t, *self.cfg.image_resolution)
+                t = _resize_with_pad_torch(t, *self.cfg.image_resolution)
             out.append(t.mul_(2.0).sub_(1.0).permute(0, 3, 1, 2).contiguous())
         return torch.cat(out, dim=0)
 

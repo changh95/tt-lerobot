@@ -202,3 +202,61 @@ def wilson_ci95(successes: int, total: int) -> Tuple[float, float]:
     center = (p + z * z / (2.0 * total)) / denom
     half = (z * np.sqrt((p * (1.0 - p) + z * z / (4.0 * total)) / total)) / denom
     return round(100.0 * max(0.0, center - half), 2), round(100.0 * min(1.0, center + half), 2)
+
+
+def make_lazy_asgi_app(name: str, model_factory, create_app_fn):
+    """Zero-UMD ASGI 3.0 lifespan wrapper for ``uvicorn --lifespan on <mod>:app``.
+
+    Defers model loading (and any ``ttnn`` / UMD import) until ASGI ``lifespan.startup``,
+    delegates all HTTP traffic to ``create_app_fn(model)``, and cleanly calls ``model.close()``
+    on ``lifespan.shutdown`` (SIGTERM).
+    """
+    import json
+
+    state: Dict[str, Any] = {"model": None, "inner": None, "error": None}
+
+    async def asgi(scope, receive, send):
+        if scope["type"] == "lifespan":
+            while True:
+                msg = await receive()
+                if msg["type"] == "lifespan.startup":
+                    try:
+                        model = model_factory()
+                        state["model"] = model
+                        state["inner"] = create_app_fn(model)
+                        await send({"type": "lifespan.startup.complete"})
+                    except BaseException as exc:
+                        state["error"] = f"{type(exc).__name__}: {exc}"
+                        await send({"type": "lifespan.startup.failed", "message": state["error"]})
+                        return
+                elif msg["type"] == "lifespan.shutdown":
+                    model = state["model"]
+                    state["model"] = None
+                    state["inner"] = None
+                    if model is not None and hasattr(model, "close"):
+                        model.close()
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+        else:
+            inner = state["inner"]
+            if inner is None:
+                body = json.dumps(
+                    {
+                        "status": "error" if state["error"] else "starting",
+                        "model": name,
+                        "error": state["error"],
+                    }
+                ).encode("utf-8")
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 503,
+                        "headers": [(b"content-type", b"application/json")],
+                    }
+                )
+                await send({"type": "http.response.body", "body": body})
+                return
+            await inner(scope, receive, send)
+
+    return asgi
+
