@@ -157,19 +157,22 @@ class NATVLAWeights:
 
 def resolve_vlm_snapshot(
     repo_or_dir: str = C.DEFAULT_VLM_REPO,
-    revision: Optional[str] = C.DEFAULT_VLM_REVISION,
+    revision: Optional[str] = None,
 ) -> Path:
     p = Path(repo_or_dir)
     if p.is_dir() and (p / "model.safetensors").exists():
         return p
+    if revision is None and repo_or_dir == C.DEFAULT_VLM_REPO:
+        revision = C.DEFAULT_VLM_REVISION
     from huggingface_hub import snapshot_download
 
+    patterns = ["config.json", "model.safetensors", "vlm/*", "policy_*", "norm_stats.json"]
     try:
         return Path(
             snapshot_download(
                 repo_or_dir,
                 revision=revision,
-                allow_patterns=["config.json", "model.safetensors", "vlm/*", "policy_*"],
+                allow_patterns=patterns,
                 local_files_only=True,
             )
         )
@@ -178,18 +181,20 @@ def resolve_vlm_snapshot(
             snapshot_download(
                 repo_or_dir,
                 revision=revision,
-                allow_patterns=["config.json", "model.safetensors", "vlm/*", "policy_*"],
+                allow_patterns=patterns,
             )
         )
 
 
 def resolve_tokenizer_snapshot(
     repo_or_dir: str = C.DEFAULT_TOKENIZER_REPO,
-    revision: Optional[str] = C.DEFAULT_TOKENIZER_REVISION,
+    revision: Optional[str] = None,
 ) -> Path:
     p = Path(repo_or_dir)
     if p.is_dir() and (p / "model.safetensors").exists():
         return p
+    if revision is None and repo_or_dir == C.DEFAULT_TOKENIZER_REPO:
+        revision = C.DEFAULT_TOKENIZER_REVISION
     from huggingface_hub import snapshot_download
 
     try:
@@ -211,12 +216,40 @@ def resolve_tokenizer_snapshot(
         )
 
 
+def _load_optional_norm_stats(
+    snap: Path,
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+    state_q01 = state_q99 = action_min = action_max = None
+    ns_path = snap / "norm_stats.json"
+    if ns_path.exists():
+        ns = json.loads(ns_path.read_text())
+        if ns.get("state_q01") is not None and ns.get("state_q99") is not None:
+            state_q01 = torch.tensor(ns["state_q01"], dtype=torch.float32)
+            state_q99 = torch.tensor(ns["state_q99"], dtype=torch.float32)
+        if ns.get("action_min") is not None and ns.get("action_max") is not None:
+            action_min = torch.tensor(ns["action_min"], dtype=torch.float32)
+            action_max = torch.tensor(ns["action_max"], dtype=torch.float32)
+        return state_q01, state_q99, action_min, action_max
+
+    for cand in sorted(snap.glob("policy_preprocessor_*normalizer*.safetensors")):
+        with safe_open(str(cand), framework="pt") as sf:
+            keys = set(sf.keys())
+            if "observation.state.q01" in keys and "observation.state.q99" in keys:
+                state_q01 = sf.get_tensor("observation.state.q01").float().clone()
+                state_q99 = sf.get_tensor("observation.state.q99").float().clone()
+            if "action.min" in keys and "action.max" in keys:
+                action_min = sf.get_tensor("action.min").float().clone()
+                action_max = sf.get_tensor("action.max").float().clone()
+        break
+    return state_q01, state_q99, action_min, action_max
+
+
 def load_nat_vla_weights(
     repo_or_dir: str = C.DEFAULT_VLM_REPO,
     *,
-    vlm_revision: Optional[str] = C.DEFAULT_VLM_REVISION,
+    vlm_revision: Optional[str] = None,
     tokenizer_repo_or_dir: str = C.DEFAULT_TOKENIZER_REPO,
-    tokenizer_revision: Optional[str] = C.DEFAULT_TOKENIZER_REVISION,
+    tokenizer_revision: Optional[str] = None,
 ) -> NATVLAWeights:
     """Load and clone all NAT-VLA weights out of safetensors mmap into anonymous RAM."""
     snap = resolve_vlm_snapshot(repo_or_dir, revision=vlm_revision)
@@ -321,6 +354,8 @@ def load_nat_vla_weights(
                     LFM2AttnLayerWeights(l, op_nw, w_qkv, qn_sc, kn_w, w_out, ffn_nw, w_gu, w_down)
                 )
 
+    state_q01, state_q99, action_min, action_max = _load_optional_norm_stats(snap)
+
     return NATVLAWeights(
         repo_id=repo_or_dir,
         snapshot_dir=str(snap),
@@ -341,4 +376,8 @@ def load_nat_vla_weights(
         w_lm_head=w_lm_head,
         lfm2_layers=lfm2_layers,
         embedding_norm_w=embedding_norm_w,
+        state_q01=state_q01,
+        state_q99=state_q99,
+        action_min=action_min,
+        action_max=action_max,
     )

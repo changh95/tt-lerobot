@@ -105,10 +105,12 @@ class RDT2Megakernel:
         self,
         *,
         weights_dirs: Optional[Mapping[str, str]] = None,
+        normalizer_file: Optional[str] = None,
         local_files_only: bool = False,
         device: Any = None,
         device_id: int = 0,
         dispatch: Optional[str] = None,
+        num_cameras: int = 2,
         num_steps: int = C.DEFAULT_NUM_STEPS,
         prompt_buckets: Sequence[int] = C.SUPPORTED_PROMPT_BUCKETS,
         vis_mm_fidelity: int = 0,
@@ -122,7 +124,9 @@ class RDT2Megakernel:
         self.profile_name, self.dispatch_mode, grid_x = resolve_dispatch_profile(dispatch)
         self.grid_x = int(grid_x)
         self.grid_y = 10
-        self.cameras = 2
+        self.cameras = int(num_cameras)
+        if self.cameras not in (2, 3):
+            raise ValueError(f"num_cameras={self.cameras} must be 2 or 3")
         self.default_num_steps = int(num_steps)
         if not 1 <= self.default_num_steps <= C.MAX_NUM_STEPS:
             raise ValueError(f"num_steps={self.default_num_steps} outside 1..{C.MAX_NUM_STEPS}")
@@ -142,12 +146,16 @@ class RDT2Megakernel:
 
         # 1. Load & fold weights BEFORE opening device
         self.weights: RDT2FoldedWeights = load_rdt2_weights(
-            weights_dirs=weights_dirs, local_files_only=local_files_only
+            weights_dirs=weights_dirs, normalizer_file=normalizer_file, local_files_only=local_files_only
         )
+        self.action_dim = int(self.weights.action_dim)
+        self.state_dim = int(self.weights.state_dim)
         self.preprocessor = C.RDT2Preprocessor(
             processor_dir=self.weights.weight_paths["processor"],
             action_scale=self.weights.action_scale,
             action_offset=self.weights.action_offset,
+            action_dim=self.action_dim,
+            num_cameras=self.cameras,
         )
 
         # 2. Open device & allocate ALL persistent buffers before trace seal
@@ -161,6 +169,7 @@ class RDT2Megakernel:
         dram = ttnn.DRAM_MEMORY_CONFIG
 
         vis_preset = C.make_preset(
+            num_cameras=self.cameras,
             grid_x=self.grid_x,
             prompt_bucket=buckets[0],
             mm_fidelity=self.vis_mm_fidelity,
@@ -184,12 +193,14 @@ class RDT2Megakernel:
         self.slots: Dict[int, _BucketSlot] = {}
         for b in self.prompt_buckets:
             p_pre = C.make_preset(
+                num_cameras=self.cameras,
                 grid_x=self.grid_x,
                 prompt_bucket=b,
                 mm_fidelity=self.mm_fidelity,
                 att_fidelity=self.att_fidelity,
             )
             p_exp = C.make_preset(
+                num_cameras=self.cameras,
                 grid_x=self.grid_x,
                 prompt_bucket=b,
                 mm_fidelity=self.expert_mm_fidelity,
@@ -200,8 +211,8 @@ class RDT2Megakernel:
             )
 
         # Initialize default runtime state/steps on device
-        self.expert_shared.update_runtime(np.zeros(C.E_STATE_DIM, dtype=np.float32), self.default_num_steps)
-        self.expert_shared.upload_noise(torch.zeros(C.E_HORIZON, C.E_ACTION_DIM, dtype=torch.float32))
+        self.expert_shared.update_runtime(np.zeros(self.state_dim, dtype=np.float32), self.default_num_steps)
+        self.expert_shared.upload_noise(torch.zeros(C.E_HORIZON, self.action_dim, dtype=torch.float32))
         self._warmed = False
         _LIVE.add(self)
 
@@ -272,9 +283,9 @@ class RDT2Megakernel:
 
             t_all0 = time.perf_counter()
             n_steps = self.default_num_steps if num_steps is None else int(num_steps)
-            st = np.zeros(C.E_STATE_DIM, dtype=np.float32) if state is None else np.asarray(state, dtype=np.float32).reshape(-1)
-            if st.size != C.E_STATE_DIM or not np.all(np.isfinite(st)):
-                raise ValueError(f"state must be {C.E_STATE_DIM} finite floats, got shape {st.shape}")
+            st = np.zeros(self.state_dim, dtype=np.float32) if state is None else np.asarray(state, dtype=np.float32).reshape(-1)
+            if st.size != self.state_dim or not np.all(np.isfinite(st)):
+                raise ValueError(f"state must be {self.state_dim} finite floats, got shape {st.shape}")
 
             # Host preprocess
             t_pre0 = time.perf_counter()
@@ -286,7 +297,7 @@ class RDT2Megakernel:
                 g = torch.Generator()
                 if seed is not None:
                     g.manual_seed(int(seed))
-                noise_t = torch.randn((1, C.E_HORIZON, C.E_ACTION_DIM), generator=g, dtype=torch.float32)
+                noise_t = torch.randn((1, C.E_HORIZON, self.action_dim), generator=g, dtype=torch.float32)
             else:
                 noise_t = noise
             pre_ms = (time.perf_counter() - t_pre0) * 1000.0
@@ -312,13 +323,15 @@ class RDT2Megakernel:
             self.expert_shared.upload_noise(noise_t)
 
             assert slot.trace_id is not None
+            t_dev0 = time.perf_counter()
             ttnn.execute_trace(self.device, slot.trace_id, cq_id=0, blocking=True)
-            nsample = ttnn.to_torch(self.expert_shared.out).float()[: C.E_HORIZON, : C.E_ACTION_DIM]
+            dev_ms = (time.perf_counter() - t_dev0) * 1000.0
+            nsample = ttnn.to_torch(self.expert_shared.out).float()[: C.E_HORIZON, : self.action_dim]
             actions = self.preprocessor.unnormalize_actions(nsample)
             inf_ms = (time.perf_counter() - t_inf0) * 1000.0
             tot_ms = (time.perf_counter() - t_all0) * 1000.0
 
-            return actions, {"preprocess": pre_ms, "inference": inf_ms, "total": tot_ms}, bkt, n_tok
+            return actions, {"preprocess": pre_ms, "device": dev_ms, "inference": inf_ms, "total": tot_ms}, bkt, n_tok
 
     def benchmark_preset_replay(
         self,
@@ -334,7 +347,7 @@ class RDT2Megakernel:
         if not self._warmed:
             self.warmup()
         bkts = list(prompt_buckets or self.prompt_buckets)
-        zero_st = np.zeros(C.E_STATE_DIM, dtype=np.float32)
+        zero_st = np.zeros(self.state_dim, dtype=np.float32)
         results: List[Dict[str, Any]] = []
         for b in bkts:
             slot = self.slots[b]
@@ -385,11 +398,13 @@ class RDT2Megakernel:
             "profile": self.profile_name,
             "grid": [self.grid_x, self.grid_y],
             "num_cameras": self.cameras,
-            "camera_order": list(C.CAMERA_ORDER),
+            "camera_order": list(C.CAMERA_ORDER) if self.cameras == 2 else ["head_camera", "left_camera", "right_camera"],
             "prompt_buckets": list(self.prompt_buckets),
             "default_num_steps": self.default_num_steps,
             "num_steps_range": [1, C.MAX_NUM_STEPS],
-            "chunk_shape": [C.E_HORIZON, C.E_ACTION_DIM],
+            "action_dim": self.action_dim,
+            "state_dim": self.state_dim,
+            "chunk_shape": [C.E_HORIZON, self.action_dim],
             "rate_hz": C.ACTION_RATE_HZ,
             "action_layout": C.ACTION_LAYOUT,
             "action_units": C.ACTION_UNITS,

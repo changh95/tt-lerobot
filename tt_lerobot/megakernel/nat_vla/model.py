@@ -108,12 +108,18 @@ class NATVLAMegakernel:
         self.dec_att_fidelity = int(dec_att_fidelity if dec_att_fidelity is not None else (env_daf if env_daf else 3))
 
         self.kernel_digest = nat_vla_kernel_digest()
+        eff_setup = weights.config_json.get("setup") or setup
+        eff_control = weights.config_json.get("control_mode") or control_mode
         self.preprocessor = C.NATVLAPreprocessor(
             vlm_dir=weights.vlm_dir,
             tokenizer_dir=weights.tokenizer_dir,
-            setup=setup,
-            control_mode=control_mode,
+            setup=eff_setup,
+            control_mode=eff_control,
             action_dim=self.action_dim,
+            state_q01=weights.state_q01,
+            state_q99=weights.state_q99,
+            action_min=weights.action_min,
+            action_max=weights.action_max,
         )
         self.tokens_per_chunk = self.preprocessor.tokens_per_chunk
 

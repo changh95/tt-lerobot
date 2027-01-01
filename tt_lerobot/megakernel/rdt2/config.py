@@ -199,8 +199,8 @@ def make_preset(
     mm_fidelity: int = 2,
     att_fidelity: int = 2,
 ) -> RDT2CompiledPreset:
-    if num_cameras != 2:
-        raise ValueError(f"RDT2-FM requires exactly 2 wrist cameras, got num_cameras={num_cameras}")
+    if num_cameras not in (2, 3):
+        raise ValueError(f"RDT2-FM supports 2 or 3 cameras, got num_cameras={num_cameras}")
     if prompt_bucket not in SUPPORTED_PROMPT_BUCKETS:
         raise ValueError(f"prompt_bucket={prompt_bucket} not in {SUPPORTED_PROMPT_BUCKETS}")
     if action_row_bucket not in SUPPORTED_ACTION_BUCKETS:
@@ -433,13 +433,21 @@ class RDT2Preprocessor:
         processor_dir: str | Path,
         action_scale: torch.Tensor,
         action_offset: torch.Tensor,
+        action_dim: Optional[int] = None,
+        num_cameras: int = 2,
     ) -> None:
         from tokenizers import Tokenizer
 
         self.processor_dir = str(processor_dir)
         self._tok = Tokenizer.from_file(os.path.join(self.processor_dir, "tokenizer.json"))
-        self.action_scale = action_scale.detach().float().cpu().numpy().reshape(1, E_ACTION_DIM)
-        self.action_offset = action_offset.detach().float().cpu().numpy().reshape(1, E_ACTION_DIM)
+        self.action_dim = int(action_scale.numel()) if action_dim is None else int(action_dim)
+        if not 1 <= self.action_dim <= TILE:
+            raise ValueError(f"action_dim={self.action_dim} outside 1..{TILE}")
+        self.num_cameras = int(num_cameras)
+        if self.num_cameras not in (2, 3):
+            raise ValueError(f"num_cameras={self.num_cameras} must be 2 or 3")
+        self.action_scale = action_scale.detach().float().cpu().numpy().reshape(1, self.action_dim)
+        self.action_offset = action_offset.detach().float().cpu().numpy().reshape(1, self.action_dim)
         self.inv_action_scale = (1.0 / self.action_scale).astype(np.float32)
 
         self.vgeom = build_vision_geometry()
@@ -462,25 +470,29 @@ class RDT2Preprocessor:
         assert len(self._head_ids) == IMAGE_START, len(self._head_ids)
 
     def preprocess_images_to_patches(self, images: Sequence[np.ndarray]) -> torch.Tensor:
-        """2 wrist RGB uint8 images ``[left_stereo, right_stereo]`` -> ``[1536, 608]`` bf16 window-order raw patches.
+        """2 (UMI) or 3 (RoboTwin) RGB uint8 images -> ``[1536, 608]`` bf16 window-order raw patches.
 
         Because uint8 integers 0..255 are 100% EXACT in bfloat16 and normalization is folded in fp64 into
         ``patch_embed``, this skips per-pixel float normalization while matching official RDT2 bit-for-bit!
         """
-        if len(images) != 2:
-            raise ValueError(f"Expected exactly 2 wrist-camera images, got {len(images)}")
-        im0, im1 = images[0], images[1]
-        if im0.dtype != np.uint8 or im1.dtype != np.uint8 or im0.ndim != 3 or im1.ndim != 3:
-            raise ValueError("Expected HxWx3 uint8 RGB camera arrays")
-        if im0.shape[0] != im1.shape[0] or im0.shape[2] != 3 or im1.shape[2] != 3:
-            raise ValueError(f"Incompatible camera shapes {im0.shape} and {im1.shape}")
+        if len(images) != self.num_cameras:
+            raise ValueError(f"Expected exactly {self.num_cameras} camera images, got {len(images)}")
+        for im in images:
+            if im.dtype != np.uint8 or im.ndim != 3 or im.shape[2] != 3:
+                raise ValueError("Expected HxWx3 uint8 RGB camera arrays")
+        h0 = images[0].shape[0]
+        if any(im.shape[0] != h0 for im in images[1:]):
+            raise ValueError(f"Incompatible camera shapes {[im.shape for im in images]}")
 
         # Fast CHW concat + official uint8 bicubic antialias resize to (392, 756)
-        cat = np.concatenate((im0, im1), axis=1)
+        cat = np.concatenate(tuple(images), axis=1)
         x = torch.from_numpy(cat).permute(2, 0, 1).contiguous().unsqueeze(0)  # [1, 3, H, W] uint8
-        rh, rw = smart_resize(x.shape[2], x.shape[3])
-        if (rh, rw) != (V_IMG_H, V_IMG_W):
-            raise ValueError(f"Resized geometry {(rh, rw)} != required {(V_IMG_H, V_IMG_W)}")
+        if self.num_cameras == 2:
+            rh, rw = smart_resize(x.shape[2], x.shape[3])
+            if (rh, rw) != (V_IMG_H, V_IMG_W):
+                raise ValueError(f"Resized geometry {(rh, rw)} != required {(V_IMG_H, V_IMG_W)}")
+        else:
+            rh, rw = V_IMG_H, V_IMG_W
         if (x.shape[2], x.shape[3]) != (rh, rw):
             x = F.interpolate(x, size=(rh, rw), mode="bicubic", antialias=True, align_corners=False)
         # x[0]: [3, 392, 756] uint8 -> patches [1512, 588] in window order, exact bf16!
@@ -549,9 +561,9 @@ class RDT2Preprocessor:
         return torch.from_numpy(tok_u32.view(np.int32).reshape(1, bkt).copy()), pmask, bkt, n_tok
 
     def unnormalize_actions(self, nsample: torch.Tensor | np.ndarray) -> np.ndarray:
-        """Exact UMI LinearNormalizer inverse: ``(x - offset) / scale`` -> ``(24, 20)`` float32."""
+        """Exact LinearNormalizer inverse: ``(x - offset) / scale`` -> ``(24, action_dim)`` float32."""
         arr = nsample.detach().float().cpu().numpy() if isinstance(nsample, torch.Tensor) else np.asarray(nsample, dtype=np.float32)
         if arr.ndim == 3:
             arr = arr[0]
-        arr = arr[:E_HORIZON, :E_ACTION_DIM]
+        arr = arr[:E_HORIZON, : self.action_dim]
         return ((arr - self.action_offset) * self.inv_action_scale).astype(np.float32, copy=False)

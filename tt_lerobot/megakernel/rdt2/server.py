@@ -75,6 +75,7 @@ def _build_model_from_env() -> RDT2Megakernel:
     )
     if dispatch.strip().lower() == "worker":
         dispatch = "tensix"
+    num_cameras = int(os.environ.get("RDT2_NUM_CAMERAS", "2"))
     num_steps = int(os.environ.get("RDT2_NUM_STEPS", str(C.DEFAULT_NUM_STEPS)))
     local_only = os.environ.get("RDT2_LOCAL_FILES_ONLY", "0") == "1"
     buckets_env = os.environ.get("RDT2_PROMPT_BUCKETS")
@@ -85,6 +86,7 @@ def _build_model_from_env() -> RDT2Megakernel:
     model = RDT2Megakernel(
         device_id=device_id,
         dispatch=dispatch,
+        num_cameras=num_cameras,
         num_steps=num_steps,
         prompt_buckets=buckets,
         local_files_only=local_only,
@@ -153,8 +155,10 @@ def create_app(model: Optional[RDT2Megakernel] = None) -> FastAPI:
         if not st.ready or st.model is None:
             raise HTTPException(status_code=503, detail=st.error or "model is not ready")
         t0 = time.perf_counter()
-        if len(req.images) != 2:
-            raise HTTPException(status_code=400, detail=f"Expected exactly 2 wrist-camera images, got {len(req.images)}")
+        if len(req.images) != st.model.cameras:
+            raise HTTPException(
+                status_code=400, detail=f"Expected exactly {st.model.cameras} camera images, got {len(req.images)}"
+            )
         text = req.instruction if req.instruction is not None else req.prompt
         if not text or not text.strip():
             raise HTTPException(status_code=400, detail="Missing non-empty 'instruction' (or 'prompt')")
@@ -181,13 +185,14 @@ def create_app(model: Optional[RDT2Megakernel] = None) -> FastAPI:
             raise HTTPException(status_code=500, detail=str(e)) from e
 
         n_steps = st.model.default_num_steps if req.num_steps is None else int(req.num_steps)
+        act_dim = st.model.action_dim
         return {
             "actions": actions.tolist(),
-            "shape": [C.E_HORIZON, C.E_ACTION_DIM],
+            "shape": [C.E_HORIZON, act_dim],
             "normalized": False,
             "units": C.ACTION_UNITS,
             "action_layout": C.ACTION_LAYOUT,
-            "chunk": {"horizon": C.E_HORIZON, "action_dim": C.E_ACTION_DIM, "rate_hz": C.ACTION_RATE_HZ},
+            "chunk": {"horizon": C.E_HORIZON, "action_dim": act_dim, "rate_hz": C.ACTION_RATE_HZ},
             "prompt_bucket": int(bkt),
             "num_tokens": int(n_tok),
             "num_steps": n_steps,

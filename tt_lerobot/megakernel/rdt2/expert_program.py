@@ -60,7 +60,7 @@ W_PAGES_COMP64 = 320
 W_PAGES_EXTRA = 168
 
 
-def make_expert_constants_tensor(device) -> Any:
+def make_expert_constants_tensor(device, action_dim: int = C.E_ACTION_DIM) -> Any:
     """7 bf16 constant tiles: [ONES, IDENT, ZERO, E0, SMASK, EMASK, RMASK24]."""
     import ttnn
 
@@ -69,7 +69,7 @@ def make_expert_constants_tensor(device) -> Any:
     smask = torch.full((TILE, TILE), -1e4, dtype=torch.float32)
     smask[:, : C.E_TOKENS] = 0.0  # 28 valid tokens (24 actions + 4 registers)
     emask = torch.zeros(TILE, TILE, dtype=torch.float32)
-    emask[: C.E_HORIZON, : C.E_ACTION_DIM] = 1.0  # 24 x 20 valid Euler update mask
+    emask[: C.E_HORIZON, : int(action_dim)] = 1.0  # 24 x action_dim valid Euler update mask
     rmask24 = torch.zeros(TILE, TILE, dtype=torch.float32)
     rmask24[: C.E_HORIZON, :] = 1.0  # rows 0..23 = 1.0, rows 24..31 = 0.0
     t = torch.cat(
@@ -119,6 +119,8 @@ class RDT2ExpertWeightsOnDevice:
 
         self.device = device
         self.weights = weights
+        self.action_dim = int(weights.action_dim)
+        self.state_dim = int(weights.state_dim)
         dram = ttnn.DRAM_MEMORY_CONFIG
 
         # 1. Pack 100% 8-bank balanced continuous weight arena C_W8 (bank = y in 0..7 -> exact 3,064 pages/bank!)
@@ -281,7 +283,9 @@ class RDT2ExpertWeightsOnDevice:
             ),
         )
 
-        self.consts = registry.register("re/consts", make_expert_constants_tensor(device))
+        self.consts = registry.register(
+            "re/consts", make_expert_constants_tensor(device, action_dim=self.action_dim)
+        )
 
         # 5. Fixed-address runtime buffers (updated via copy_host_to_device_tensor BEFORE trace replay -> ZERO recapture!)
         self.mod_tab = registry.register(
@@ -332,7 +336,7 @@ class RDT2ExpertWeightsOnDevice:
             )
             self._last_ctrl_steps = n
 
-        st_arr = np.asarray(state, dtype=np.float32).reshape(C.E_STATE_DIM)
+        st_arr = np.asarray(state, dtype=np.float32).reshape(self.state_dim)
         key = (st_arr.tobytes(), n)
         if self._last_mod_key != key:
             mod_f32 = self.weights.precompute_mod_table(st_arr, n)  # [n, 128, 1024]
@@ -344,12 +348,12 @@ class RDT2ExpertWeightsOnDevice:
             )
             self._last_mod_key = key
 
-    def upload_noise(self, noise_24_20: torch.Tensor) -> None:
+    def upload_noise(self, noise_24_d: torch.Tensor) -> None:
         import ttnn
 
         buf = torch.zeros(TILE, TILE, dtype=torch.float32)
-        src = noise_24_20.detach().float().reshape(C.E_HORIZON, C.E_ACTION_DIM)
-        buf[: C.E_HORIZON, : C.E_ACTION_DIM] = src
+        src = noise_24_d.detach().float().reshape(C.E_HORIZON, self.action_dim)
+        buf[: C.E_HORIZON, : self.action_dim] = src
         ttnn.copy_host_to_device_tensor(
             ttnn.from_torch(buf.contiguous(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT),
             self.noise,
