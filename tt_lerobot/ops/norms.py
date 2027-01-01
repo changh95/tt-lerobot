@@ -111,3 +111,77 @@ class AdaRMSNorm(AbstractModuleBase):
         one_plus_scale = ttml.ops.binary.add(scale, self._ones_dim)
         out = ttml.ops.binary.add(ttml.ops.binary.mul(normed, one_plus_scale), shift)
         return out, gate
+
+
+class StandardRMSNorm(AbstractModuleBase):
+    """Standard Llama / Qwen / LFM2 / Wan RMSNorm: ``rms_norm(x, eps) * weight`` (ones-initialized).
+
+    When ``elementwise_affine=False``, multiplies by fixed non-trainable ``1.0``.
+    """
+
+    def __init__(self, dim: int, eps: float = 1e-6, elementwise_affine: bool = True) -> None:
+        super().__init__()
+        self.dim = int(dim)
+        self.eps = float(eps)
+        self.elementwise_affine = bool(elementwise_affine)
+        if self.elementwise_affine:
+            self.weight = Parameter(
+                ttml.autograd.Tensor.from_numpy(
+                    np.ones((1, 1, 1, self.dim), dtype=np.float32),
+                    ttnn.Layout.TILE,
+                    ttnn.DataType.BFLOAT16,
+                )
+            )
+            self._ones = None
+        else:
+            self.weight = None
+            self._ones = ttml.autograd.Tensor.from_numpy(
+                np.ones((1, 1, 1, self.dim), dtype=np.float32),
+                ttnn.Layout.TILE,
+                ttnn.DataType.BFLOAT16,
+            )
+            self._ones.set_requires_grad(False)
+
+    def forward(self, x: ttml.autograd.Tensor) -> ttml.autograd.Tensor:
+        gamma = self.weight.tensor if self.weight is not None else self._ones
+        return ttml.ops.rmsnorm.rmsnorm(x, gamma, self.eps)
+
+
+class NonAffineLayerNorm(AbstractModuleBase):
+    """Non-affine LayerNorm (``elementwise_affine=False``) for Wan2.2 / DiT blocks."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.dim = int(dim)
+        self._ones = ttml.autograd.Tensor.from_numpy(
+            np.ones((1, 1, 1, self.dim), dtype=np.float32), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16
+        )
+        self._zeros = ttml.autograd.Tensor.from_numpy(
+            np.zeros((1, 1, 1, self.dim), dtype=np.float32), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16
+        )
+        self._ones.set_requires_grad(False)
+        self._zeros.set_requires_grad(False)
+
+    def forward(self, x: ttml.autograd.Tensor) -> ttml.autograd.Tensor:
+        return ttml.ops.layernorm.layernorm(x, self._ones, self._zeros)
+
+
+class AffineLayerNorm(AbstractModuleBase):
+    """Trainable affine LayerNorm (``elementwise_affine=True``) for Wan2.2 / DiT blocks."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.dim = int(dim)
+        self.weight = Parameter(
+            ttml.autograd.Tensor.from_numpy(
+                np.ones((1, 1, 1, self.dim), dtype=np.float32), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16
+            )
+        )
+        self.bias = Parameter(
+            ttml.autograd.Tensor.from_numpy(
+                np.zeros((1, 1, 1, self.dim), dtype=np.float32), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16
+            )
+        )
+
+    def forward(self, x: ttml.autograd.Tensor) -> ttml.autograd.Tensor:
+        return ttml.ops.layernorm.layernorm(x, self.weight.tensor, self.bias.tensor)

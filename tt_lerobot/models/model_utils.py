@@ -155,6 +155,65 @@ _DEFAULT_LORA_SPECS: dict[str, Tuple[List[str], List[str]]] = {
         [r"blocks\.\d+\.(to_q|to_k|to_v|to_out)$"],
         ["state_enc_1", "state_enc_2", "act_enc_w1", "act_enc_w2", "act_enc_w3", "act_dec_1", "act_dec_2"],
     ),
+    # Wave 1 — VLAs
+    "pi0_fast": (
+        [r"vlm_layers\.\d+\.(q_proj|k_proj|v_proj|o_proj)$"],
+        ["vlm_norm", "lm_head"],
+    ),
+    "dm05": (
+        [r"layers\.\d+\.(q_proj|k_proj|v_proj|o_proj)$"],
+        ["action_in_proj", "action_out_proj"],
+    ),
+    "evo1": (
+        [r"blocks\.\d+\.(q_proj|k_proj|v_proj|o_proj)$"],
+        ["act_enc_1", "act_enc_2", "seq_pool_proj", "head_fc1", "head_fc2"],
+    ),
+    "molmoact2": (
+        [r"blocks\.\d+\.(sa_qkv|sa_out|ca_q|ca_out)$"],
+        ["action_embed", "final_linear"],
+    ),
+    "eo1": (
+        [r"layers\.\d+\.(q_proj|v_proj)$"],
+        ["action_in_proj", "action_time_mlp_in", "action_time_mlp_out", "action_out_layers", "norm"],
+    ),
+    # Wave 2 — Specialized VLAs
+    "nat_vla": (
+        [r"layers\.\d+\.(q_proj|v_proj|conv\.in_proj)$"],
+        ["embedding_norm", "lm_head"],
+    ),
+    "wall_oss_05": (
+        [r"layers\.\d+\.(qkv0|qkv1|o0|o1)$"],
+        ["norm1", "action_proj_back"],
+    ),
+    "lingbot_vla_v2": (
+        [r"layers\.\d+\.(q_proj|k_proj|v_proj|o_proj)$"],
+        ["norm", "action_out_proj"],
+    ),
+    # Wave 3 — WAMs
+    "lawam": (
+        [r"blocks\.\d+\.(to_q|to_k|to_v|to_out)$"],
+        ["act_enc_w1", "act_enc_w2", "act_dec_1", "act_dec_2"],
+    ),
+    "cosmos3_nano": (
+        [r"layers\.\d+\.(q_proj_gen|k_proj_gen|v_proj_gen|o_proj_gen)$"],
+        ["action2llm", "llm2action", "action_modality_embed", "norm_gen"],
+    ),
+    "cosmos3_edge": (
+        [r"layers\.\d+\.(q_proj_gen|k_proj_gen|v_proj_gen|o_proj_gen)$"],
+        ["action2llm", "llm2action", "action_modality_embed", "norm_gen"],
+    ),
+    "fastwam": (
+        [r"action_blocks\.\d+\.(sa_q|sa_k|sa_v|sa_o)$"],
+        ["action_encoder", "action_head"],
+    ),
+    "longwam": (
+        [r"action_blocks\.\d+\.(attn1_q|attn1_k|attn1_v|attn1_o)$"],
+        ["action_encoder", "action_head"],
+    ),
+    "lingbot_va": (
+        [r"blocks\.\d+\.(attn1_q|attn1_k|attn1_v|attn1_o)$"],
+        ["action_embedder", "action_proj_out"],
+    ),
 }
 
 

@@ -129,3 +129,64 @@ def apply_hf_rope(
     out1 = ttml.ops.binary.sub(ttml.ops.binary.mul(x1, cos), ttml.ops.binary.mul(x2, sin))
     out2 = ttml.ops.binary.add(ttml.ops.binary.mul(x2, cos), ttml.ops.binary.mul(x1, sin))
     return ttml.ops.reshape.concat([out1, out2], -1)
+
+
+def build_interleaved_j_matrix(head_dim: int) -> ttml.autograd.Tensor:
+    """Build exact ``[1, 1, D, D]`` weight ``W = J^T`` for ``ttml.ops.linear.linear(x, W, None)``.
+
+    Computes ``x @ W^T = x @ J`` mapping every adjacent pair ``(x_{2k}, x_{2k+1}) -> (-x_{2k+1}, x_{2k})``
+    exactly in BF16 with zero rounding error and native ``ttml`` autograd backward.
+    """
+    if head_dim % 2 != 0:
+        raise ValueError(f"head_dim must be even for interleaved RoPE, got {head_dim}")
+    w = np.zeros((head_dim, head_dim), dtype=np.float32)
+    for k in range(0, head_dim, 2):
+        # output row 2k   = -x_{2k+1}
+        # output row 2k+1 = +x_{2k}
+        w[k, k + 1] = -1.0
+        w[k + 1, k] = 1.0
+    t = ttml.autograd.Tensor.from_numpy(w[None, None, :, :], ttnn.Layout.TILE, ttnn.DataType.BFLOAT16)
+    t.set_requires_grad(False)
+    return t
+
+
+def complex_freqs_to_interleaved_cos_sin(
+    freqs_cos: np.ndarray,
+    freqs_sin: np.ndarray,
+    *,
+    repeat_pairs: bool = True,
+    mapper=None,
+) -> Tuple[ttml.autograd.Tensor, ttml.autograd.Tensor]:
+    """Convert ``[B, S, D//2]`` (or ``[B, S, D]`` when ``repeat_pairs=False``) into ``[B, 1, S, D]`` tensors."""
+    c = np.asarray(freqs_cos, dtype=np.float32)
+    s = np.asarray(freqs_sin, dtype=np.float32)
+    if c.ndim == 2:
+        c = c[None, :, :]
+        s = s[None, :, :]
+    if repeat_pairs:
+        c = np.repeat(c, 2, axis=-1)
+        s = np.repeat(s, 2, axis=-1)
+    cos_t = ttml.autograd.Tensor.from_numpy(
+        np.ascontiguousarray(c[:, None, :, :]), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, mapper
+    )
+    sin_t = ttml.autograd.Tensor.from_numpy(
+        np.ascontiguousarray(s[:, None, :, :]), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, mapper
+    )
+    cos_t.set_requires_grad(False)
+    sin_t.set_requires_grad(False)
+    return cos_t, sin_t
+
+
+def apply_interleaved_rope(
+    x: ttml.autograd.Tensor,
+    cos_full: ttml.autograd.Tensor,
+    sin_full: ttml.autograd.Tensor,
+    j_mat: ttml.autograd.Tensor,
+) -> ttml.autograd.Tensor:
+    """Apply Wan2.2 / diffusers adjacent-pair complex RoPE to ``x`` of shape ``[B, H, S, D]``.
+
+    Computes ``x * cos_full + (x @ J) * sin_full`` where ``cos_full, sin_full`` have shape
+    ``[B, 1, S, D]`` with repeated pairs ``[c0, c0, c1, c1, ...]``.
+    """
+    x_rot = ttml.ops.linear.linear(x, j_mat, None)
+    return ttml.ops.binary.add(ttml.ops.binary.mul(x, cos_full), ttml.ops.binary.mul(x_rot, sin_full))

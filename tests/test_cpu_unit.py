@@ -124,10 +124,37 @@ def test_resolve_effective_engine_auto_and_rtc_failfast():
     assert len(MEGAKERNEL_CATALOG) == 22
     assert len(SUPPORTED_MEGAKERNEL_POLICIES) == 23
     assert SUPPORTED_MEGAKERNEL_POLICIES == frozenset({"pi05", *MEGAKERNEL_CATALOG.keys()})
-    assert "tdmpc" in SUPPORTED_TT_POLICIES
-    for p in ("fineart_vla", "xvla", "vla_jepa", "g05", "groot"):
-        assert p in SUPPORTED_TT_POLICIES
-    assert len(SUPPORTED_TT_POLICIES) == 13
+    expected_tt_policies = {
+        "act",
+        "diffusion",
+        "vqbet",
+        "multi_task_dit",
+        "tdmpc",
+        "smolvla",
+        "pi0",
+        "pi05",
+        "pi0_fast",
+        "fineart_vla",
+        "xvla",
+        "vla_jepa",
+        "g05",
+        "groot",
+        "dm05",
+        "evo1",
+        "molmoact2",
+        "eo1",
+        "nat_vla",
+        "wall_oss_05",
+        "lingbot_vla_v2",
+        "lawam",
+        "cosmos3_nano",
+        "cosmos3_edge",
+        "fastwam",
+        "longwam",
+        "lingbot_va",
+    }
+    assert set(SUPPORTED_TT_POLICIES) == expected_tt_policies
+    assert len(SUPPORTED_TT_POLICIES) == 27
 
     # auto picks megakernel for all 22 in-tree megakernels (chunk-only) + pi05 when available
     for pt in MEGAKERNEL_CATALOG:
@@ -486,6 +513,42 @@ print("ZERO_UMD_OK")
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert proc.returncode == 0, f"Zero-UMD subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "ZERO_UMD_OK" in proc.stdout
+
+
+def test_all_27_ttml_policies_registered_lora_specs_and_delta_timestamps():
+    import lerobot.policies  # noqa: F401
+    from lerobot.configs.policies import PreTrainedConfig
+    from lerobot.utils.constants import ACTION
+    from tt_lerobot.models.model_utils import _DEFAULT_LORA_SPECS
+    from tt_lerobot.train.unified_train import SUPPORTED_TT_POLICIES, _compute_delta_timestamps
+
+    known = set(PreTrainedConfig.get_known_choices().keys())
+    assert len(SUPPORTED_TT_POLICIES) == 27
+    for pt in SUPPORTED_TT_POLICIES:
+        assert pt in known, f"{pt} is not a registered LeRobot policy type"
+
+    # Every policy either has a custom inject_vlm_lora method or an entry in _DEFAULT_LORA_SPECS
+    custom_lora = {"smolvla", "pi0", "pi05", "fineart_vla", "tdmpc"}
+    for pt in SUPPORTED_TT_POLICIES:
+        if pt not in custom_lora:
+            assert pt in _DEFAULT_LORA_SPECS, f"Missing _DEFAULT_LORA_SPECS entry for {pt}"
+
+    # Verify _compute_delta_timestamps returns action timestamps for all 27 policies
+    fake_meta = SimpleNamespace(fps=30.0, features={ACTION: {}, "observation.state": {}})
+    for pt in SUPPORTED_TT_POLICIES:
+        fake_cfg = SimpleNamespace(
+            type=pt,
+            chunk_size=16,
+            action_horizon=16,
+            horizon=16,
+            n_obs_steps=2,
+            n_action_pred_token=3,
+            action_chunk_size=4,
+            input_features={"observation.state": {}},
+        )
+        dt = _compute_delta_timestamps(fake_cfg, fake_meta, {})
+        assert ACTION in dt and len(dt[ACTION]) > 0, f"Missing action delta_timestamps for {pt}"
+
 
 
 

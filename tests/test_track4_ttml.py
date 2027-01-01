@@ -24,28 +24,61 @@ def _pcc(a: np.ndarray, b: np.ndarray) -> float:
 # =========================================================================
 
 
-def test_supported_tt_policies_13_and_lora_specs():
+def test_supported_tt_policies_27_and_lora_specs():
     from tt_lerobot.models.model_utils import _DEFAULT_LORA_SPECS
     from tt_lerobot.train.unified_train import SUPPORTED_TT_POLICIES
 
     expected = {
         "act",
         "diffusion",
+        "vqbet",
+        "multi_task_dit",
+        "tdmpc",
         "smolvla",
         "pi0",
         "pi05",
+        "pi0_fast",
         "fineart_vla",
         "xvla",
         "vla_jepa",
         "g05",
         "groot",
-        "vqbet",
-        "multi_task_dit",
-        "tdmpc",
+        "dm05",
+        "evo1",
+        "molmoact2",
+        "eo1",
+        "nat_vla",
+        "wall_oss_05",
+        "lingbot_vla_v2",
+        "lawam",
+        "cosmos3_nano",
+        "cosmos3_edge",
+        "fastwam",
+        "longwam",
+        "lingbot_va",
     }
     assert set(SUPPORTED_TT_POLICIES) == expected
-    assert len(SUPPORTED_TT_POLICIES) == 13
-    for name in ("xvla", "vla_jepa", "g05", "groot"):
+    assert len(SUPPORTED_TT_POLICIES) == 27
+    for name in (
+        "xvla",
+        "vla_jepa",
+        "g05",
+        "groot",
+        "pi0_fast",
+        "dm05",
+        "evo1",
+        "molmoact2",
+        "eo1",
+        "nat_vla",
+        "wall_oss_05",
+        "lingbot_vla_v2",
+        "lawam",
+        "cosmos3_nano",
+        "cosmos3_edge",
+        "fastwam",
+        "longwam",
+        "lingbot_va",
+    ):
         assert name in _DEFAULT_LORA_SPECS
 
 

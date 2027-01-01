@@ -2,7 +2,12 @@
 
 Accepts the **exact same CLI flags and YAML configs** as upstream ``lerobot-train``
 (``@parser.wrap()`` over ``lerobot.configs.train.TrainPipelineConfig``):
-  - ``--policy.type=act|diffusion|smolvla|pi0|pi05|vqbet|multi_task_dit|tdmpc`` (or ``--policy.path=...``)
+  - ``--policy.type=<any of 27 ported policies>`` (or ``--policy.path=...``):
+    Imitation/RL (``act``, ``diffusion``, ``vqbet``, ``multi_task_dit``, ``tdmpc``),
+    VLAs (``smolvla``, ``pi0``, ``pi05``, ``pi0_fast``, ``fineart_vla``, ``xvla``, ``vla_jepa``,
+    ``g05``, ``groot``, ``dm05``, ``evo1``, ``molmoact2``, ``eo1``, ``nat_vla``, ``wall_oss_05``,
+    ``lingbot_vla_v2``), and WAMs (``lawam``, ``cosmos3_nano``, ``cosmos3_edge``, ``fastwam``,
+    ``longwam``, ``lingbot_va``)
   - ``--dataset.repo_id=...``, ``--dataset.episodes=...``, ``--dataset.exclude_episodes=...``,
     ``--dataset.streaming=true``, ``--dataset.eval_split=0.1``, ``--dataset.image_transforms.enable=true``
   - ``--parallelism.dp_replicate=4`` (4-chip DDP) or ``--parallelism.dp_shard=4`` (4-chip FSDP)
@@ -59,19 +64,36 @@ from tt_lerobot.train.train_utils import (
 )
 
 SUPPORTED_TT_POLICIES = (
+    # Imitation & Model-Based RL (5)
     "act",
     "diffusion",
+    "vqbet",
+    "multi_task_dit",
+    "tdmpc",
+    # VLAs (16)
     "smolvla",
     "pi0",
     "pi05",
+    "pi0_fast",
     "fineart_vla",
     "xvla",
     "vla_jepa",
     "g05",
     "groot",
-    "vqbet",
-    "multi_task_dit",
-    "tdmpc",
+    "dm05",
+    "evo1",
+    "molmoact2",
+    "eo1",
+    "nat_vla",
+    "wall_oss_05",
+    "lingbot_vla_v2",
+    # WAMs (6)
+    "lawam",
+    "cosmos3_nano",
+    "cosmos3_edge",
+    "fastwam",
+    "longwam",
+    "lingbot_va",
 )
 
 _LEGACY_SMOLVLA_FLAGS = frozenset(
@@ -149,9 +171,44 @@ def _compute_delta_timestamps(policy_cfg: Any, ds_meta: LeRobotDatasetMetadata, 
     ptype = policy_cfg.type
     dt: Dict[str, list[float]] = {}
 
-    if ptype in ("act", "smolvla", "pi0", "pi05", "fineart_vla", "xvla", "vla_jepa", "g05", "groot"):
+    if ptype in (
+        "act",
+        "smolvla",
+        "pi0",
+        "pi05",
+        "pi0_fast",
+        "fineart_vla",
+        "xvla",
+        "vla_jepa",
+        "g05",
+        "groot",
+        "dm05",
+        "evo1",
+        "molmoact2",
+        "eo1",
+        "nat_vla",
+        "wall_oss_05",
+        "lingbot_vla_v2",
+        "lawam",
+    ):
         chunk = int(getattr(policy_cfg, "chunk_size", getattr(policy_cfg, "action_horizon", 50)))
         dt[ACTION] = [i / fps for i in range(chunk)]
+        return dt
+
+    if ptype in ("cosmos3_nano", "cosmos3_edge", "fastwam", "longwam", "lingbot_va"):
+        obs_idx = getattr(policy_cfg, "observation_delta_indices", None)
+        act_idx = getattr(policy_cfg, "action_delta_indices", None)
+        if obs_idx:
+            obs_ts = [i / fps for i in obs_idx]
+            for feat_key in (policy_cfg.input_features or {}):
+                src_key = inv_rename.get(feat_key, feat_key)
+                if src_key in ds_meta.features:
+                    dt[src_key] = obs_ts
+        if act_idx:
+            dt[ACTION] = [i / fps for i in act_idx]
+        else:
+            chunk = int(getattr(policy_cfg, "chunk_size", getattr(policy_cfg, "action_horizon", 16)))
+            dt[ACTION] = [i / fps for i in range(chunk)]
         return dt
 
     if ptype in ("diffusion", "multi_task_dit"):
@@ -810,6 +867,337 @@ def _build_adapter(
             pt_policy, tt_model, run_model,
             forward_and_loss=_step,
             export_fn=lambda: tt_model.export_to_groot_policy(pt_policy),
+        )
+
+    # ── Wave 1: VLAs (pi0_fast, dm05, evo1, molmoact2, eo1) ──────────────────────
+    if ptype == "pi0_fast":
+        from tt_lerobot.models.joint_vla_ttml import masked_cross_entropy_loss
+        from tt_lerobot.models.pi0_fast_ttml import PI0FastTTML, PI0FastTTMLConfig, extract_pi0_fast_inputs
+
+        tt_model = PI0FastTTML(PI0FastTTMLConfig.from_pi0_fast_policy(pt_policy))
+        tt_model.load_from_pi0_fast_policy(pt_policy)
+        run_model = _finalize_model(tt_model)
+
+        def _step(proc_batch, sw, is_train):
+            inp = extract_pi0_fast_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw)
+            logits = run_model(
+                inp["prefix_embs"], inp["attn_mask"], inp["cos"], inp["sin"],
+                logit_start=inp["logit_start"], logit_end=inp["logit_end"],
+            )
+            loss = masked_cross_entropy_loss(
+                logits, inp["targets_u32"], inp["text_loss_mask"], valid_token_count=inp["valid_token_count"]
+            )
+            return loss, {}, None
+
+        return _PolicyTrainingAdapter(
+            pt_policy, tt_model, run_model,
+            forward_and_loss=_step,
+            export_fn=lambda: tt_model.export_to_pi0_fast_policy(pt_policy),
+        )
+
+    if ptype == "dm05":
+        from tt_lerobot.models.dm05_ttml import DM05ActionExpertTTML, DM05TTMLConfig, extract_dm05_inputs
+
+        tt_model = DM05ActionExpertTTML(DM05TTMLConfig.from_dm05_policy(pt_policy))
+        tt_model.load_from_dm05_policy(pt_policy)
+        run_model = _finalize_model(tt_model)
+
+        def _step(proc_batch, sw, is_train):
+            inp = extract_dm05_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw)
+            pred = run_model(
+                inp["noisy_actions"], inp["time_emb_sin"], inp["prefix_kv"],
+                inp["attn_masks"], inp["cos_per_layer"], inp["sin_per_layer"],
+            )
+            loss = masked_mse_loss(pred, inp["target_velocity"], inp["loss_mask"], valid_count=inp["valid_count_per_shard"])
+            return loss, {}, None
+
+        return _PolicyTrainingAdapter(
+            pt_policy, tt_model, run_model,
+            forward_and_loss=_step,
+            export_fn=lambda: tt_model.export_to_dm05_policy(pt_policy),
+        )
+
+    if ptype == "evo1":
+        from tt_lerobot.models.evo1_ttml import Evo1FlowHeadTTML, Evo1TTMLConfig, extract_evo1_inputs
+
+        emb_id = int(os.environ.get("TT_EVO1_EMBODIMENT_ID", "0"))
+        tt_model = Evo1FlowHeadTTML(Evo1TTMLConfig.from_evo1_policy(pt_policy, embodiment_id=emb_id))
+        tt_model.load_from_evo1_policy(pt_policy)
+        run_model = _finalize_model(tt_model)
+
+        def _step(proc_batch, sw, is_train):
+            inp = extract_evo1_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw)
+            pred = run_model(
+                inp["noisy_actions"], inp["fused_tokens"], inp["time_emb"], inp["cross_mask"],
+                state=inp["state"], act_pos_enc=inp["act_pos_enc"],
+            )
+            loss = masked_mse_loss(pred, inp["target_velocity"], inp["loss_mask"], valid_count=inp["valid_count_per_shard"])
+            return loss, {}, None
+
+        return _PolicyTrainingAdapter(
+            pt_policy, tt_model, run_model,
+            forward_and_loss=_step,
+            export_fn=lambda: tt_model.export_to_evo1_policy(pt_policy),
+        )
+
+    if ptype == "molmoact2":
+        from tt_lerobot.models.molmoact2_ttml import (
+            MolmoAct2ActionExpertTTML,
+            MolmoAct2TTMLConfig,
+            extract_molmoact2_inputs,
+        )
+
+        tt_model = MolmoAct2ActionExpertTTML(MolmoAct2TTMLConfig.from_molmoact2_policy(pt_policy))
+        tt_model.load_from_molmoact2_policy(pt_policy)
+        run_model = _finalize_model(tt_model)
+
+        def _step(proc_batch, sw, is_train):
+            inp = extract_molmoact2_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw)
+            pred = run_model(
+                inp["noisy_actions"], inp["time_sin"], inp["encoder_kv_raw"],
+                inp["self_mask"], inp["cross_mask"], inp["cos"], inp["sin"],
+            )
+            loss = masked_mse_loss(pred, inp["target_velocity"], inp["loss_mask"], valid_count=inp["valid_count_per_shard"])
+            return loss, {}, None
+
+        return _PolicyTrainingAdapter(
+            pt_policy, tt_model, run_model,
+            forward_and_loss=_step,
+            export_fn=lambda: tt_model.export_to_molmoact2_policy(pt_policy),
+        )
+
+    if ptype == "eo1":
+        from tt_lerobot.models.eo1_ttml import EO1BackboneTTML, EO1TTMLConfig, extract_eo1_inputs
+
+        tt_model = EO1BackboneTTML(EO1TTMLConfig.from_eo1_policy(pt_policy))
+        tt_model.load_from_eo1_policy(pt_policy)
+        run_model = _finalize_model(tt_model)
+
+        def _step(proc_batch, sw, is_train):
+            inp = extract_eo1_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw)
+            v_pred, _ = run_model(
+                inp["prefix_embs"], inp["noisy_actions"], inp["time_emb_expanded"],
+                inp["attn_mask"], inp["cos"], inp["sin"],
+            )
+            loss = masked_mse_loss(v_pred, inp["target_velocity"], inp["loss_mask"], valid_count=inp["valid_count_per_shard"])
+            return loss, {}, None
+
+        return _PolicyTrainingAdapter(
+            pt_policy, tt_model, run_model,
+            forward_and_loss=_step,
+            export_fn=lambda: tt_model.export_to_eo1_policy(pt_policy),
+        )
+
+    # ── Wave 2: Specialized VLAs (nat_vla, wall_oss_05, lingbot_vla_v2) ──────────
+    if ptype == "nat_vla":
+        from tt_lerobot.models.joint_vla_ttml import masked_cross_entropy_loss
+        from tt_lerobot.models.nat_vla_ttml import NATVLATTML, NATVLATTMLConfig, extract_nat_vla_inputs
+
+        tt_model = NATVLATTML(NATVLATTMLConfig.from_nat_vla_policy(pt_policy))
+        tt_model.load_from_nat_vla_policy(pt_policy)
+        run_model = _finalize_model(tt_model)
+
+        def _step(proc_batch, sw, is_train):
+            inp = extract_nat_vla_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw)
+            logits = run_model(
+                inp["inputs_embeds"], inp["attn_mask"], inp["cos"], inp["sin"],
+                pad_mask_4d=inp["pad_mask_4d"],
+                logit_start=inp["logit_start"], logit_end=inp["logit_end"],
+            )
+            loss = masked_cross_entropy_loss(
+                logits, inp["target_ids"], inp["loss_mask"], valid_token_count=inp["valid_token_count"]
+            )
+            return loss, {}, None
+
+        return _PolicyTrainingAdapter(
+            pt_policy, tt_model, run_model,
+            forward_and_loss=_step,
+            export_fn=lambda: tt_model.export_to_nat_vla_policy(pt_policy),
+        )
+
+    if ptype == "wall_oss_05":
+        from tt_lerobot.models.wall_oss_05_ttml import (
+            WallOSS05MoTTTML,
+            WallOSS05TTMLConfig,
+            extract_wall_oss_inputs,
+        )
+
+        tt_model = WallOSS05MoTTTML(WallOSS05TTMLConfig.from_wall_oss_policy(pt_policy))
+        tt_model.load_from_wall_oss_policy(pt_policy)
+        run_model = _finalize_model(tt_model)
+
+        def _step(proc_batch, sw, is_train):
+            inp = extract_wall_oss_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw)
+            _, h_act = run_model(inp["h_vlm"], inp["h_act"], inp["attn_mask"], inp["cos"], inp["sin"])
+            pred = tt_model.action_proj_back(h_act) if tt_model.action_proj_back is not None else h_act
+            loss = masked_mse_loss(pred, inp["target_velocity"], inp["loss_mask"], valid_count=inp["valid_count_per_shard"])
+            return loss, {}, None
+
+        return _PolicyTrainingAdapter(
+            pt_policy, tt_model, run_model,
+            forward_and_loss=_step,
+            export_fn=lambda: tt_model.export_to_wall_oss_policy(pt_policy),
+        )
+
+    if ptype == "lingbot_vla_v2":
+        from tt_lerobot.models.lingbot_vla_v2_ttml import (
+            LingBotVLAV2ExpertTTML,
+            LingBotVLAV2TTMLConfig,
+            extract_lingbot_vla_v2_inputs,
+        )
+
+        tt_model = LingBotVLAV2ExpertTTML(LingBotVLAV2TTMLConfig.from_lingbot_vla_v2_policy(pt_policy))
+        tt_model.load_from_lingbot_vla_v2_policy(pt_policy)
+        run_model = _finalize_model(tt_model)
+
+        def _step(proc_batch, sw, is_train):
+            inp = extract_lingbot_vla_v2_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw)
+            h_out = run_model(
+                inp["suffix_embeds"], inp["prefix_kv"], inp["attn_masks"], inp["cos"], inp["sin"]
+            )
+            pred = tt_model.action_out_proj(h_out) if tt_model.action_out_proj is not None else h_out
+            loss = masked_mse_loss(pred, inp["target_velocity"], inp["loss_mask"], valid_count=inp["valid_count_per_shard"])
+            return loss, {}, None
+
+        return _PolicyTrainingAdapter(
+            pt_policy, tt_model, run_model,
+            forward_and_loss=_step,
+            export_fn=lambda: tt_model.export_to_lingbot_vla_v2_policy(pt_policy),
+        )
+
+    # ── Wave 3: WAMs (lawam, cosmos3_nano, cosmos3_edge, fastwam, longwam, lingbot_va) ─
+    if ptype == "lawam":
+        from tt_lerobot.models.lawam_ttml import LaWAMFlowHeadTTML, LaWAMTTMLConfig, extract_lawam_inputs
+
+        emb_id = int(os.environ.get("TT_LAWAM_EMBODIMENT_ID", "0"))
+        tt_model = LaWAMFlowHeadTTML(LaWAMTTMLConfig.from_lawam_policy(pt_policy, embodiment_id=emb_id))
+        tt_model.load_from_lawam_policy(pt_policy)
+        run_model = _finalize_model(tt_model)
+
+        def _step(proc_batch, sw, is_train):
+            inp = extract_lawam_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw)
+            pred = run_model(
+                inp["h_vision"], inp["h_vlm"], inp["noisy_actions"], inp["dit_time_proj"],
+                inp["cross_mask_img"], inp["cross_mask_txt"], inp["self_mask"],
+                state=inp["state"], hidden_pos_emb=inp["hidden_pos_emb"],
+            )
+            loss = masked_mse_loss(pred, inp["target_velocity"], inp["loss_mask"], valid_count=inp["valid_count_per_shard"])
+            return loss, {}, None
+
+        return _PolicyTrainingAdapter(
+            pt_policy, tt_model, run_model,
+            forward_and_loss=_step,
+            export_fn=lambda: tt_model.export_to_lawam_policy(pt_policy),
+        )
+
+    if ptype in ("cosmos3_nano", "cosmos3_edge"):
+        from tt_lerobot.models.cosmos3_ttml import Cosmos3MoTTTML, Cosmos3TTMLConfig, extract_cosmos3_inputs
+
+        tt_model = Cosmos3MoTTTML(Cosmos3TTMLConfig.from_cosmos3_policy(pt_policy))
+        tt_model.load_from_cosmos3_policy(pt_policy)
+        run_model = _finalize_model(tt_model)
+
+        def _scalar(t):
+            if loss_composer is not None:
+                return float(np.mean(t.to_numpy(ttnn.DataType.FLOAT32, composer=loss_composer).reshape(-1)))
+            return float(t.to_numpy(ttnn.DataType.FLOAT32).reshape(-1)[0])
+
+        def _step(proc_batch, sw, is_train):
+            inp = extract_cosmos3_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw)
+            v_vel, a_vel = run_model(
+                inp["inputs_embeds_u"], inp["video_patches"], inp["video_time_sin"],
+                inp["noisy_actions"], inp["action_time_sin"],
+                inp["cos_u"], inp["sin_u"], inp["cos_g"], inp["sin_g"],
+                inp["mask_u"], inp["mask_g"],
+                video_time_mask=inp["video_time_mask"], action_time_mask=inp["action_time_mask"],
+            )
+            v_loss = masked_mse_loss(v_vel, inp["video_target"], inp["video_loss_mask"], valid_count=inp["video_valid_count"])
+            a_loss = masked_mse_loss(a_vel, inp["action_target"], inp["action_loss_mask"], valid_count=inp["action_valid_count"])
+            total = ttml.ops.binary.add(
+                ttml.ops.binary.mul(v_loss, float(inp["video_loss_weight"])),
+                ttml.ops.binary.mul(a_loss, float(inp["action_loss_weight"])),
+            )
+            return total, {"video_loss": _scalar(v_loss), "action_loss": _scalar(a_loss)}, None
+
+        return _PolicyTrainingAdapter(
+            pt_policy, tt_model, run_model,
+            forward_and_loss=_step,
+            export_fn=lambda: tt_model.export_to_cosmos3_policy(pt_policy),
+        )
+
+    if ptype == "fastwam":
+        from tt_lerobot.models.fastwam_ttml import FastWAMDiTTTML, FastWAMTTMLConfig, extract_fastwam_inputs
+
+        tt_model = FastWAMDiTTTML(FastWAMTTMLConfig.from_fastwam_policy(pt_policy))
+        tt_model.load_from_fastwam_policy(pt_policy)
+        run_model = _finalize_model(tt_model)
+
+        def _step(proc_batch, sw, is_train):
+            inp = extract_fastwam_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw)
+            pred_a, _ = run_model(
+                inp["noisy_actions"], inp["act_time_sin"], inp["act_cos"], inp["act_sin"],
+                inp["self_attn_mask"], context=inp["context"], act_context_mask=inp["act_context_mask"],
+            )
+            loss = masked_mse_loss(pred_a, inp["target"], inp["loss_mask"], valid_count=inp["valid_count_per_shard"])
+            return loss, {}, None
+
+        return _PolicyTrainingAdapter(
+            pt_policy, tt_model, run_model,
+            forward_and_loss=_step,
+            export_fn=lambda: tt_model.export_to_fastwam_policy(pt_policy),
+        )
+
+    if ptype == "longwam":
+        from tt_lerobot.models.longwam_ttml import LongWAMDiTTTML, LongWAMTTMLConfig, extract_longwam_inputs
+
+        tt_model = LongWAMDiTTTML(LongWAMTTMLConfig.from_longwam_policy(pt_policy))
+        tt_model.load_from_longwam_policy(pt_policy)
+        run_model = _finalize_model(tt_model)
+
+        def _scalar(t):
+            if loss_composer is not None:
+                return float(np.mean(t.to_numpy(ttnn.DataType.FLOAT32, composer=loss_composer).reshape(-1)))
+            return float(t.to_numpy(ttnn.DataType.FLOAT32).reshape(-1)[0])
+
+        def _step(proc_batch, sw, is_train):
+            inp = extract_longwam_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw)
+            v_pred, a_pred = run_model(
+                inp["video_tokens"], inp["noisy_actions"], inp["vid_time_sin"], inp["act_time_sin"],
+                inp["context"], inp["vid_cos"], inp["vid_sin"], inp["act_cos"], inp["act_sin"],
+                inp["mixed_mask"], inp["vid_ctx_mask"], inp["act_ctx_mask"],
+            )
+            v_loss = masked_mse_loss(v_pred, inp["video_target"], inp["video_loss_mask"], valid_count=inp["video_valid_count"])
+            a_loss = masked_mse_loss(a_pred, inp["action_target"], inp["action_loss_mask"], valid_count=inp["action_valid_count"])
+            total = ttml.ops.binary.add(v_loss, a_loss)
+            return total, {"video_loss": _scalar(v_loss), "action_loss": _scalar(a_loss)}, None
+
+        return _PolicyTrainingAdapter(
+            pt_policy, tt_model, run_model,
+            forward_and_loss=_step,
+            export_fn=lambda: tt_model.export_to_longwam_policy(pt_policy),
+        )
+
+    if ptype == "lingbot_va":
+        from tt_lerobot.models.lingbot_va_ttml import LingBotVADiTTTML, LingBotVATTMLConfig, extract_lingbot_va_inputs
+
+        tt_model = LingBotVADiTTTML(LingBotVATTMLConfig.from_lingbot_va_policy(pt_policy))
+        tt_model.load_from_lingbot_va_policy(pt_policy)
+        run_model = _finalize_model(tt_model)
+
+        def _step(proc_batch, sw, is_train):
+            inp = extract_lingbot_va_inputs(pt_policy, proc_batch, dp_mapper=dp_mapper, sample_weights=sw)
+            _, a_pred = run_model(
+                inp["text_emb"], inp["cos"], inp["sin"], inp["self_mask"], inp["cross_mask"],
+                latent_patches=inp["latent_patches"], latent_time_sin=inp["latent_time_sin"],
+                action_tokens=inp["action_tokens"], action_time_sin=inp["action_time_sin"],
+            )
+            loss = masked_mse_loss(a_pred, inp["action_target"], inp["action_loss_mask"], valid_count=inp["action_valid_count"])
+            return loss, {}, None
+
+        return _PolicyTrainingAdapter(
+            pt_policy, tt_model, run_model,
+            forward_and_loss=_step,
+            export_fn=lambda: tt_model.export_to_lingbot_va_policy(pt_policy),
         )
 
     raise ValueError(

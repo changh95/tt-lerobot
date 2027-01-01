@@ -2,6 +2,35 @@
 
 ---
 
+## 2027-01-01 (Part 2) — 100% Training Feature Completeness (`tt-lerobot-train` 13 → 27 + SAC = 28 / 28 Ported Policies)
+
+Expanded native Blackhole `ttml` training (`1-chip`, `LoRA`, `4-chip DDP/FSDP`, `lossless LeRobot checkpoint export`) across **all 14 remaining unported VLAs and WAMs**, achieving **28 / 28** ported LeRobot v0.7.1 policies with **both** `Train (ttml): Done` and `Inference: Done`:
+
+- **Shared `ttml` Ops Added**:
+  - `tt_lerobot/ops/norms.py`: `StandardRMSNorm` (ones-initialized Llama/Qwen/LFM2/Wan/Cosmos3/MolmoAct2 RMSNorm), `AffineLayerNorm`, `NonAffineLayerNorm`.
+  - `tt_lerobot/ops/rope.py`: `build_interleaved_j_matrix`, `complex_freqs_to_interleaved_cos_sin`, `apply_interleaved_rope` (exact BF16 zero-error block-diagonal `[[0, 1], [-1, 0]]` linear op with native `ttml` autograd for all Wan2.2 WAMs).
+- **Wave 1 — 5 VLAs (`tests/test_wave1_vlas_ttml.py`, 5/5 PASS on Blackhole Chip 0)**:
+  - `pi0_fast` (`tt_lerobot/models/pi0_fast_ttml.py`): 18L PaliGemma-2B AR decoder + `lm_head` + `masked_cross_entropy_loss`.
+  - `dm05` (`tt_lerobot/models/dm05_ttml.py`): Gemma3 Action Expert w/ per-layer time modulators, QK-RMSNorm, `query_pre_attn_scalar`, sliding/full RoPE, `GeGLUMLP(Tanh)`.
+  - `evo1` (`tt_lerobot/models/evo1_ttml.py`): Multi-embodiment `CategorySpecificMLP` + cross-attn `BasicTransformerBlock` + `_FlattenSeqFn` + `seq_pool_proj`.
+  - `molmoact2` (`tt_lerobot/models/molmoact2_ttml.py`): 9-chunk AdaLN-Zero `ActionExpertBlock` + QK-norm RoPE self-attn + projected VLM KV cross-attn + `SwiGLUMLP`.
+  - `eo1` (`tt_lerobot/models/eo1_ttml.py`): Shared Qwen2.5-VL decoder + `action_in_proj` + `action_time_mlp` + `action_out_layers` + optional `lm_head`.
+- **Wave 2 — 3 Specialized VLAs (`tests/test_wave2_spec_vlas_ttml.py`, 3/3 PASS on Blackhole Chip 0)**:
+  - `nat_vla` (`tt_lerobot/models/nat_vla_ttml.py`): 16L LFM2-350M Hybrid with 100% on-device exact causal depthwise `L=3` `_Lfm2ShortConvTTML` + FullAttn GQA + `lm_head`.
+  - `wall_oss_05` (`tt_lerobot/models/wall_oss_05_ttml.py`): Hard-routed 2-Expert MoT (`Expert 0 = VLM`, `Expert 1 = Action`) with `_FusedSwiGLUMLP` + joint RoPE attention + `action_proj_back`.
+  - `lingbot_vla_v2` (`tt_lerobot/models/lingbot_vla_v2_ttml.py`): 32-Expert top-4 Sparse-MoE (`_Qwen2TokenMoeBlockTTML` + topology-agnostic `_SparseTopKRouterFn` analytical Jacobian backward + dynamic active-expert skipping + `shared_expert` + `_SigmoidFunction` gate).
+- **Wave 3 — 6 WAMs (`tests/test_wave3_wams_ttml.py`, 6/6 PASS on Blackhole Chip 0)**:
+  - `lawam` (`tt_lerobot/models/lawam_ttml.py`): `ConditionalFlowMatchingHead` with `AlternateVLDiT`/`DiT`, multi-embodiment encoders/decoder, per-block continuous-time positional embeddings.
+  - `cosmos3_nano` & `cosmos3_edge` (`tt_lerobot/models/cosmos3_ttml.py`): 2-pathway Understanding + Generation `Cosmos3MoTTTML` covering **both** Qwen3-VL SwiGLU MoT (`cosmos3_nano`) and Nemotron3 **`ReLU²`** MoT + `k_norm_und_for_gen` (`cosmos3_edge`), plus full VFM heads (`vae2llm`/`llm2vae`/domain-aware `action2llm`/`llm2action`).
+  - `fastwam` (`tt_lerobot/models/fastwam_ttml.py`): Wan2.2 `ActionDiT` & coupled Video+Action `MoT` (`WanLayerNorm`, 6-chunk `modulation`, full-width `WanRMSNorm` QK-norm, interleaved RoPE, `GELU(tanh)` FFN).
+  - `longwam` (`tt_lerobot/models/longwam_ttml.py`): `LongWAMDiT` Video + Action Expert `_mixed_block` causal joint attention + `scale_shift_table` + `attn2` cross-attention.
+  - `lingbot_va` (`tt_lerobot/models/lingbot_va_ttml.py`): Dual-stream Wan2.2 `WanTransformer3DModel` video + action flow-matching DiT with 3D mesh RoPE.
+- **Unified Trainer & 4-Chip FSDP Live Verification**:
+  - Wired all 14 new policies into `tt_lerobot/train/unified_train.py` (`SUPPORTED_TT_POLICIES` `13 → 27`), `tt_lerobot/models/model_utils.py` (`_DEFAULT_LORA_SPECS`), and `tests/test_cpu_unit.py`.
+  - Verified live **4-chip FSDP (`1×4`, `TT_VISIBLE_DEVICES=0,1,2,3`, `bh_1_4_line_ring.textproto`)** sharding, forward/backward, `ttml.sync_gradients`, AdamW step, and lossless unsharded export across Wave 1 (`eo1`), Wave 2 (`nat_vla`, `wall_oss_05`, `lingbot_vla_v2`), and Wave 3 (`lawam`, `cosmos3_edge`, `longwam`) in `tests/test_waves_fsdp_4chip.py` (**3/3 PASS in 12.18s**).
+
+---
+
 ## 2027-01-01 — Full OCI Containerization (26/26 HF Repos), Closed-Loop `rdt2` + `nat-vla` Conversions, & Track 4 Training/HIL-SERL Expansion
 
 ### Track 1 — All 26 / 26 Hugging Face Megakernel Repos Published as Live-Verified Schema-5.1 OCI Containers

@@ -15,9 +15,8 @@ Audited against upstream `lerobot==0.7.1` (31 registered policies, 4 reward mode
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
 | **Imitation (4/4)** | `act`, `diffusion`, `vqbet`, `multi_task_dit` | Done | Done (`ttml`) | 4-chip DDP + FSDP | — | Done |
 | **RL / Model-Based RL (2/2)** | `gaussian_actor` (SAC), `tdmpc` | Done | Done (`ttml`) | 1-chip | — | Done |
-| **VLA — Train + Megakernel (8)** | `smolvla`, `pi0`, `pi05`*, `fineart_vla`, `xvla`, `vla_jepa`, `g05`, `groot` | Done (DDP, FSDP, LoRA) | Done (`ttnn.generic_op` + `ttml`) | 4-chip Train / 1-chip MK | Done (`p150`) | Done |
-| **VLA — Megakernel (8 + `rdt2`)** | `nat_vla`, `evo1`, `molmoact2`, `wall_oss_05`, `dm05`, `eo1`, `lingbot_vla_v2`, `pi0_fast`, `rdt2` | Not Ported | Done (`ttnn.generic_op`) | 1-chip | Done (`p150`) | Done (Inference) |
-| **WAM — Megakernel (6/7)** | `lawam`, `fastwam`, `cosmos3_edge`, `longwam`, `lingbot_va`, `cosmos3_nano` | Not Ported | Done (`ttnn.generic_op`) | 1-chip + `1×2`/`1×4` Fabric TP** | Done (`p150`, `p300x2`) | Done (Inference) |
+| **VLAs (16/16 + `rdt2`)** | `smolvla`, `pi0`, `pi05`*, `pi0_fast`, `fineart_vla`, `xvla`, `vla_jepa`, `g05`, `groot`, `dm05`, `evo1`, `molmoact2`, `eo1`, `nat_vla`, `wall_oss_05`, `lingbot_vla_v2` (+ `rdt2` inference) | Done (DDP, FSDP, LoRA) | Done (`ttnn.generic_op` + `ttml`) | 4-chip Train / 1-chip MK | Done (`p150`) | Done |
+| **WAMs (6/6 ported)** | `lawam`, `cosmos3_nano`, `cosmos3_edge`, `fastwam`, `longwam`, `lingbot_va` | Done (DDP, FSDP, LoRA) | Done (`ttnn.generic_op`) | 4-chip Train / `1×2` & `1×4` Fabric TP** | Done (`p150`, `p300x2`) | Done |
 | **Not Ported (3/31)** | `flux3`, `praxis`, `wall_x` | Not Ported | Not Ported | — | — | Gated HF (`flux3`, `praxis`) / legacy (`wall_x`) |
 
 \* `pi05` persistent megakernel lives in companion repo [`changh95/tt-pi-0.5`](https://github.com/changh95/tt-pi-0.5).  
@@ -27,7 +26,7 @@ Audited against upstream `lerobot==0.7.1` (31 registered policies, 4 reward mode
 
 | Feature Area | Status | Details |
 | :--- | :---: | :--- |
-| **Distributed Training (DDP / FSDP / AC)** | Done | 1-chip & 4-chip DDP/FSDP + activation checkpointing across all 13 `tt-lerobot-train` policies |
+| **Distributed Training (DDP / FSDP / AC)** | Done | 1-chip & 4-chip DDP/FSDP + activation checkpointing across all 27 `tt-lerobot-train` policies (+ SAC = 28/28 ported) |
 | **LoRA (`--peft.method_type=LORA`)** | Done | Native `ttml.modules.LoraModel` injection and merged checkpoint export |
 | **Optimizers & LR Schedulers** | Done | All 6 upstream optimizers and all 7 upstream LR schedulers |
 | **Training Pipeline Features** | Done | EMA, RABC sample weighting, gradient accumulation, eval split, inline sim eval, Hub push, DDP/FSDP resume |
